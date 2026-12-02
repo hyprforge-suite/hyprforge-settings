@@ -1552,15 +1552,10 @@ const EDITOR_WIDTH: f32 = 720.0;
 /// of it.
 const KEY_HINT_LINES: f32 = 3.0;
 
-/// The slot's height at 100%: [`KEY_HINT_LINES`] lines of
-/// `hint_text`, whose size and line box follow the density.
-fn key_hint_height() -> f32 {
-    let size = match density::active() {
-        density::Density::Compact => density::META_TEXT_BASE * 0.9,
-        density::Density::Comfortable => density::VALUE_TEXT_BASE,
-    };
-    // iced's default line height is 1.3 times the size.
-    KEY_HINT_LINES * size * 1.3
+/// The slot's height, scaled: [`KEY_HINT_LINES`] lines of `hint_text`,
+/// from the library's own line height so it cannot drift from it.
+fn key_hint_height(scale: FontScale) -> f32 {
+    KEY_HINT_LINES * density::hint_line_height(scale)
 }
 
 /// One of the editor's groups: a label over a stack of striped rows.
@@ -1850,7 +1845,7 @@ impl ShortcutsModule {
             "Key",
             Some(
                 container(hint_text(hint, scale))
-                    .height(Length::Fixed(scale.apply(key_hint_height())))
+                    .height(Length::Fixed(key_hint_height(scale)))
                     .into(),
             ),
             row![field, capture].spacing(spacing::SM).align_y(iced::Alignment::Center),

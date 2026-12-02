@@ -3114,6 +3114,44 @@ mod tests {
         });
     }
 
+    /// Two reads of the same layout, the newer answered first: the older
+    /// one arriving late must not replace what the newer said. Same id, so
+    /// only the generation tells them apart.
+    #[test]
+    fn an_older_read_of_the_same_layout_that_arrives_after_a_newer_one_is_dropped() {
+        use crate::states::{displays_phrase, Reading};
+        let phrase = |m: &DisplaysModule| match m.reading() {
+            Reading::Ready(screens) => displays_phrase(&screens),
+            _ => None,
+        };
+        crate::modules::with_temp_env(|_dir| {
+            let (mut m, _) = DisplaysModule::new();
+            m.connected = true;
+            m.current_profile_id = Some("desk".into());
+            let _ = m.read_current_layout(false);
+            let older = m.current_gen;
+            // Applied again after edits: the same id, asked for again.
+            let _ = m.read_current_layout(true);
+            let newer = m.current_gen;
+            assert!(newer > older);
+            let _ = m.update(Message::CurrentLayoutRead(
+                newer,
+                "desk".into(),
+                Ok(profile("desk", &[("eDP-1", "Built-in", false), ("DP-2", "Dell U2723QE", true)])),
+            ));
+            assert_eq!(phrase(&m).as_deref(), Some("Dell U2723QE"));
+            // The slower, older request answers now.
+            let _ = m.update(Message::CurrentLayoutRead(
+                older,
+                "desk".into(),
+                Ok(profile("desk", &[("eDP-1", "Built-in", true)])),
+            ));
+            assert_eq!(phrase(&m).as_deref(), Some("Dell U2723QE"), "the older answer is dropped");
+            let _ = m.update(Message::CurrentLayoutRead(older, "desk".into(), Err("timed out".into())));
+            assert_eq!(phrase(&m).as_deref(), Some("Dell U2723QE"), "nor does a failure of the older one blank it");
+        });
+    }
+
     #[test]
     fn decodes_a_real_get_profile_payload() {
         let p = detail();

@@ -106,6 +106,36 @@ const SCREEN_NAMES: &[&str] = &[
 /// widget.
 const SIDEBAR_WIDTH: f32 = 232.0;
 
+/// Where the window is wide enough to hold the sidebar beside a page.
+const WIDE: f32 = 920.0;
+/// Where it is too narrow even for the rail.
+const NARROW: f32 = 640.0;
+
+/// What the sidebar is drawn as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The groups' names (232 wide).
+    Full,
+    /// The groups' marks alone (56 wide).
+    Rail,
+    /// Nothing: the toggle, at the left of the crumb line, opens the full
+    /// sidebar over the page.
+    Hidden,
+}
+
+/// The sidebar's shape for a window `window_width` wide. From 920 it is the
+/// person's choice; between 640 and 919 it is the rail on its own, and the
+/// choice comes back when the window widens; under 640 it is hidden.
+fn sidebar_shape(window_width: f32, collapsed_pref: bool) -> Shape {
+    if window_width >= WIDE {
+        if collapsed_pref { Shape::Rail } else { Shape::Full }
+    } else if window_width >= NARROW {
+        Shape::Rail
+    } else {
+        Shape::Hidden
+    }
+}
+
 /// The longest Home waits for the services that decide which rows exist.
 /// Each is bounded inside its own library, so this is normally not what
 /// ends the wait — a service that answers, or fails, does. It is what ends
@@ -166,6 +196,10 @@ fn plain_crumbs(places: Vec<Place>, title: impl Fn(Place) -> String) -> Vec<Crum
     places.into_iter().map(|p| Crumb { label: title(p), on_press: None }).collect()
 }
 
+/// The collapsed rail's squares at 100%: its toggle, its magnifier and its
+/// marks (s11).
+const RAIL_SQUARE: f32 = 40.0;
+
 /// A row's mark's box at 100%, in the sidebar.
 const NAV_MARK_BASE: f32 = 20.0;
 /// And on Home and a group's page, where the mark leads a larger row.
@@ -189,6 +223,35 @@ fn centred(content: Element<'_, Message>, scale: FontScale) -> Element<'_, Messa
         .width(Length::Fill)
         .center_x(Length::Fill)
         .padding(iced::Padding { top: scale.apply(32.0), right: scale.apply(32.0) + gutter, bottom: scale.apply(32.0), left: scale.apply(32.0) })
+        .into()
+}
+
+/// A bar's content held to the page's column. The library's bar fills the
+/// pane edge to edge with its content 4 in from the pane, which is right
+/// where the pane is wider than the column and puts the buttons against the
+/// window's edge where it is not. Inset by the column's own side margins
+/// (32 and the gutter the dot hangs in), the same card colour and the same
+/// top line behind it so the band still runs to both edges — nothing but
+/// where the content stops changes, and at widths with room it stops where
+/// it did.
+fn inset_bar(bar: Element<'_, Message>, scale: FontScale) -> Element<'_, Message> {
+    let side = scale.apply(32.0) + density::row_gutter(scale);
+    let backing = column![
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0))).style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(surface::card_border())),
+            ..container::Style::default()
+        }),
+        container(Space::new().width(Length::Fill).height(Length::Fill)).height(Length::Fill).style(|_t: &Theme| {
+            container::Style { background: Some(Background::Color(surface::card())), ..container::Style::default() }
+        }),
+    ]
+    .width(Length::Fill);
+    // The bar is the base layer, which gives the stack its height; the
+    // backing goes under it and takes that height.
+    iced::widget::Stack::new()
+        .push(container(bar).padding(iced::Padding { left: side, right: side, ..iced::Padding::ZERO }).width(Length::Fill))
+        .push_under(backing)
+        .width(Length::Fill)
         .into()
 }
 
@@ -831,6 +894,11 @@ enum Message {
     /// The rail's magnifier: bring the sidebar back, with the cursor in its
     /// search field.
     SearchFromRail,
+    /// A press beside the overlaid sidebar: it goes away, and nothing else
+    /// happens.
+    CloseSidebar,
+    /// The main window changed size.
+    WindowResized(window::Id, Size),
     Noop,
 }
 
@@ -863,6 +931,12 @@ struct App {
     /// switch that made it.
     prefs_error: Option<String>,
     main_window: Option<window::Id>,
+    /// The main window's width, from `window::resize_events()`: what
+    /// decides the sidebar's shape.
+    window_width: f32,
+    /// The full sidebar is drawn over the page, because the window is too
+    /// narrow to hold it beside one.
+    sidebar_overlay: bool,
     /// The pinned countdown prompt, while a display change is provisional.
     revert_popup: Option<window::Id>,
 }
@@ -943,6 +1017,8 @@ impl App {
                 prefs: prefs::load(),
                 prefs_error: None,
                 main_window: None,
+                window_width: main_window_settings().size.width,
+                sidebar_overlay: false,
                 revert_popup: None,
             },
             Task::batch([
@@ -1013,6 +1089,7 @@ impl App {
         match message {
             Message::Go(place) => {
                 self.place = place;
+                self.sidebar_overlay = false;
                 self.open_tabs();
                 // Going somewhere closes the search, whether it was a
                 // result that sent you or the sidebar.
@@ -1031,6 +1108,7 @@ impl App {
             },
             Message::Reveal(page, messages) => {
                 self.place = Place::Page(page);
+                self.sidebar_overlay = false;
                 self.open_tabs();
                 self.search_query.clear();
                 let mut tasks = Vec::with_capacity(messages.len());
@@ -1049,6 +1127,8 @@ impl App {
             Message::ClearSearch => {
                 if self.searching() {
                     self.search_query.clear();
+                } else {
+                    self.sidebar_overlay = false;
                 }
                 Task::none()
             }
@@ -1058,13 +1138,7 @@ impl App {
                 if Some(window) != self.main_window {
                     return Task::none();
                 }
-                // The rail has no field: open the sidebar, which has one.
-                if self.prefs.sidebar_collapsed {
-                    self.prefs.sidebar_collapsed = false;
-                    if let Err(e) = prefs::save(&self.prefs) {
-                        tracing::warn!(error = %e, "couldn't save whether the sidebar is collapsed");
-                    }
-                }
+                self.expand_sidebar();
                 self.search_query.push_str(&letter);
                 operation::focus(self.search_id.clone())
             }
@@ -1072,6 +1146,9 @@ impl App {
             Message::ClearOrCancel => {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
+                    Task::none()
+                } else if self.sidebar_overlay {
+                    self.sidebar_overlay = false;
                     Task::none()
                 } else {
                     // Harmless no-ops when nothing's open: RenameCancelled
@@ -1204,6 +1281,7 @@ impl App {
                     // or navigating nowhere.
                     if let Some(place) = place_from_cli(&name) {
                         self.place = place;
+                        self.sidebar_overlay = false;
                         self.open_tabs();
                         // Going somewhere closes the search, as `Go` does:
                         // results left on screen would hide the place just
@@ -1219,12 +1297,30 @@ impl App {
                 Task::none()
             }
             Message::SearchFromRail => {
-                // The rail has no field: open the sidebar, which has one.
-                self.prefs.sidebar_collapsed = false;
-                if let Err(e) = prefs::save(&self.prefs) {
-                    tracing::warn!(error = %e, "couldn't save whether the sidebar is collapsed");
-                }
+                self.expand_sidebar();
                 operation::focus(self.search_id.clone())
+            }
+            Message::CloseSidebar => {
+                self.sidebar_overlay = false;
+                Task::none()
+            }
+            Message::WindowResized(id, size) => {
+                if Some(id) != self.revert_popup {
+                    self.window_width = size.width;
+                    // Wide enough to hold the sidebar again: nothing left to
+                    // be laid over the page.
+                    if size.width >= WIDE {
+                        self.sidebar_overlay = false;
+                    }
+                }
+                Task::none()
+            }
+            // Too narrow to hold the sidebar beside a page: the toggle lays
+            // it over the page and takes it away, and the person's own
+            // choice is not touched.
+            Message::ToggleSidebar if self.window_width < WIDE => {
+                self.sidebar_overlay = !self.sidebar_overlay;
+                Task::none()
             }
             Message::ToggleSidebar => {
                 self.prefs.sidebar_collapsed = !self.prefs.sidebar_collapsed;
@@ -1551,6 +1647,8 @@ impl App {
             rows.push(
                 LinkRow::new(self.place_title_of(Place::Page(page)), Message::Go(Place::Page(page)), scale)
                     .hint(breadcrumb_trail(plain_crumbs(result_places(page, false), |p| self.place_title_of(p)), scale))
+                    // The first row is the one Enter opens: held as if hovered.
+                    .selected(rows.is_empty())
                     .into(),
             );
         }
@@ -1567,7 +1665,9 @@ impl App {
                 };
                 hint = column![hint, config_line(line, scale)].into();
             }
-            let mut row = LinkRow::new(entry.label, Message::Reveal(page, entry.reveal), scale).hint(hint);
+            let mut row = LinkRow::new(entry.label, Message::Reveal(page, entry.reveal), scale)
+                .hint(hint)
+                .selected(rows.is_empty());
             if let Some(shown) = entry.shown {
                 row = row.value(shown);
             }
@@ -1583,6 +1683,24 @@ impl App {
     /// and none at all while results are.
     fn sidebar_selection(&self) -> Option<SidebarRow> {
         (!self.searching()).then(|| self.place.sidebar_selection())
+    }
+
+    /// How the sidebar is drawn now.
+    fn shape(&self) -> Shape {
+        sidebar_shape(self.window_width, self.prefs.sidebar_collapsed)
+    }
+
+    /// Brings the sidebar, which has the search field, into reach: beside
+    /// the page where the window holds it, over the page where it does not.
+    fn expand_sidebar(&mut self) {
+        if self.window_width < WIDE {
+            self.sidebar_overlay = true;
+        } else if self.prefs.sidebar_collapsed {
+            self.prefs.sidebar_collapsed = false;
+            if let Err(e) = prefs::save(&self.prefs) {
+                tracing::warn!(error = %e, "couldn't save whether the sidebar is collapsed");
+            }
+        }
     }
 
     /// What `place` is called: its own title, except that Battery and power
@@ -1607,7 +1725,7 @@ impl App {
         let scale = self.font_scale;
 
         let pending = self.pending();
-        let sidebar = self.sidebar(scale);
+        let shape = self.shape();
 
         // Results replace the place while the search field has text: the
         // place is untouched underneath, so Escape puts it back.
@@ -1669,10 +1787,54 @@ impl App {
         // waiting to be written are the one thing on a page that must
         // never be scrolled out of sight.
         if let Some(p) = pending {
-            page = page.push(pending_bar(p.summary, p.preview, p.discard, p.apply, scale));
+            page = page.push(inset_bar(pending_bar(p.summary, p.preview, p.discard, p.apply, scale), scale));
         }
 
-        container(row![sidebar, page].height(Length::Fill))
+        // The sidebar's shape is the window's: beside the page as the full
+        // sidebar or the rail, or not there at all, with its toggle at the
+        // left of the crumb line. Whatever is not beside the page can be
+        // laid over it, opaque, by the toggle (or the magnifier, or typing).
+        let page: Element<'_, Message> = if shape == Shape::Hidden {
+            // The dot has nowhere else to be: the sidebar that carries it
+            // is away, so it hangs on the toggle that brings it back.
+            let mut toggle: Element<'_, Message> =
+                hyprforge_ui::widgets::sidebar_toggle(self.sidebar_overlay, Message::ToggleSidebar, scale);
+            if !self.waiting_groups().is_empty() {
+                toggle = iced::widget::stack![
+                    toggle,
+                    container(status_dot(Tint::Warning, scale)).align_right(Length::Fill).align_top(Length::Fill),
+                ]
+                .into();
+            }
+            // Over the page's top-left corner, left of where the crumb line
+            // starts (the column is padded 32 and its crumbs one gutter
+            // more), so it takes no height from the page.
+            let corner = container(toggle).padding(iced::Padding { top: 8.0, left: 4.0, ..iced::Padding::ZERO });
+            iced::widget::stack![page, corner].width(Length::Fill).into()
+        } else {
+            page.into()
+        };
+        let beside: Element<'_, Message> = match shape {
+            Shape::Full => row![self.sidebar(scale, false), page].height(Length::Fill).into(),
+            Shape::Rail => row![self.sidebar(scale, true), page].height(Length::Fill).into(),
+            Shape::Hidden => page,
+        };
+        let layers: Element<'_, Message> = if self.sidebar_overlay && shape != Shape::Full {
+            // Three layers: the page; a scrim over all of it that closes the
+            // sidebar when pressed and keeps the pointer from the page
+            // (hover and scroll too, not only presses); and the sidebar,
+            // which keeps the pointer over its whole box, blank space
+            // included. Without them a click on the empty part of the
+            // sidebar fell through to whatever the page had under it.
+            let scrim = iced::widget::opaque(
+                iced::widget::mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::CloseSidebar),
+            );
+            iced::widget::stack![beside, scrim, iced::widget::opaque(self.sidebar(scale, false))].into()
+        } else {
+            beside
+        };
+        container(layers)
             .style(|_theme: &Theme| container::Style {
                 background: Some(Background::Color(surface::root())),
                 ..container::Style::default()
@@ -1926,7 +2088,7 @@ impl App {
     /// Not filtered by the search field: the results answer searches, and
     /// a sidebar that emptied itself while you typed would take away the
     /// one map of the app that stays put.
-    fn sidebar(&self, scale: FontScale) -> Element<'_, Message> {
+    fn sidebar(&self, scale: FontScale, rail: bool) -> Element<'_, Message> {
         let selected = self.sidebar_selection();
         // The groups holding changes not applied: a 6px dot at the row's
         // end, and nothing else — no count, no connection dot. One sign,
@@ -1961,9 +2123,12 @@ impl App {
                 items: groups_among(Page::ALL).into_iter().map(|g| item(SidebarRow::Group(g))).collect(),
             },
         ];
-        let toggle = hyprforge_ui::widgets::sidebar_toggle(!self.prefs.sidebar_collapsed, Message::ToggleSidebar, scale);
-        if self.prefs.sidebar_collapsed {
-            let side = density::glyph_button(scale);
+        let toggle = hyprforge_ui::widgets::sidebar_toggle(!rail, Message::ToggleSidebar, scale);
+        if rail {
+            // 40 squares, the rail's own pitch (s11): the toggle is a 36
+            // square, so it sits centred in one.
+            let side = scale.apply(RAIL_SQUARE);
+            let toggle = container(toggle).center(Length::Fixed(side));
             let magnifier = iced::widget::button(
                 container(hyprforge_ui::glyph::mark(hyprforge_ui::glyph::Mark::Search, scale.apply(NAV_MARK_BASE), text_dim()))
                     .center_x(Length::Fill)
@@ -2016,6 +2181,7 @@ impl App {
             self.bluetooth.subscription().map(Message::Bluetooth),
             self.power.subscription().map(Message::Power),
             window::close_events().map(Message::WindowClosed),
+            window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             Subscription::run(ipc_stream),
         ];
         subscriptions.extend(self.key_subscriptions());
@@ -2705,6 +2871,179 @@ mod cli_tests {
         });
     }
 
+    /// From 920 the sidebar is the person's choice; below, the rail on its
+    /// own; and the choice is still there to come back to.
+    #[test]
+    fn below_920_the_sidebar_is_the_rail_and_the_persons_choice_returns_when_wider() {
+        for (width, collapsed, shape) in [
+            (1400.0, false, Shape::Full),
+            (1400.0, true, Shape::Rail),
+            (920.0, false, Shape::Full),
+            (919.0, false, Shape::Rail),
+            (860.0, false, Shape::Rail),
+            (640.0, false, Shape::Rail),
+            (640.0, true, Shape::Rail),
+        ] {
+            assert_eq!(sidebar_shape(width, collapsed), shape, "{width} wide, collapsed={collapsed}");
+        }
+        app_in(|app| {
+            assert!(!app.prefs.sidebar_collapsed);
+            let main = window::Id::unique();
+            let _ = app.update(Message::WindowOpened(main));
+            let _ = app.update(Message::WindowResized(main, Size::new(800.0, 600.0)));
+            assert_eq!(app.shape(), Shape::Rail, "narrowed: the rail, with nothing chosen");
+            assert!(!app.prefs.sidebar_collapsed, "the person's choice is not touched by the width");
+            let _ = app.update(Message::WindowResized(main, Size::new(1200.0, 700.0)));
+            assert_eq!(app.shape(), Shape::Full, "widened: their choice, which was the full sidebar");
+            // Nothing the person has in hand is lost by resizing across 920
+            // or 640, in either direction: the draft, the query, the place.
+            {
+                use modules::session::{Field, Tab};
+                let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+                let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+                let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+                let _ = app.update(Message::SearchChanged("net".into()));
+                for width in [1200.0, 900.0, 600.0, 900.0, 1200.0, 600.0, 1200.0, 919.0, 920.0, 639.0, 640.0] {
+                    let _ = app.update(Message::WindowResized(main, Size::new(width, 700.0)));
+                    assert_eq!(app.place, Place::Page(Page::Startup), "{width}: the place");
+                    assert_eq!(app.search_query, "net", "{width}: the query");
+                    assert!(app.has_pending(Page::Startup), "{width}: the draft");
+                    assert!(app.pending().is_some(), "{width}: and its Apply bar");
+                }
+                app.search_query.clear();
+                let _ = app.update(Message::WindowResized(main, Size::new(1200.0, 700.0)));
+            }
+            // The revert prompt is a window of its own: its size is not ours.
+            let popup = window::Id::unique();
+            app.revert_popup = Some(popup);
+            let _ = app.update(Message::WindowResized(popup, Size::new(420.0, 190.0)));
+            assert_eq!(app.shape(), Shape::Full);
+        });
+    }
+
+    /// Under 640 there is no rail: the toggle, at the page's corner, lays the
+    /// full sidebar over the page, and takes it away again.
+    #[test]
+    fn below_640_the_rail_hides_and_the_toggle_opens_the_sidebar_over_the_page() {
+        assert_eq!(sidebar_shape(639.0, false), Shape::Hidden);
+        assert_eq!(sidebar_shape(639.0, true), Shape::Hidden);
+        assert_eq!(sidebar_shape(360.0, false), Shape::Hidden);
+        app_in(|app| {
+            let main = window::Id::unique();
+            let _ = app.update(Message::WindowResized(main, Size::new(600.0, 700.0)));
+            assert_eq!(app.shape(), Shape::Hidden);
+            assert!(!app.sidebar_overlay);
+            let _ = app.settings_view();
+            let _ = app.update(Message::ToggleSidebar);
+            assert!(app.sidebar_overlay, "the toggle opens it over the page");
+            assert!(!app.prefs.sidebar_collapsed, "without changing what the person chose");
+            let _ = app.settings_view();
+            let _ = app.update(Message::ToggleSidebar);
+            assert!(!app.sidebar_overlay, "and takes it away");
+            // The rail's magnifier and typing reach the search field the same way.
+            let _ = app.update(Message::SearchFromRail);
+            assert!(app.sidebar_overlay);
+            let _ = app.update(Message::ToggleSidebar);
+            let _ = app.update(Message::WindowOpened(main));
+            let _ = app.update(Message::SearchLetter(main, "w".into()));
+            assert!(app.sidebar_overlay, "typing anywhere opens the sidebar that holds the search");
+            assert_eq!(app.search_query, "w");
+        });
+    }
+
+    /// A choice made in the overlaid sidebar, Escape, or a window wide
+    /// enough to hold the sidebar again all put it away.
+    #[test]
+    fn choosing_a_place_or_escape_closes_the_overlaid_sidebar() {
+        app_in(|app| {
+            let main = window::Id::unique();
+            let _ = app.update(Message::WindowResized(main, Size::new(700.0, 700.0)));
+            let open = |app: &mut App| {
+                let _ = app.update(Message::ToggleSidebar);
+                assert!(app.sidebar_overlay);
+            };
+            open(app);
+            let _ = app.update(Message::Go(Place::Group(Group::Power)));
+            assert!(!app.sidebar_overlay, "a choice closes it");
+            open(app);
+            let _ = app.update(Message::ClearOrCancel);
+            assert!(!app.sidebar_overlay, "Escape closes it");
+            open(app);
+            let _ = app.update(Message::ClearSearch);
+            assert!(!app.sidebar_overlay, "Escape in the search field, with nothing typed, does too");
+            // With something typed, the first Escape clears it, as everywhere.
+            open(app);
+            let _ = app.update(Message::SearchChanged("net".into()));
+            let _ = app.update(Message::ClearOrCancel);
+            assert!(app.search_query.is_empty() && app.sidebar_overlay);
+            let _ = app.update(Message::ClearOrCancel);
+            assert!(!app.sidebar_overlay);
+            // A result chosen is a choice.
+            open(app);
+            let _ = app.update(Message::SearchChanged("network".into()));
+            let _ = app.update(Message::SearchSubmit);
+            assert!(!app.sidebar_overlay);
+            assert_eq!(app.place, Place::Page(Page::Network));
+            // Widening past 920 leaves nothing to lay over the page.
+            open(app);
+            let _ = app.update(Message::WindowResized(main, Size::new(1000.0, 700.0)));
+            assert!(!app.sidebar_overlay);
+            // Wide, the toggle is the person's choice and no overlay.
+            let _ = app.update(Message::ToggleSidebar);
+            assert!(app.prefs.sidebar_collapsed && !app.sidebar_overlay);
+            let _ = app.update(Message::ToggleSidebar);
+        });
+    }
+
+    /// Nothing is reachable in one shape only: in each, the sidebar's groups,
+    /// the search, an Apply bar and the changes-waiting dot are drawn.
+    #[test]
+    fn every_shape_draws_with_changes_waiting_and_a_page_open() {
+        app_in(|app| {
+            use modules::session::{Field, Tab};
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            app.place = Place::Page(Page::Startup);
+            assert!(app.pending().is_some(), "an Apply bar is wanted");
+            assert!(!app.waiting_groups().is_empty(), "and a dot");
+            let main = window::Id::unique();
+            for width in [1400.0, 900.0, 700.0, 500.0] {
+                let _ = app.update(Message::WindowResized(main, Size::new(width, 700.0)));
+                let _ = app.settings_view();
+                if app.shape() != Shape::Full {
+                    app.sidebar_overlay = true;
+                    let _ = app.settings_view();
+                    app.sidebar_overlay = false;
+                }
+            }
+        });
+    }
+
+    /// The column the content sits in is at most 760 wide, with the same
+    /// margin either side, at least 32 — in every width the window can be.
+    #[test]
+    fn the_content_column_is_at_most_760_with_32_either_side() {
+        app_in(|_app| {
+            let scale = FontScale::default();
+            let gutter = density::row_gutter(scale);
+            for width in [360.0_f32, 520.0, 700.0, 1000.0, 1400.0, 2400.0] {
+                let mut element = centred(Space::new().width(Length::Fill).height(Length::Fixed(10.0)).into(), scale);
+                let node = layout_of(&mut element, width);
+                let capped = &node.children()[0];
+                // The box hangs one gutter out on the left for the dot; the
+                // hairlines, which are the column, start inside it.
+                let (left, right) = (capped.bounds().x + gutter, width - (capped.bounds().x + capped.bounds().width));
+                let column = width - left - right;
+                assert!(column <= 760.01, "{width}: the column is {column}");
+                assert!((left - right).abs() < 0.01, "{width}: margins {left} and {right}");
+                assert!(left >= 32.0 - 0.01, "{width}: the margin is {left}");
+                if width >= 1000.0 {
+                    assert!((column - 760.0).abs() < 0.01, "{width}: wide enough to be 760, is {column}");
+                }
+            }
+        });
+    }
+
     /// A page that is called something else on this machine is called that
     /// everywhere it is named: the results and their trails too, not just
     /// the heading, Home and the group's page.
@@ -2778,6 +3117,24 @@ mod search_tests {
     /// A regression pin of the palette's behaviour, not a new rule: pages
     /// first, then settings, was how the palette listed them and what
     /// Enter took; the results keep it.
+    /// The row Enter would open is the first, and it is drawn held as if
+    /// under the pointer — so Enter's choice is seen before it is made.
+    /// Measured in pixels: the first row's middle is not the page's
+    /// background, the second's is.
+    #[test]
+    fn the_result_enter_opens_is_drawn_held_and_no_other_is() {
+        app_in(|app| {
+            let _ = app.update(Message::SearchChanged("e".into()));
+            assert!(app.results().pages.len() >= 2, "two rows at least");
+            let pixmap = render::pixels(app, 1100.0, 760.0, 1.0);
+            let at = |x: u32, y: u32| pixmap.pixel(x, y).map(|p| (p.red(), p.green(), p.blue())).unwrap();
+            let background = at(1070, 740);
+            assert_ne!(at(640, 144), background, "the first row is held");
+            assert_eq!(at(640, 208), background, "the second is not");
+            assert_eq!(app.results().first().map(|m| matches!(m, Message::Go(_))), Some(true), "and it is what Enter takes");
+        });
+    }
+
     #[test]
     fn pages_match_before_settings() {
         app_in(|app| {
@@ -2957,14 +3314,132 @@ mod search_tests {
     /// Builds `app`'s window. It borrows the app, so it is dropped before
     /// the app is changed.
     fn window_of(app: &App) -> Window<'_> {
+        window_sized(app, iced::Size::new(1100.0, 760.0))
+    }
+
+    /// The same at any size.
+    fn window_sized(app: &App, size: iced::Size) -> Window<'_> {
         let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
         let ui = iced_runtime::user_interface::UserInterface::build(
             app.settings_view(),
-            iced::Size::new(1100.0, 760.0),
+            size,
             iced_runtime::user_interface::Cache::default(),
             &mut renderer,
         );
         Window { ui, renderer }
+    }
+
+    /// What the pointer shows over `at`: Pointer over a link row, and
+    /// nothing special over empty space.
+    fn pointer_over(window: &mut Window<'_>, at: iced::Point) -> iced::mouse::Interaction {
+        let (state, _) = window.ui.update(
+            &[iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: at })],
+            iced::mouse::Cursor::Available(at),
+            &mut window.renderer,
+            &mut iced_runtime::core::clipboard::Null,
+            &mut Vec::new(),
+        );
+        match state {
+            iced_runtime::user_interface::State::Updated { mouse_interaction, .. } => mouse_interaction,
+            iced_runtime::user_interface::State::Outdated => iced::mouse::Interaction::None,
+        }
+    }
+
+    /// The sidebar laid over the page owns the pointer over its whole box
+    /// and the scrim owns it everywhere else: a press on the sidebar's blank
+    /// space reaches nothing under it, a press beside it only closes it, and
+    /// hovering over the page never shows the page's own controls — while
+    /// the sidebar's rows still work.
+    #[test]
+    fn the_overlaid_sidebar_and_its_scrim_keep_every_press_and_hover_from_the_page() {
+        app_in(|app| {
+            // A page with controls everywhere: Startup's draft, a link row
+            // under the sidebar's blank space and a button beside it.
+            use modules::session::{Field, Tab};
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            let main = window::Id::unique();
+            let _ = app.update(Message::WindowResized(main, Size::new(600.0, 760.0)));
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            let size = iced::Size::new(600.0, 760.0);
+            let grid = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| -> Vec<iced::Point> {
+                ys.step_by(12).flat_map(|y| xs.clone().step_by(12).map(move |x| iced::Point::new(x as f32, y as f32))).collect()
+            };
+            let beside = grid(240..596, 90..690);
+            let blank = grid(4..228, 420..740);
+            // Without the overlay the page does have controls to hit here.
+            let (under_reaches, pointer_points) = {
+                let mut page = window_sized(app, size);
+                let mut sent_any = false;
+                let mut pointers = Vec::new();
+                for at in beside.iter().chain(blank.iter()) {
+                    let (_, sent) = drive(&mut page, &left_press(), *at);
+                    sent_any |= sent.iter().any(|m| matches!(m, Message::Session(_)));
+                    if pointer_over(&mut page, *at) == iced::mouse::Interaction::Pointer {
+                        pointers.push(*at);
+                    }
+                }
+                (sent_any, pointers)
+            };
+            assert!(under_reaches, "the page has something to press under the sidebar's area, or this proves nothing");
+            assert!(!pointer_points.is_empty());
+
+            let _ = app.update(Message::ToggleSidebar);
+            assert!(app.sidebar_overlay);
+            // Presses on the sidebar's blank space send nothing at all.
+            for at in &blank {
+                let mut window = window_sized(app, size);
+                let (_, sent) = drive(&mut window, &left_press(), *at);
+                assert!(sent.is_empty(), "a press at {at:?} sent {sent:?}");
+            }
+            // A press beside it sends the close and nothing else.
+            for at in &beside {
+                let mut window = window_sized(app, size);
+                let (_, sent) = drive(&mut window, &left_press(), *at);
+                assert!(sent.iter().all(|m| matches!(m, Message::CloseSidebar)), "a press at {at:?} sent {sent:?}");
+                assert!(!sent.is_empty(), "a press at {at:?} sent nothing: the sidebar would stay open");
+            }
+            // The page's own controls show no pointer through either.
+            let mut window = window_sized(app, size);
+            for at in &pointer_points {
+                assert_ne!(pointer_over(&mut window, *at), iced::mouse::Interaction::Pointer, "{at:?}");
+            }
+            // And the sidebar's own rows still work.
+            let mut window = window_sized(app, size);
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(100.0, 220.0));
+            assert!(matches!(sent.as_slice(), [Message::Go(Place::Group(Group::Power))]), "{sent:?}");
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(100.0, 88.0));
+            assert!(matches!(sent.as_slice(), [Message::Go(Place::Home)]), "{sent:?}");
+        });
+    }
+
+    /// At a width the column does not fill, the Apply bar's content stops
+    /// where the column does, with the band still running to both edges.
+    #[test]
+    fn the_apply_bar_stops_where_the_column_does_even_in_a_narrow_window() {
+        app_in(|app| {
+            use modules::session::{Field, Tab};
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            let main = window::Id::unique();
+            for (width, scale_check) in [(600.0_f32, true), (1100.0, false)] {
+                let _ = app.update(Message::WindowResized(main, Size::new(width, 760.0)));
+                let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+                let pixmap = render::pixels(app, width, 760.0, 1.0);
+                let at = |x: u32, y: u32| pixmap.pixel(x, y).map(|p| (p.red(), p.green(), p.blue())).unwrap();
+                let y = 735;
+                let band = at(width as u32 - 2, y);
+                let pane_left = if scale_check { 0 } else { SIDEBAR_WIDTH as u32 };
+                assert_eq!(at(pane_left + 2, y), band, "{width}: the band runs to the pane's left edge");
+                // Rightmost pixel that is not the band: the Apply button's edge.
+                let last = (0..width as u32 - 1).rev().find(|x| at(*x, y) != band).expect("a button");
+                let gutter = density::row_gutter(FontScale::default());
+                let pane = width - pane_left as f32;
+                // 32 and the gutter in from the pane's right edge, and 4 more for the bar's own padding.
+                let limit = width - (32.0 + gutter) - 4.0 + 1.0;
+                assert!(last as f32 <= limit, "{width} ({pane} pane): the button ends at {last}, past {limit}");
+            }
+        });
     }
 
     fn left_press() -> [iced::Event; 2] {
@@ -3309,6 +3784,13 @@ mod render {
     /// One screen of `app`, drawn offscreen through the software renderer at
     /// `size` logical pixels and `scale`, to `$SHOTS/settings-<name>.png`.
     fn draw(app: &App, shots: &str, name: &str, w: f32, h: f32, scale: f32) {
+        let pixmap = pixels(app, w, h, scale);
+        pixmap.save_png(std::path::Path::new(shots).join(format!("settings-{name}.png"))).unwrap();
+    }
+
+    /// One screen of `app`, drawn offscreen through the software renderer,
+    /// as RGBA.
+    pub(super) fn pixels(app: &App, w: f32, h: f32, scale: f32) -> tiny_skia::Pixmap {
         let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
         let theme = hyprforge_ui::theme::active();
         let font = iced::Font::with_name(Box::leak(theme.font.clone().into_boxed_str()));
@@ -3336,7 +3818,7 @@ mod render {
         for px in pixmap.data_mut().chunks_exact_mut(4) {
             px.swap(0, 2);
         }
-        pixmap.save_png(std::path::Path::new(shots).join(format!("settings-{name}.png"))).unwrap();
+        pixmap
     }
 
     /// The look the pictures are drawn in: the suite's own default theme,
@@ -3515,6 +3997,34 @@ mod render {
                     draw(&app, &shots, &format!("{}-changes-waiting-mock", slug(place)), 1100.0, 760.0, 1.0);
                 }
             }
+            // The narrow shapes: the rail at 860 (laid beside s11), the
+            // rail at the least width the window may have, and nothing at 600
+            // with the toggle at the corner — each as it is, with the sidebar
+            // laid over the page, and with a change waiting (the dot, the
+            // Apply bar). The draft from above is still there.
+            app.power.render_fixture_kept_awake(false, &["Steam"]);
+            for width in [860.0_f32, 760.0, 600.0] {
+                app.window_width = width;
+                for (place, label) in [
+                    (Place::Home, "home"),
+                    (Place::Page(Page::SleepAndHibernate), "sleep"),
+                    (Place::Page(Page::Startup), "startup-draft"),
+                ] {
+                    app.place = place;
+                    app.open_tabs();
+                    for overlay in [false, true] {
+                        if overlay && place == Place::Home {
+                            continue;
+                        }
+                        app.sidebar_overlay = overlay;
+                        let name = format!("narrow-{}-{label}{}", width as u32, if overlay { "-sidebar-over" } else { "" });
+                        draw(&app, &shots, &name, width, 760.0, 1.0);
+                    }
+                }
+            }
+            app.sidebar_overlay = false;
+            app.window_width = 1000.0;
+            app.place = Place::Home;
             {
                 let (fresh, _) = App::new();
                 draw(&fresh, &shots, "home-first-draw", 1100.0, 760.0, 1.0);

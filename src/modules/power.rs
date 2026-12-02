@@ -17,6 +17,7 @@
 
 use crate::module::SettingsModule;
 use hyprforge_power::backend::{BatteryBackend, InhibitBackend, PowerProfilesBackend};
+use hyprforge_power::keep_awake::{self, Mode};
 use hyprforge_power::{
     BatteryError, BatteryInfo, BatteryState, InhibitError, InhibitorInfo, PowerProfile,
     ProfileError, WhatSet,
@@ -47,7 +48,15 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// inhibit independently and neither should hide the other's from the
 /// user.
 const KEEP_AWAKE_WHO: &str = "hyprforge-settings";
+#[cfg(test)]
 const KEEP_AWAKE_WHY: &str = "Keep awake toggle in Settings";
+
+/// Whether the "Keep the screen on too" row is shown, and ticked. `None`
+/// is no row: it exists only while keep awake is on. A holder from an
+/// older build reads as ticked, because it did keep the screen on.
+fn screen_row(held: &Option<WhatSet>) -> Option<bool> {
+    held.as_ref().map(|what| Mode::of(what) == Mode::MachineAndScreen)
+}
 
 /// A load-time failure, reduced to what the screen needs: text to show,
 /// and whether it's the one kind of failure (`Unavailable`, on all three
@@ -195,11 +204,13 @@ enum ProfileDisplayState {
 pub enum Message {
     Refresh,
     Loaded(Loaded),
-    /// The keep-awake checkbox. `true` takes the inhibit, `false`
-    /// releases it — both idempotent on the backend side (see
-    /// `InhibitBackend::take`/`release`'s own doc comments), so a stray
-    /// duplicate here is harmless.
+    /// The keep-awake checkbox. `true` turns keep awake on *plain*,
+    /// `false` turns it off. A repeated `true` while the screen is on too
+    /// re-asserts plain mode (on is always plain); a repeated `false` is a
+    /// no-op. Ignored while an earlier toggle is still running.
     KeepAwakeToggled(bool),
+    /// "Keep the screen on too". Only meaningful while keep awake is on.
+    KeepScreenOnToggled(bool),
     KeepAwakeSet(Result<(), LoadError>),
     /// A profile button pressed. The one message on this screen that
     /// writes — see the module doc comment on being careful with it.
@@ -228,6 +239,10 @@ where
     /// on every refresh, so it doesn't flash away before it's been read —
     /// same reasoning as `bluetooth::BluetoothModule::error`.
     error: Option<String>,
+    /// A keep-awake change is running. The switches keep their old
+    /// position until the refresh, so a second click would race the first
+    /// (two holders being started or stopped at once); it is ignored.
+    keep_awake_busy: bool,
 }
 
 impl<I, Bat, P> PowerModule<I, Bat, P>
@@ -257,6 +272,7 @@ where
             battery: BatteryDisplayState::Unknown,
             profiles: ProfileDisplayState::Unknown,
             error: None,
+            keep_awake_busy: false,
         };
         (module, task)
     }
@@ -329,32 +345,50 @@ where
                 // `InhibitDisplayState::Ready` — guarded again here so a
                 // stray message can't reach the backend from a state
                 // where there's nothing sensible to toggle.
-                if !matches!(self.inhibit, InhibitDisplayState::Ready { .. }) {
+                if !matches!(self.inhibit, InhibitDisplayState::Ready { .. }) || self.keep_awake_busy {
                     return Task::none();
                 }
                 self.error = None;
+                self.keep_awake_busy = true;
                 let backend = Arc::clone(&self.inhibit_backend);
-                if on {
-                    Task::perform(
-                        async move {
-                            backend
-                                .take(WhatSet::keep_awake(), KEEP_AWAKE_WHO, KEEP_AWAKE_WHY)
-                                .await
-                                .map_err(LoadError::from)
-                        },
-                        Message::KeepAwakeSet,
-                    )
-                } else {
-                    Task::perform(
-                        async move { backend.release().await.map_err(LoadError::from) },
-                        Message::KeepAwakeSet,
-                    )
-                }
+                // Always plain when turned on: the screen is a choice made
+                // for one occasion and must not come back overnight.
+                Task::perform(
+                    async move {
+                        keep_awake::set(&*backend, on.then_some(Mode::Machine))
+                            .await
+                            .map_err(LoadError::from)
+                    },
+                    Message::KeepAwakeSet,
+                )
             }
-            Message::KeepAwakeSet(Ok(())) => self.refresh_task(),
+            Message::KeepScreenOnToggled(on) => {
+                // The row exists only while keep awake is on; a stray
+                // message with it off must not reach the backend.
+                if !matches!(self.inhibit, InhibitDisplayState::Ready { held: Some(_), .. })
+                    || self.keep_awake_busy
+                {
+                    return Task::none();
+                }
+                self.error = None;
+                self.keep_awake_busy = true;
+                let backend = Arc::clone(&self.inhibit_backend);
+                Task::perform(
+                    async move { keep_awake::keep_screen_on(&*backend, on).await.map_err(LoadError::from) },
+                    Message::KeepAwakeSet,
+                )
+            }
+            Message::KeepAwakeSet(Ok(())) => {
+                self.keep_awake_busy = false;
+                self.refresh_task()
+            }
             Message::KeepAwakeSet(Err(e)) => {
+                self.keep_awake_busy = false;
                 self.error = Some(e.message);
-                Task::none()
+                // A switch can fail half-way (the new holder started, the
+                // old one would not stop), so show what is really held
+                // rather than waiting for the next poll.
+                self.refresh_task()
             }
             Message::ProfileSelected(profile) => {
                 // Only reachable for a profile the daemon actually
@@ -447,11 +481,24 @@ where
                     toggle(held.is_some(), scale).on_toggle(Message::KeepAwakeToggled),
                     scale,
                 )];
+                // Only while keep awake is on, with no hint: it is a switch,
+                // and nothing about it needs explaining.
+                let shown = screen_row(held);
+                if let Some(checked) = shown {
+                    rows.push(setting_row(
+                        1,
+                        "Keep the screen on too",
+                        None,
+                        toggle(checked, scale).on_toggle(Message::KeepScreenOnToggled),
+                        scale,
+                    ));
+                }
+                let first = 1 + usize::from(shown.is_some());
                 // Each other holder as a row of its own, so "who" and
                 // "why" read as a pair rather than as one long line.
                 for (i, other) in others.iter().enumerate() {
                     rows.push(setting_row(
-                        i + 1,
+                        first + i,
                         other.who.clone(),
                         Some(hint_text(other.why.clone(), scale).into()),
                         chip("holding", Tint::Dim, scale),
@@ -902,8 +949,9 @@ mod tests {
         // executor, so call the backend directly the way
         // `bluetooth.rs`'s equivalent tests do, then simulate the
         // refresh the successful `Task` would have triggered.
-        inhibit.take(WhatSet::keep_awake(), KEEP_AWAKE_WHO, KEEP_AWAKE_WHY).await.unwrap();
+        keep_awake::set(&*inhibit, Some(Mode::Machine)).await.unwrap();
         let held = inhibit.held().await.unwrap();
+        assert_eq!(held, Some(Mode::Machine.what()));
         let _ = m.update(Message::Loaded(loaded_ready(
             held,
             Vec::new(),
@@ -912,6 +960,56 @@ mod tests {
             PowerProfile::Balanced,
         )));
         assert!(matches!(m.inhibit, InhibitDisplayState::Ready { held: Some(_), .. }));
+    }
+
+    #[test]
+    fn the_screen_row_appears_only_while_keep_awake_is_on() {
+        assert_eq!(screen_row(&None), None);
+        assert_eq!(screen_row(&Some(Mode::Machine.what())), Some(false));
+        assert_eq!(screen_row(&Some(WhatSet::keep_awake())), Some(true));
+    }
+
+    #[test]
+    fn a_second_click_while_the_first_is_running_sends_nothing() {
+        let (mut m, _i, _b, _p) = module();
+        let held = Some(Mode::Machine.what());
+        let _ = m.update(Message::Loaded(loaded_ready(
+            held,
+            Vec::new(),
+            None,
+            vec![PowerProfile::Balanced],
+            PowerProfile::Balanced,
+        )));
+        assert_eq!(m.update(Message::KeepScreenOnToggled(true)).units(), 1);
+        assert_eq!(m.update(Message::KeepScreenOnToggled(true)).units(), 0, "same switch again");
+        assert_eq!(m.update(Message::KeepAwakeToggled(false)).units(), 0, "the other switch too");
+        // Once the first finishes, the next click goes through.
+        let _ = m.update(Message::KeepAwakeSet(Ok(())));
+        assert_eq!(m.update(Message::KeepAwakeToggled(false)).units(), 1);
+    }
+
+    #[test]
+    fn a_failed_keep_awake_change_shows_the_error_and_asks_what_is_really_held() {
+        let (mut m, _i, _b, _p) = module();
+        let err = LoadError::from(InhibitError::Refused("still on".to_string()));
+        let task = m.update(Message::KeepAwakeSet(Err(err)));
+        assert_eq!(m.error.as_deref(), Some("still on"));
+        assert_eq!(task.units(), m.refresh_task().units());
+        assert!(task.units() > 0, "a refresh is requested");
+    }
+
+    #[test]
+    fn a_stray_screen_toggle_while_keep_awake_is_off_does_nothing() {
+        let (mut m, _i, _b, _p) = module();
+        let _ = m.update(Message::Loaded(loaded_ready(
+            None,
+            Vec::new(),
+            None,
+            vec![PowerProfile::Balanced],
+            PowerProfile::Balanced,
+        )));
+        let task = m.update(Message::KeepScreenOnToggled(true));
+        assert_eq!(task.units(), 0);
     }
 
     /// A toggle sent while the section isn't in `Ready` (still loading,

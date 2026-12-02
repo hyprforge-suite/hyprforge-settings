@@ -1256,9 +1256,7 @@ impl SettingsModule for DesktopModule {
 impl DesktopModule {
     fn wallpaper_view(&self, scale: FontScale) -> Element<'_, Message> {
         let problems = self.wallpapers.invalid();
-        let mut page = column![group_intro(
-            "Wallpaper",
-            "A wallpaper with no monitor is the fallback: it covers every screen \
+        let mut page = column![intro("A wallpaper with no monitor is the fallback: it covers every screen \
              that hasn't got one of its own, which is what makes a setup survive \
              plugging a different display in.",
             scale,
@@ -1456,9 +1454,7 @@ impl DesktopModule {
     }
 
     fn portal_view(&self, scale: FontScale) -> Element<'_, Message> {
-        let mut page = column![group_intro(
-            "Screen sharing",
-            "What happens when an app asks to capture your screen. These are \
+        let mut page = column![intro("What happens when an app asks to capture your screen. These are \
              read by xdg-desktop-portal-hyprland, which is what Firefox, Chrome \
              and Discord actually talk to.",
             scale,
@@ -1607,9 +1603,7 @@ impl DesktopModule {
     fn sunset_view(&self, scale: FontScale) -> Element<'_, Message> {
         let problems = self.sunset.invalid();
         let mut page = column![
-            group_intro(
-                "Night light",
-                "Each entry holds from its time until the next one. Lower temperatures \
+            intro("Each entry holds from its time until the next one. Lower temperatures \
                  are warmer; 6500K is neutral daylight.",
                 scale,
             ),
@@ -1794,7 +1788,14 @@ fn group<'a>(label: &str, rows: Vec<Element<'a, Message>>, scale: FontScale) -> 
     column![section_label(label, scale), setting_list(rows)].spacing(spacing::SM).into()
 }
 
-/// A page's heading and the one line on what its entries mean.
+/// The one line on what a page's entries mean, for a page whose title
+/// already says what it is: a label that repeated the title would only
+/// say it twice.
+fn intro<'a>(help: &'a str, scale: FontScale) -> Element<'a, Message> {
+    hint_text(help, scale).into()
+}
+
+/// A section's heading and the one line on what its entries mean.
 fn group_intro<'a>(label: &str, help: &'a str, scale: FontScale) -> Element<'a, Message> {
     column![section_label(label, scale), hint_text(help, scale)].spacing(spacing::XS).into()
 }

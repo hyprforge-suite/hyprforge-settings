@@ -28,8 +28,8 @@
 //! | `{"cmd":"status"}`                    | `{"ok":true,"status":{…}}`     |
 //! | unknown / malformed                   | `{"ok":false,"error":"…"}`     |
 //!
-//! `show-screen` names a screen the same way `--screen` does (see
-//! `screen_from_cli` in `main.rs`) — an unrecognised name is refused with
+//! `show-screen` names a place the same way `--screen` does (see
+//! `place_from_cli` in `places.rs`: a page, `home` or `group:<name>`) — an unrecognised name is refused with
 //! an error response, exactly like an unrecognised `--screen` argument is
 //! refused at the command line, rather than silently falling back to
 //! whatever screen happened to be open.
@@ -51,8 +51,8 @@
 //! response, and — for a validated `show-screen` — forward the raw
 //! screen name to whatever's listening on the channel it was given.
 //! `main.rs`'s subscription is the other end of that channel: it is the
-//! one place that turns a screen name back into a `Screen` (through the
-//! same `screen_from_cli` the command line already uses) and decides to
+//! one place that turns a screen name back into a `Place` (through the
+//! same `place_from_cli` the command line already uses) and decides to
 //! focus the window. That keeps one source of truth for "which names are
 //! screens" instead of this module growing a second copy of `Screen`.
 //!
@@ -170,7 +170,7 @@ fn err(message: impl Into<String>) -> Response {
 /// validated `show-screen` — which screen name to hand upstream. No I/O
 /// happens in here, and it does not know what a `Screen` or a `Message`
 /// is: `is_known_screen` is the same validity check `--screen` uses
-/// (`crate::screen_name_is_known`, wrapping `screen_from_cli`), passed in
+/// (`crate::screen_name_is_known`, wrapping `place_from_cli`), passed in
 /// so this stays testable with a fake screen list and so there is one
 /// source of truth for "which names are screens" rather than two.
 ///

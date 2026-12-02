@@ -1,5 +1,4 @@
 use hyprforge_ui::theme::FontScale;
-use hyprforge_ui::widgets::Tint;
 use iced::{Element, Subscription, Task};
 
 /// Shared shape for anything hosted inside the Settings app shell, modeled
@@ -61,12 +60,6 @@ pub trait SettingsModule {
     /// by its title regardless — the shell does that part.
     fn search_entries(&self) -> Vec<SearchEntry<Self::Message>> {
         Vec::new()
-    }
-
-    /// A short mark at the end of this page's sidebar entry: a count, an
-    /// interface name, or a dot for a live connection.
-    fn nav_badge(&self) -> Option<NavBadge> {
-        None
     }
 }
 
@@ -144,15 +137,6 @@ pub fn value_text(value: &hyprforge_core::hlconfig::Value) -> String {
         Value::Pair([x, y]) => format!("{x}, {y}"),
         Value::Text(t) => t.clone(),
     }
-}
-
-/// What a sidebar entry can carry beside its label.
-#[derive(Debug, Clone, PartialEq)]
-pub enum NavBadge {
-    /// Dim mono text — `14`, `wlan0`.
-    Text(String),
-    /// A dot in a state colour — a device connected, a radio on.
-    Dot(Tint),
 }
 
 #[cfg(test)]

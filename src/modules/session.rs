@@ -653,7 +653,7 @@ impl SessionModule {
             body = body.push(fields);
         }
         body = body.push(secondary_button("Add a program").on_press(Message::Added(Tab::Autostart)));
-        section("Autostart", scale, body)
+        card(body)
     }
 
     fn environment_view(&self, scale: FontScale) -> Element<'_, Message> {
@@ -695,7 +695,7 @@ impl SessionModule {
             body = body.push(fields);
         }
         body = body.push(secondary_button("Add a variable").on_press(Message::Added(Tab::Environment)));
-        section("Environment", scale, body)
+        card(body)
     }
 
     fn gestures_view(&self, scale: FontScale) -> Element<'_, Message> {
@@ -774,7 +774,7 @@ impl SessionModule {
             body = body.push(fields);
         }
         body = body.push(secondary_button("Add a gesture").on_press(Message::Added(Tab::Gestures)));
-        section("Gestures", scale, body)
+        card(body)
     }
 
     fn permissions_view(&self, scale: FontScale) -> Element<'_, Message> {
@@ -823,8 +823,26 @@ impl SessionModule {
             body = body.push(fields);
         }
         body = body.push(secondary_button("Add a rule").on_press(Message::Added(Tab::Permissions)));
-        section("Permissions", scale, body)
+        card(body)
     }
+}
+
+/// A list's card. Unlabelled: each list is a page of its own now, titled
+/// by the shell, and a label over it would only repeat the title.
+fn card<'a>(body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(body.into())
+        .padding(spacing::MD)
+        .width(Length::Fill)
+        .style(|_theme: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(hyprforge_ui::theme::surface::card())),
+            border: iced::Border {
+                radius: hyprforge_ui::density::card_radius().into(),
+                width: 1.0,
+                color: hyprforge_ui::theme::surface::card_border(),
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 /// The head of one entry in any of the four lists: what it is, a switch

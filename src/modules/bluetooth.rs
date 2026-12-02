@@ -243,15 +243,6 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
         Some(secondary_button("Refresh").on_press(Message::Refresh).into())
     }
 
-    /// A dot while anything is connected — the one fact worth seeing from
-    /// another page, because it is the one that changes on its own.
-    fn nav_badge(&self) -> Option<crate::module::NavBadge> {
-        self.devices
-            .iter()
-            .any(|d| d.connected)
-            .then_some(crate::module::NavBadge::Dot(hyprforge_ui::widgets::Tint::Success))
-    }
-
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Refresh => {

@@ -358,15 +358,6 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
         )
     }
 
-    /// A dot while on a wireless network, so the sidebar says "online"
-    /// from any page.
-    fn nav_badge(&self) -> Option<crate::module::NavBadge> {
-        self.status
-            .as_ref()
-            .and_then(|s| s.connected_to.as_ref())
-            .map(|_| crate::module::NavBadge::Dot(hyprforge_ui::widgets::Tint::Success))
-    }
-
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Refresh => {

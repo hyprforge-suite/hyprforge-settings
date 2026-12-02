@@ -1109,12 +1109,8 @@ impl SettingsModule for WindowRulesModule {
     }
 
     // No subtitle: it was the rule count, which the sidebar's badge
-    // already says — the same number twice, once in config type.
-
-    /// How many rules there are, as in the mockup's `Window rules  14`.
-    fn nav_badge(&self) -> Option<crate::module::NavBadge> {
-        (!self.rules.is_empty()).then(|| crate::module::NavBadge::Text(self.rules.len().to_string()))
-    }
+    // said — the same number twice, once in config type. The sidebar
+    // draws no counts now.
 
 
     fn update(&mut self, message: Message) -> Task<Message> {

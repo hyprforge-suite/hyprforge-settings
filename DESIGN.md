@@ -6,8 +6,27 @@ The source is the Settings mockup — the same design language as Files'
 workspaces, Network, Sound, Keybinds, the display keep/revert prompt, a
 global search palette, and Power & battery.
 
-**Shell: `1b`.** The mockup settles it — everything from `1c` on is drawn in
-`1b` chrome — and Files already uses it, so the two apps share one frame.
+**Direction C.** The shell is the owner's pick of 2026-12-01 ("a much better
+more inviting look"), replacing the mockup's `1b`. The rules are
+`.forge/settings/design-c.json`, the grouping is candidate `a` of
+`grouping.json`, and the pictures are `s01`–`s11`.
+
+- **Three levels.** Home, a group's page, a page — and a sub-page under a
+  page (`src/places.rs`, pure: `Group`, `Page`, `Place`). The sidebar is the
+  toggle and the search field on one line, then Home, a gap and seven
+  groups: Connections, Devices, Power, Desktop, Apps, People and privacy,
+  System. It never lists page names; the group holding what is on screen
+  keeps the selection at every level.
+- **Home** is link rows and nothing else — no switch, slider or button — and
+  a row opens the page itself. Its first row, Finish setting up, is there
+  while Set up reports steps left; that replaces the old first-launch jump
+  to Set up. A group's page is link rows too.
+- **Every page** has a breadcrumb above its title (empty, but the same
+  height, on Home and group pages). Each crumb is a link. Alt+Left, the
+  mouse's back button and Backspace outside a field go up one level.
+- **The pages keep their bodies** and sit in the new frame until each is
+  redesigned; the program a page talks to shows under its title only while
+  Show config names is on.
 
 ## The rules, the same as Files'
 
@@ -39,11 +58,10 @@ Every sizing is a ratio of the Theme at 100% scale (`hyprforge-ui`'s
   sliders, segmented choice, inset field and dropdown styles, chips, keycaps,
   config lines, striped setting rows, page header, hero card, pending bar,
   countdown ring; drawn page, signal and battery marks (`crates/hyprforge-ui/src/glyph.rs`).
-- **The shell** (`src/main.rs`): header bar with the search field and a
-  live/pending chip, the sidebar in the mockup's four groups (System,
-  Connectivity, Hyprland, Personal), page headers drawn by the shell, one
-  scroll area, one pending-changes bar for every page, and the search palette
-  over every page, setting and config key.
+- **The shell** (`src/main.rs`): the sidebar of Home and seven groups, a
+  breadcrumb and title drawn by the shell over every place, one scroll area,
+  one pending-changes bar for every page, and the search palette over every
+  page, setting and config key (until search results replace it).
 - **Pages**: the catalogue pages as striped rows with each setting's config
   line; Displays' arrangement canvas and rows; the keep/revert countdown;
   Keybinds as a table and its editor; Windows & workspaces' Writes block;
@@ -65,13 +83,13 @@ Every sizing is a ratio of the Theme at 100% scale (`hyprforge-ui`'s
 - **No Sound, Users or Notifications entries**: there is no module behind
   them, and an entry that opens onto nothing is a promise the app does not
   keep.
-- **Windows & workspaces' config block sits above the rows**, not beside
-  them: the content column is 880px, and a second column would squeeze both.
+- **Windows and tiling's config block sits above the rows**, not beside
+  them: the content column is 760px, and a second column would squeeze both.
 - **Power profiles say what power-profiles-daemon does**, not the mockup's
   "60 Hz, no blur".
 - **No sidebar footer with the config path**: each page writes its own TOML
   and generated Lua, so one path there would be false for most pages. The
-  header's live/pending chip says whether anything is unwritten.
+  Apply bar says whether anything is unwritten.
 
 ## Deferred — each needs a backend, not a restyle
 

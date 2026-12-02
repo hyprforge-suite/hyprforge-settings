@@ -29,7 +29,7 @@
 //! which pages a finished job touched, and the shell reloads them before
 //! anything else can save.
 
-use crate::module::{NavBadge, SearchEntry, SettingsModule};
+use crate::module::{SearchEntry, SettingsModule};
 use hyprforge_setup::record::Record;
 use hyprforge_setup::{Env, Item, Outcome, RealSystem, State, System, ITEMS};
 use hyprforge_ui::density;
@@ -41,20 +41,6 @@ use hyprforge_ui::widgets::{
 use iced::widget::{column, row, Column};
 use iced::{Alignment, Element, Length, Task};
 use std::collections::BTreeMap;
-use std::time::Duration;
-
-/// How long after the window opens the first check may still move it to
-/// this page.
-///
-/// The check runs off the UI thread so the window never waits for it,
-/// which means it can land after the window is up. Normally that is a
-/// few hundred milliseconds — a handful of `systemctl is-enabled` and one
-/// `hyprctl binds` — and the page is in place before anyone has read the
-/// one it replaced. A check slower than this (a `systemctl` that is
-/// timing out) would instead yank the window away from a page someone is
-/// already using; past this, Settings stays where it opened and the
-/// sidebar entry's count says there is something to do.
-pub const FIRST_LAUNCH_GRACE: Duration = Duration::from_secs(2);
 
 /// What one check found: each item's state, in [`ITEMS`] order, and what
 /// setup has recorded doing.
@@ -65,8 +51,6 @@ pub struct Report {
     /// both refuse then (the library does), so the page offers neither
     /// and says why.
     pub record: Result<Record, String>,
-    /// Whether `setup.toml` exists at all — see [`opens_first`].
-    pub has_record: bool,
 }
 
 /// What a finished apply, undo or "Turn off for me" did.
@@ -124,26 +108,7 @@ fn check(env: &Env, sys: &dyn System) -> Report {
     Report {
         states: hyprforge_setup::check_all(env, sys),
         record: hyprforge_setup::record::load(&env.setup_toml()).map_err(|e| e.to_string()),
-        has_record: hyprforge_setup::has_record(env),
     }
-}
-
-/// Whether the first check should move a newly opened window here: setup
-/// has never recorded anything, and something is still to do.
-///
-/// Both halves matter. "Never recorded" alone would open this page on
-/// every launch for someone who looked at it once and ticked nothing;
-/// "something to do" alone would open it forever for someone who chose
-/// to leave an item off.
-pub fn opens_first(report: &Report) -> bool {
-    !report.has_record && report.states.iter().any(|(_, s)| s.is_todo())
-}
-
-/// [`opens_first`], for the shell: only while it is still `waiting` —
-/// nobody asked for a page with `--screen` and nobody has moved — and
-/// only within [`FIRST_LAUNCH_GRACE`] of the window opening.
-pub fn should_open_on_setup(waiting: bool, elapsed: Duration, report: &Report) -> bool {
-    waiting && elapsed <= FIRST_LAUNCH_GRACE && opens_first(report)
 }
 
 /// Which other pages hold an in-memory copy of a file a job changed.
@@ -312,6 +277,13 @@ impl SetupModule {
             .filter(|(item, state)| state.is_todo() && self.ticked.get(item.id).copied().unwrap_or(false))
             .map(|(item, _)| item.id)
             .collect()
+    }
+
+    /// Whether the first check found anything still to do: Home's first
+    /// row, "Finish setting up". Nothing until the check has answered —
+    /// a row appears, it never vanishes under the pointer.
+    pub(crate) fn steps_left(&self) -> bool {
+        self.todo_count() > 0
     }
 
     fn todo_count(&self) -> usize {
@@ -503,16 +475,6 @@ impl SettingsModule for SetupModule {
             .map(|item| SearchEntry { label: item.label, key: item.id, value: state(item.id), reveal: Vec::new() })
             .collect()
     }
-
-    /// How many steps are still to do, so the sidebar says so from any
-    /// page — the way back here for someone who opened Settings after
-    /// [`FIRST_LAUNCH_GRACE`] passed.
-    fn nav_badge(&self) -> Option<NavBadge> {
-        match self.todo_count() {
-            0 => None,
-            n => Some(NavBadge::Text(n.to_string())),
-        }
-    }
 }
 
 impl SetupModule {
@@ -611,46 +573,6 @@ mod tests {
 
     fn report(r: &Rig) -> Report {
         check(&r.env, &r.sys)
-    }
-
-    #[test]
-    fn a_first_launch_with_nothing_recorded_and_something_to_do_opens_on_set_up() {
-        let r = rig();
-        assert!(opens_first(&report(&r)));
-        assert!(should_open_on_setup(true, Duration::from_millis(300), &report(&r)));
-    }
-
-    /// Once setup has recorded anything, it is not a first launch, even
-    /// with items left to do — someone chose to leave them.
-    #[test]
-    fn a_launch_after_setup_recorded_something_opens_as_usual() {
-        let r = rig();
-        hyprforge_setup::apply(&r.env, &r.sys, &["bind-files"]).unwrap();
-        let after = report(&r);
-        assert!(after.states.iter().any(|(_, s)| s.is_todo()));
-        assert!(!opens_first(&after));
-    }
-
-    #[test]
-    fn a_launch_with_nothing_to_do_opens_as_usual() {
-        let r = rig();
-        let mut nothing = report(&r);
-        for (_, s) in &mut nothing.states {
-            *s = State::Done;
-        }
-        assert!(!nothing.has_record);
-        assert!(!opens_first(&nothing));
-    }
-
-    /// `--screen` asked for a page: the first check never overrides it,
-    /// and neither does one that came back too late or after the user
-    /// moved.
-    #[test]
-    fn a_requested_screen_or_a_slow_check_keeps_the_window_where_it_is() {
-        let r = rig();
-        let rep = report(&r);
-        assert!(!should_open_on_setup(false, Duration::from_millis(10), &rep), "--screen wins");
-        assert!(!should_open_on_setup(true, FIRST_LAUNCH_GRACE + Duration::from_millis(1), &rep));
     }
 
     /// Apply sends exactly the switched-on to-do items, in apply order —

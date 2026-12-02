@@ -2,6 +2,7 @@ mod ipc;
 mod look;
 mod module;
 mod modules;
+mod places;
 mod prefs;
 mod search;
 mod setup_cli;
@@ -10,10 +11,13 @@ mod singleton;
 use hyprforge_ui::density;
 use hyprforge_ui::theme::{app_theme, spacing, surface, text, text_dim, FontScale};
 use hyprforge_ui::widgets::{
-    chip, config_line, countdown_ring, hint_text, page_header, pending_bar, primary_button, scaled_text, search_field, secondary_button,
-    section_label, selectable_row_style, setting_list, setting_row, status_dot, toggle, Tint,
+    config_line, countdown_ring, hint_text, page_heading, pending_bar, primary_button, scaled_text, search_field, secondary_button,
+    section_label, selectable_row_style, setting_list, setting_row, toggle, Crumb, LinkRow,
 };
-use crate::module::{NavBadge, Pending, SearchEntry, SettingsModule};
+use crate::module::{Pending, SearchEntry, SettingsModule};
+use crate::places::{
+    groups_among, home_rows, place_from_cli, Group, Page, Place, SidebarRow, Sign,
+};
 use iced::keyboard::{self, key, Key};
 use iced::widget::{column, container, operation, row, Id, Space};
 use iced::{window, Background, Element, Length, Size, Subscription, Task, Theme};
@@ -35,70 +39,39 @@ use modules::app_keys::AppKeysModule;
 use modules::tray::TrayModule;
 use modules::window_rules::WindowRulesModule;
 
-/// Opens the app on one screen: `hyprforge-settings --screen network`.
+/// Opens the app somewhere: `hyprforge-settings --screen network`.
 ///
 /// Deep-linking, the way `gnome-control-center wifi` does it, so a
 /// desktop entry or a notification can point at the page it is about
-/// rather than at the front door.
+/// rather than at the front door. The names are [`places::place_from_cli`]'s:
+/// every name the app has ever answered to, every page's own, `home` and
+/// `group:<name>`.
 ///
 /// It is also what makes a screen reviewable. Proving a page *looks*
 /// right means opening it and taking a picture, and without this there
-/// is no way to reach one from outside the app — Ctrl+1..3 cover three
-/// of the nineteen pages, and injecting a click needs tooling that is not
-/// on every machine. A screenshot is how the `web-colors` bug was found;
-/// this is what makes taking one repeatable.
-fn screen_from_cli(name: &str) -> Option<Screen> {
-    let screen = match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-        "displays" | "monitors" => Screen::Monitors,
-        "power" | "battery" => Screen::Power,
-        "keyboard-mouse" | "input" | "keyboard" | "mouse" => Screen::Input,
-        "default-apps" | "defaults" | "applications" => Screen::DefaultApps,
-        "network" | "wifi" | "wi-fi" => Screen::Network,
-        "bluetooth" | "bt" => Screen::Bluetooth,
-        "windows" | "workspaces" | "windows-workspaces" => Screen::WindowsWorkspaces,
-        "keybinds" | "shortcuts" => Screen::Shortcuts,
-        "animations" => Screen::Animations,
-        "window-rules" | "windowrules" | "rules" => Screen::WindowRules,
-        // `keep-awake` is the tray's name for it, and has been since
-        // before idle was a page of its own.
-        "idle" | "keep-awake" | "idle-lock" => Screen::Idle,
-        // `session` was the one page these four lists were tabs of, and it
-        // always opened on its first — so it still opens there. procman's
-        // "Open Settings" button sends it.
-        "session" | "autostart" | "startup" => Screen::Startup,
-        "environment" => Screen::Environment,
-        "gestures" => Screen::Gestures,
-        "privacy" | "permissions" => Screen::Permissions,
-        "advanced" | "system" => Screen::System,
-        "appearance" | "theme" => Screen::Appearance,
-        // `desktop` was the screen these four pages were tabs of, and it
-        // always opened on its first — so it still opens there.
-        "wallpaper" | "desktop" => Screen::Wallpaper,
-        "night-light" | "nightlight" => Screen::NightLight,
-        "screen-sharing" | "screensharing" => Screen::Sharing,
-        "tray" => Screen::Tray,
-        "app-shortcuts" | "app-keys" => Screen::AppShortcuts,
-        // What `--setup` hands a running window when it finds one open,
-        // so the wording matches the flag rather than the page title.
-        "setup" | "set-up" | "get-started" => Screen::Setup,
-        _ => return None,
-    };
-    Some(screen)
-}
-
-/// The same validity check `--screen` uses, wrapped as a plain `fn(&str)
-/// -> bool` so `ipc::handle_line` can validate a `show-screen` request
-/// without knowing what a `Screen` is — one source of truth for "which
-/// names are screens" shared between the command line and the control
-/// socket.
+/// is no way to reach one from outside the app. A screenshot is how the
+/// `web-colors` bug was found; this is what makes taking one repeatable.
+///
+/// The same validity check `show-screen` uses, wrapped as a plain `fn(&str)
+/// -> bool` so `ipc::handle_line` can validate a request without knowing
+/// what a `Place` is — one source of truth for "which names are
+/// screens" shared between the command line and the control socket.
 pub(crate) fn screen_name_is_known(name: &str) -> bool {
-    screen_from_cli(name).is_some()
+    place_from_cli(name).is_some()
 }
 
-/// Every name [`screen_from_cli`] accepts, for the usage message. The
-/// aliases are deliberately left out: one canonical name per screen is
-/// what a help text is for.
+/// Every name [`place_from_cli`] accepts that is worth a line of help. The
+/// aliases are deliberately left out: one canonical name per page is what
+/// a help text is for.
 const SCREEN_NAMES: &[&str] = &[
+    "home",
+    "group:connections",
+    "group:devices",
+    "group:power",
+    "group:desktop",
+    "group:apps",
+    "group:people-and-privacy",
+    "group:system",
     "setup",
     "displays",
     "power",
@@ -125,7 +98,9 @@ const SCREEN_NAMES: &[&str] = &[
     "app-shortcuts",
 ];
 
-const SIDEBAR_WIDTH: f32 = 240.0;
+/// The sidebar's width. Settings' own: procman passes its own to the same
+/// widget.
+const SIDEBAR_WIDTH: f32 = 232.0;
 
 /// The most pages the palette lists, and the most rows in each of its
 /// other two groups. Enough to find what you meant; past this the query
@@ -140,9 +115,9 @@ const PALETTE_WIDTH: f32 = 640.0;
 
 /// What the palette found, in the order Enter would take it.
 struct Palette {
-    pages: Vec<Screen>,
-    settings: Vec<(Screen, SearchEntry<Message>)>,
-    keys: Vec<(Screen, SearchEntry<Message>)>,
+    pages: Vec<Page>,
+    settings: Vec<(Page, SearchEntry<Message>)>,
+    keys: Vec<(Page, SearchEntry<Message>)>,
 }
 
 impl Palette {
@@ -150,29 +125,40 @@ impl Palette {
     /// first key — the same order the palette draws them in, so the
     /// highlighted row is always the one that gets taken.
     fn first(&self) -> Option<Message> {
-        if let Some(screen) = self.pages.first() {
-            return Some(Message::Navigate(*screen));
+        if let Some(page) = self.pages.first() {
+            return Some(Message::Go(Place::Page(*page)));
         }
         self.settings
             .first()
             .or(self.keys.first())
-            .map(|(screen, entry)| Message::Reveal(*screen, entry.reveal.clone()))
+            .map(|(page, entry)| Message::Reveal(*page, entry.reveal.clone()))
     }
 }
 
-/// A sidebar page mark's box at 100%. The mark itself fills most of it;
-/// at the view marks' smaller size an outline beside a 13px label read
-/// as a speck.
-const NAV_MARK_BASE: f32 = 19.0;
-const CONTENT_MAX_WIDTH: f32 = 880.0;
+/// A row's mark's box at 100%, in the sidebar.
+const NAV_MARK_BASE: f32 = 20.0;
+/// And on Home and a group's page, where the mark leads a larger row.
+const ROW_MARK_BASE: f32 = 22.0;
 
-/// A page's content, capped at a readable width and centred in the
-/// pane, GNOME-style. Left-aligning a capped column in a very wide window
-/// dumps all the slack on one side, which reads as a broken layout;
+/// A page's content in the pane: the library's column, centred, with at
+/// least 32 either side. Left-aligning a capped column in a very wide
+/// window dumps all the slack on one side, which reads as a broken layout;
 /// splitting it evenly reads as deliberate margin.
-fn centred(content: Element<'_, Message>) -> Element<'_, Message> {
-    let capped = container(content).max_width(CONTENT_MAX_WIDTH).width(Length::Fill);
-    container(capped).width(Length::Fill).center_x(Length::Fill).into()
+///
+/// The cap is for the *hairlines* — the content column proper. The list's
+/// "changes waiting" dot hangs one gutter to its left, and the title and
+/// crumbs start at the hairline, so the box is one gutter wider than the
+/// column and that extra hangs out on the left. It is centred in what is
+/// left after the same gutter is taken from the right, which is what puts
+/// the column itself in the middle.
+fn centred(content: Element<'_, Message>, scale: FontScale) -> Element<'_, Message> {
+    let gutter = density::row_gutter(scale);
+    let capped = container(content).max_width(density::content_column_max(scale) + gutter).width(Length::Fill);
+    container(capped)
+        .width(Length::Fill)
+        .center_x(Length::Fill)
+        .padding(iced::Padding { top: scale.apply(32.0), right: scale.apply(32.0) + gutter, bottom: scale.apply(32.0), left: scale.apply(32.0) })
+        .into()
 }
 
 /// This window's application id (X11 `WM_CLASS` / Wayland `app_id`).
@@ -187,7 +173,7 @@ const APP_ID: &str = "hyprforge-settings";
 
 /// Set once from `--screen` before iced starts. A static because
 /// `iced::daemon` builds the app from a function taking no arguments.
-static INITIAL_SCREEN: std::sync::OnceLock<Screen> = std::sync::OnceLock::new();
+static INITIAL_PLACE: std::sync::OnceLock<Place> = std::sync::OnceLock::new();
 
 /// Set from `--search`: text to open the window with in the search
 /// field, palette showing.
@@ -284,7 +270,7 @@ fn main() -> iced::Result {
     // The raw string, not the parsed `Screen` — this is what travels over
     // the control socket if another instance turns out to already be
     // running (see below). The running instance validates it again
-    // independently through the same `screen_from_cli`, so there is one
+    // independently through the same `place_from_cli`, so there is one
     // source of truth either way; this process validating it too, up
     // front, is what lets a typo be reported here even when nothing is
     // running yet to hand it off to.
@@ -309,14 +295,14 @@ fn main() -> iced::Result {
             );
             std::process::exit(2);
         };
-        match screen_from_cli(&value) {
-            Some(screen) => {
-                INITIAL_SCREEN.set(screen).ok().unwrap_or(());
+        match place_from_cli(&value) {
+            Some(place) => {
+                INITIAL_PLACE.set(place).ok().unwrap_or(());
                 requested_screen = Some(value);
             }
             None => {
                 // Naming a screen that does not exist is a typo worth
-                // reporting, not a silent fall back to Monitors.
+                // reporting, not a silent fall back to Home.
                 eprintln!("hyprforge-settings: no screen called {value:?}");
                 eprintln!("  known screens: {}", SCREEN_NAMES.join(", "));
                 std::process::exit(2);
@@ -375,14 +361,6 @@ fn main() -> iced::Result {
         .theme(App::theme)
         .subscription(App::subscription)
         .run()
-}
-
-/// Whether the first Set up check may still choose the opening page:
-/// only when `--screen` did not. A deep link is somebody asking for a
-/// page — the tray's network icon, a notification — and opening Set up
-/// over it would answer a question nobody asked.
-fn first_launch_waits(initial: Option<Screen>) -> bool {
-    initial.is_none()
 }
 
 /// Settings for the main window, opened on boot.
@@ -562,7 +540,7 @@ async fn focus_self() {
     }
 }
 
-/// A page in the sidebar.
+/// One of the old screens: *what draws a page's body*.
 ///
 /// Not the same thing as a module: Appearance's three tabs and Desktop's
 /// four are pages of their own, each backed by the one module that holds
@@ -595,64 +573,34 @@ enum Screen {
 }
 
 impl Screen {
-    fn title(self) -> &'static str {
-        match self {
-            Screen::Monitors => "Displays",
-            Screen::Power => "Power & battery",
-            Screen::Input => "Keyboard & mouse",
-            Screen::DefaultApps => "Default apps",
-            Screen::Network => "Network",
-            Screen::Bluetooth => "Bluetooth",
-            Screen::WindowsWorkspaces => "Windows & workspaces",
-            Screen::Shortcuts => "Keybinds",
-            Screen::Animations => "Animations",
-            Screen::WindowRules => "Window rules",
-            Screen::Idle => "Idle & lock",
-            // Session's four lists, one page each. The names are the
-            // ones grouping candidate a gives them.
-            Screen::Startup => "Startup",
-            Screen::Environment => "Environment variables",
-            Screen::Gestures => "Touchpad gestures",
-            Screen::Permissions => "Privacy",
-            Screen::System => "Advanced",
-            Screen::Appearance => "Appearance",
-            Screen::Wallpaper => "Wallpaper",
-            Screen::NightLight => "Night light",
-            Screen::Sharing => "Screen sharing",
-            Screen::Tray => "Tray",
-            Screen::AppShortcuts => "App shortcuts",
-            Screen::Setup => "Set up",
-        }
-    }
-
-    /// The mark beside this page in the sidebar.
-    fn glyph(self) -> hyprforge_ui::glyph::Page {
-        use hyprforge_ui::glyph::Page;
-        match self {
-            Screen::Monitors => Page::Display,
-            Screen::Power => Page::Power,
-            Screen::Input => Page::Keyboard,
-            Screen::DefaultApps => Page::Apps,
-            Screen::Network => Page::Network,
-            Screen::Bluetooth => Page::Bluetooth,
-            Screen::WindowsWorkspaces => Page::Windows,
-            Screen::Shortcuts => Page::Keybinds,
-            Screen::Animations => Page::Animation,
-            Screen::WindowRules => Page::WindowRules,
-            Screen::Idle => Page::Idle,
-            Screen::Startup | Screen::Permissions => Page::Session,
-            Screen::Environment => Page::Advanced,
-            Screen::Gestures => Page::Keyboard,
-            Screen::System => Page::Advanced,
-            Screen::Appearance => Page::Appearance,
-            Screen::Wallpaper => Page::Wallpaper,
-            Screen::NightLight => Page::NightLight,
-            Screen::Sharing => Page::ScreenSharing,
-            Screen::Tray => Page::Tray,
-            Screen::AppShortcuts => Page::Keybinds,
-            Screen::Setup => Page::Setup,
-        }
-    }
+    /// Every screen, for tests that walk them. Kept honest by an
+    /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
+    #[cfg(test)]
+    const ALL: [Screen; 23] = [
+        Screen::Monitors,
+        Screen::Power,
+        Screen::Input,
+        Screen::DefaultApps,
+        Screen::Network,
+        Screen::Bluetooth,
+        Screen::WindowsWorkspaces,
+        Screen::Shortcuts,
+        Screen::Animations,
+        Screen::WindowRules,
+        Screen::Idle,
+        Screen::Startup,
+        Screen::Environment,
+        Screen::Gestures,
+        Screen::Permissions,
+        Screen::System,
+        Screen::Appearance,
+        Screen::Wallpaper,
+        Screen::NightLight,
+        Screen::Sharing,
+        Screen::Tray,
+        Screen::AppShortcuts,
+        Screen::Setup,
+    ];
 
     /// The module that holds this page's state and draws its body.
     fn host(self) -> Host {
@@ -736,73 +684,57 @@ enum Host {
     Setup,
 }
 
-/// A group of pages in the sidebar — the mockup's four.
-struct NavCategory {
-    label: &'static str,
-    screens: &'static [Screen],
+/// What draws a page's body. A page keeps its body until it is redesigned;
+/// a redesigned page that the shell assembles from a module's pieces gets
+/// a second kind then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Body {
+    Old(Screen),
 }
 
-/// The sidebar, in the mockup's grouping: the machine, what it connects
-/// to, the compositor, and the person using it.
-///
-/// Pages the mockup does not draw sit in the nearest group — Default apps
-/// with the machine, Tray and the desktop daemons' pages with the person.
-/// The mockup's Sound, Users and Notifications have no page here: an
-/// entry that opened onto nothing would be a promise the app does not
-/// keep.
-const NAV: &[NavCategory] = &[
-    // First, above the machine: it is where a fresh install starts, and
-    // its count beside it says whether anything is still left — which is
-    // the way back here for whoever dismissed it on first launch.
-    NavCategory { label: "Get started", screens: &[Screen::Setup] },
-    NavCategory {
-        label: "System",
-        screens: &[Screen::Monitors, Screen::Power, Screen::Input, Screen::DefaultApps],
-    },
-    NavCategory {
-        label: "Connectivity",
-        screens: &[Screen::Network, Screen::Bluetooth],
-    },
-    NavCategory {
-        // "Desktop", not "Hyprland": what the pages are about, not what
-        // program reads them — the same pages would be here under any
-        // compositor.
-        label: "Desktop",
-        screens: &[
-            Screen::WindowsWorkspaces,
-            Screen::Shortcuts,
-            Screen::Animations,
-            Screen::WindowRules,
-            Screen::Idle,
-            Screen::Startup,
-            Screen::Environment,
-            Screen::Gestures,
-            Screen::Permissions,
-            Screen::System,
-        ],
-    },
-    NavCategory {
-        label: "Personal",
-        screens: &[
-            Screen::Appearance,
-            Screen::Wallpaper,
-            Screen::NightLight,
-            Screen::Sharing,
-            Screen::Tray,
-            Screen::AppShortcuts,
-        ],
-    },
-];
+/// What draws `page`. Every old screen is drawn by exactly one page —
+/// nothing from before the regroup is lost, and nothing is drawn twice.
+fn body(page: Page) -> Body {
+    Body::Old(match page {
+        Page::Network => Screen::Network,
+        Page::Bluetooth => Screen::Bluetooth,
+        Page::Sharing => Screen::Sharing,
+        Page::Displays => Screen::Monitors,
+        Page::NightLight => Screen::NightLight,
+        Page::KeyboardAndMouse => Screen::Input,
+        Page::TouchpadGestures => Screen::Gestures,
+        Page::BatteryAndPower => Screen::Power,
+        Page::SleepAndHibernate => Screen::Idle,
+        Page::Appearance => Screen::Appearance,
+        Page::Animations => Screen::Animations,
+        Page::Wallpaper => Screen::Wallpaper,
+        Page::WindowsAndTiling => Screen::WindowsWorkspaces,
+        Page::WindowRules => Screen::WindowRules,
+        Page::KeyboardShortcuts => Screen::Shortcuts,
+        Page::AppShortcuts => Screen::AppShortcuts,
+        Page::Tray => Screen::Tray,
+        Page::DefaultApps => Screen::DefaultApps,
+        Page::Startup => Screen::Startup,
+        Page::EnvironmentVariables => Screen::Environment,
+        Page::Privacy => Screen::Permissions,
+        Page::SetUp => Screen::Setup,
+        Page::Advanced => Screen::System,
+    })
+}
 
 #[derive(Debug, Clone)]
 enum Message {
-    Navigate(Screen),
+    /// Open a place: Home, a group's page or a page.
+    Go(Place),
+    /// One level up — see [`Place::up`]. Alt+Left, Backspace outside a
+    /// field, and the mouse's back button.
+    Back,
     SearchChanged(String),
     /// Enter in the search field: take the palette's first result.
     SearchSubmit,
     /// A setting picked in the palette: go to its page, then send the
     /// page what it needs to bring that setting into view.
-    Reveal(Screen, Vec<Message>),
+    Reveal(Page, Vec<Message>),
     FocusSearch,
     ClearOrCancel,
     RefreshActive,
@@ -830,13 +762,16 @@ enum Message {
     ExternalRequest(ipc::Signal),
     /// The Advanced page's "Show config names" switch — see `prefs`.
     ShowConfigNames(bool),
-    /// The header's sidebar button: the full sidebar, or its icons alone.
+    /// The sidebar's button: the full sidebar, or its icons alone.
     ToggleSidebar,
+    /// The rail's magnifier: bring the sidebar back, with the cursor in its
+    /// search field.
+    SearchFromRail,
     Noop,
 }
 
 struct App {
-    screen: Screen,
+    place: Place,
     displays: DisplaysModule,
     window_rules: WindowRulesModule,
     shortcuts: ShortcutsModule,
@@ -852,14 +787,6 @@ struct App {
     session: SessionModule,
     system: SystemModule,
     setup: SetupModule,
-    /// True until the first Set up check has had its say over which page
-    /// the window shows — see [`modules::setup::should_open_on_setup`].
-    /// False from the start when `--screen` named a page, and cleared the
-    /// moment anyone goes anywhere, so a late check never moves a window
-    /// somebody is already using.
-    first_launch_waiting: bool,
-    /// When the app started, for [`modules::setup::FIRST_LAUNCH_GRACE`].
-    started: std::time::Instant,
     search_query: String,
     search_id: Id,
     font_scale: FontScale,
@@ -901,29 +828,32 @@ impl App {
         );
         let (tray, tray_task) = TrayModule::new();
         let (app_keys, app_keys_task) = AppKeysModule::new();
-        let screen = INITIAL_SCREEN.get().copied().unwrap_or(Screen::Monitors);
+        // Home, unless `--screen` named somewhere: a first launch no longer
+        // moves the window to Set up — Home's first row says so while
+        // steps are left.
+        let place = INITIAL_PLACE.get().copied().unwrap_or(Place::Home);
+        let screen = App::screen_of(place);
         let (mut appearance, appearance_task) = AppearanceModule::new();
         let (mut desktop, desktop_task) = DesktopModule::new();
         // The same as `open_tabs`, before there is an `App` to call it on.
-        if let Some(tab) = screen.appearance_tab() {
+        if let Some(tab) = screen.and_then(Screen::appearance_tab) {
             let _ = appearance.update(modules::appearance::Message::TabSelected(tab));
         }
-        if let Some(tab) = screen.desktop_tab() {
+        if let Some(tab) = screen.and_then(Screen::desktop_tab) {
             let _ = desktop.update(modules::desktop::Message::TabSelected(tab));
         }
         let (default_apps, default_apps_task) = DefaultAppsModule::new();
         let (mut session, session_task) = SessionModule::new();
-        if let Some(tab) = screen.session_tab() {
+        if let Some(tab) = screen.and_then(Screen::session_tab) {
             let _ = session.update(modules::session::Message::TabSelected(tab));
         }
         let (system, system_task) = SystemModule::new();
         // The first check runs on the blocking pool and the window opens
-        // without it; `Message::Setup` decides on arrival whether it
-        // still may move the window here.
+        // without it; Home's first row appears when it arrives.
         let (setup, setup_task) = SetupModule::new();
         (
             App {
-                screen,
+                place,
                 displays,
                 window_rules,
                 shortcuts,
@@ -939,8 +869,6 @@ impl App {
                 session,
                 system,
                 setup,
-                first_launch_waiting: first_launch_waits(INITIAL_SCREEN.get().copied()),
-                started: std::time::Instant::now(),
                 search_query: INITIAL_SEARCH.get().cloned().unwrap_or_default(),
                 search_id: Id::unique(),
                 font_scale: FontScale(hyprforge_ui::theme::active().font_scale),
@@ -1015,22 +943,26 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Navigate(screen) => {
-                self.first_launch_waiting = false;
-                self.screen = screen;
+            Message::Go(place) => {
+                self.place = place;
                 self.open_tabs();
                 // Going somewhere closes the palette, whether it was the
                 // palette that sent you or the sidebar.
                 self.search_query.clear();
                 Task::none()
             }
+            // One level up, and nowhere from Home or a group's page — which
+            // have no level above them.
+            Message::Back => match self.place.up() {
+                Some(place) => self.update(Message::Go(place)),
+                None => Task::none(),
+            },
             Message::SearchSubmit => match self.palette().first() {
                 Some(pick) => self.update(pick),
                 None => Task::none(),
             },
-            Message::Reveal(screen, messages) => {
-                self.first_launch_waiting = false;
-                self.screen = screen;
+            Message::Reveal(page, messages) => {
+                self.place = Place::Page(page);
                 self.open_tabs();
                 self.search_query.clear();
                 let mut tasks = Vec::with_capacity(messages.len());
@@ -1079,7 +1011,9 @@ impl App {
                     ])
                 }
             }
-            Message::RefreshActive => match self.screen.host() {
+            Message::RefreshActive => match self.host() {
+                None => Task::none(),
+                Some(host) => match host {
                 Host::Displays => self
                     .displays
                     .update(modules::displays::Message::Refresh)
@@ -1122,6 +1056,7 @@ impl App {
                 Host::Setup => {
                     self.setup.update(modules::setup::Message::Check).map(Message::Setup)
                 }
+                },
             },
             Message::Displays(msg) => {
                 let task = self.displays.update(msg).map(Message::Displays);
@@ -1174,9 +1109,8 @@ impl App {
                     // request that somehow named nothing real still just
                     // falls through to "focus only" rather than panicking
                     // or navigating nowhere.
-                    if let Some(screen) = screen_from_cli(&name) {
-                        self.first_launch_waiting = false;
-                        self.screen = screen;
+                    if let Some(place) = place_from_cli(&name) {
+                        self.place = place;
                         self.open_tabs();
                     }
                 }
@@ -1186,6 +1120,14 @@ impl App {
                 self.prefs.show_config_names = on;
                 self.prefs_error = prefs::save(&self.prefs).err().map(|e| format!("Couldn't save this: {e}"));
                 Task::none()
+            }
+            Message::SearchFromRail => {
+                // The rail has no field: open the sidebar, which has one.
+                self.prefs.sidebar_collapsed = false;
+                if let Err(e) = prefs::save(&self.prefs) {
+                    tracing::warn!(error = %e, "couldn't save whether the sidebar is collapsed");
+                }
+                operation::focus(self.search_id.clone())
             }
             Message::ToggleSidebar => {
                 self.prefs.sidebar_collapsed = !self.prefs.sidebar_collapsed;
@@ -1268,9 +1210,28 @@ impl App {
         .into()
     }
 
+    /// What draws the body of the page on screen, if one is: Home and a
+    /// group's page are the shell's own and have no module behind them.
+    fn screen_of(place: Place) -> Option<Screen> {
+        match place {
+            Place::Page(page) => match body(page) {
+                Body::Old(screen) => Some(screen),
+            },
+            Place::Home | Place::Group(_) => None,
+        }
+    }
+
+    fn screen(&self) -> Option<Screen> {
+        App::screen_of(self.place)
+    }
+
+    fn host(&self) -> Option<Host> {
+        self.screen().map(Screen::host)
+    }
+
     /// This page's mono subtitle, from its module.
-    fn subtitle_for(&self, screen: Screen) -> Option<String> {
-        match screen.host() {
+    fn subtitle_for(&self, host: Host) -> Option<String> {
+        match host {
             Host::Displays => self.displays.subtitle(),
             Host::WindowRules => self.window_rules.subtitle(),
             Host::Shortcuts => self.shortcuts.subtitle(),
@@ -1289,30 +1250,9 @@ impl App {
         }
     }
 
-    /// This page's sidebar badge, from its module.
-    fn badge_for(&self, screen: Screen) -> Option<NavBadge> {
-        match screen.host() {
-            Host::Displays => self.displays.nav_badge(),
-            Host::WindowRules => self.window_rules.nav_badge(),
-            Host::Shortcuts => self.shortcuts.nav_badge(),
-            Host::Input => self.input.nav_badge(),
-            Host::Network => self.network.nav_badge(),
-            Host::Bluetooth => self.bluetooth.nav_badge(),
-            Host::Power => self.power.nav_badge(),
-            Host::Tray => self.tray.nav_badge(),
-            Host::AppKeys => self.app_keys.nav_badge(),
-            Host::DefaultApps => self.default_apps.nav_badge(),
-            Host::Appearance => self.appearance.nav_badge(),
-            Host::Desktop => self.desktop.nav_badge(),
-            Host::Session => self.session.nav_badge(),
-            Host::System => self.system.nav_badge(),
-            Host::Setup => self.setup.nav_badge(),
-        }
-    }
-
     /// The active page's whole-page buttons, mapped into the app's messages.
     fn header_actions(&self, scale: FontScale) -> Option<Element<'_, Message>> {
-        match self.screen.host() {
+        match self.host()? {
             Host::Displays => self.displays.header_actions(scale).map(|e| e.map(Message::Displays)),
             Host::WindowRules => {
                 self.window_rules.header_actions(scale).map(|e| e.map(Message::WindowRules))
@@ -1337,7 +1277,7 @@ impl App {
 
     /// The active page's unapplied changes, mapped into the app's messages.
     fn pending(&self) -> Option<Pending<Message>> {
-        match self.screen.host() {
+        match self.host()? {
             Host::Displays => self.displays.pending().map(|p| p.map(Message::Displays)),
             Host::WindowRules => self.window_rules.pending().map(|p| p.map(Message::WindowRules)),
             Host::Shortcuts => self.shortcuts.pending().map(|p| p.map(Message::Shortcuts)),
@@ -1358,11 +1298,11 @@ impl App {
 
     /// A Set up message, with what has to happen around it.
     ///
-    /// Two things only the shell can do. A finished job may have changed
-    /// a file another page holds a copy of, and that page is reloaded
-    /// *before* anything else runs — its next save writes the whole file
-    /// from memory and would drop what setup added (see
-    /// `modules::setup`'s module doc). And the first check decides, once,
+    /// What only the shell can do: a finished job may have changed a file
+    /// another page holds a copy of, and that page is reloaded *before*
+    /// anything else runs — its next save writes the whole file from
+    /// memory and would drop what setup added (see `modules::setup`'s
+    /// module doc). And the first check decides, once,
     /// whether a first launch moves the window here.
     fn setup_message(&mut self, msg: modules::setup::Message) -> Task<Message> {
         let reloads = modules::setup::reloads(&msg);
@@ -1390,14 +1330,6 @@ impl App {
                     .map(Message::DefaultApps),
             );
         }
-        if let modules::setup::Message::Checked(report) = &msg {
-            if std::mem::take(&mut self.first_launch_waiting)
-                && modules::setup::should_open_on_setup(true, self.started.elapsed(), report)
-            {
-                self.screen = Screen::Setup;
-                self.open_tabs();
-            }
-        }
         tasks.push(self.setup.update(msg).map(Message::Setup));
         Task::batch(tasks)
     }
@@ -1411,36 +1343,41 @@ impl App {
         // Through the modules' own `TabSelected`, which only sets the tab
         // and returns no task — the same message their tab rows sent
         // before the tabs became pages.
-        if let Some(tab) = self.screen.appearance_tab() {
+        let Some(screen) = self.screen() else { return };
+        if let Some(tab) = screen.appearance_tab() {
             let _ = self.appearance.update(modules::appearance::Message::TabSelected(tab));
         }
-        if let Some(tab) = self.screen.desktop_tab() {
+        if let Some(tab) = screen.desktop_tab() {
             let _ = self.desktop.update(modules::desktop::Message::TabSelected(tab));
         }
-        if let Some(tab) = self.screen.session_tab() {
+        if let Some(tab) = screen.session_tab() {
             let _ = self.session.update(modules::session::Message::TabSelected(tab));
         }
     }
 
     /// Every setting any page offers the palette, tagged with its page.
-    fn search_entries(&self) -> Vec<(Screen, SearchEntry<Message>)> {
-        let tag = |screen: Screen| move |e: SearchEntry<Message>| (screen, e);
-        let mut all: Vec<(Screen, SearchEntry<Message>)> = Vec::new();
+    fn search_entries(&self) -> Vec<(Page, SearchEntry<Message>)> {
+        let tag = |page: Page| move |e: SearchEntry<Message>| (page, e);
+        let mut all: Vec<(Page, SearchEntry<Message>)> = Vec::new();
         all.extend(
-            self.input.search_entries().into_iter().map(|e| e.map(Message::Input)).map(tag(Screen::Input)),
+            self.input
+                .search_entries()
+                .into_iter()
+                .map(|e| e.map(Message::Input))
+                .map(tag(Page::KeyboardAndMouse)),
         );
         all.extend(
             self.appearance
                 .search_entries()
                 .into_iter()
                 .map(|e| e.map(Message::Appearance))
-                .map(tag(Screen::WindowsWorkspaces)),
+                .map(tag(Page::WindowsAndTiling)),
         );
         all.extend(
-            self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Screen::System)),
+            self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Page::Advanced)),
         );
         all.extend(
-            self.setup.search_entries().into_iter().map(|e| e.map(Message::Setup)).map(tag(Screen::Setup)),
+            self.setup.search_entries().into_iter().map(|e| e.map(Message::Setup)).map(tag(Page::SetUp)),
         );
         all
     }
@@ -1448,14 +1385,14 @@ impl App {
     /// What the palette shows for the current query.
     fn palette(&self) -> Palette {
         let query = &self.search_query;
-        let screens: Vec<Screen> = NAV.iter().flat_map(|c| c.screens.iter().copied()).collect();
+        let pages: Vec<Page> = Page::ALL.to_vec();
         let entries = self.search_entries();
-        let mut settings: Vec<(Screen, SearchEntry<Message>)> =
+        let mut settings: Vec<(Page, SearchEntry<Message>)> =
             search::best(query, entries.iter(), |(_, e)| e.label, PALETTE_ROWS)
                 .into_iter()
                 .cloned()
                 .collect();
-        let mut keys: Vec<(Screen, SearchEntry<Message>)> =
+        let mut keys: Vec<(Page, SearchEntry<Message>)> =
             search::best(query, entries.iter(), |(_, e)| e.key, PALETTE_ROWS)
                 .into_iter()
                 .cloned()
@@ -1472,7 +1409,7 @@ impl App {
             }
         }
         Palette {
-            pages: search::best(query, screens.iter(), |s| s.title(), PALETTE_PAGES)
+            pages: search::best(query, pages.iter(), |p| p.title(), PALETTE_PAGES)
                 .into_iter()
                 .copied()
                 .collect(),
@@ -1516,25 +1453,25 @@ impl App {
 
         if !palette.pages.is_empty() {
             body = body.push(container(section_label("Pages", scale)).padding([spacing::SM, 0.0]));
-            for screen in palette.pages {
+            for page in palette.pages {
                 let selected = take_first();
                 let mark = if selected { text() } else { text_dim() };
                 let line = row![
-                    hyprforge_ui::glyph::page(screen.glyph(), scale.apply(NAV_MARK_BASE), mark),
-                    scaled_text(screen.title(), density::ROW_TEXT_BASE * 0.9, scale).color(text()),
+                    sign_view(page.sign(), scale.apply(NAV_MARK_BASE), mark),
+                    scaled_text(page.title(), density::ROW_TEXT_BASE * 0.9, scale).color(text()),
                 ]
                 .spacing(spacing::SM + 2.0)
                 .align_y(iced::Alignment::Center);
-                body = body.push(row_button(line.into(), selected, Message::Navigate(screen)));
+                body = body.push(row_button(line.into(), selected, Message::Go(Place::Page(page))));
             }
         }
         if !palette.settings.is_empty() {
             body = body.push(container(section_label("Settings", scale)).padding([spacing::SM, 0.0]));
-            for (screen, entry) in palette.settings {
+            for (page, entry) in palette.settings {
                 let selected = take_first();
                 // The page name in the text colour on the selected row,
                 // where dim text on the accent fill could not be read.
-                let crumb = hint_text(screen.title(), scale);
+                let crumb = hint_text(page.title(), scale);
                 let crumb = if selected { crumb.color(text()) } else { crumb };
                 let line = row![
                     scaled_text(entry.label, density::ROW_TEXT_BASE * 0.9, scale).color(text()),
@@ -1543,12 +1480,12 @@ impl App {
                 ]
                 .spacing(spacing::SM)
                 .align_y(iced::Alignment::Center);
-                body = body.push(row_button(line.into(), selected, Message::Reveal(screen, entry.reveal)));
+                body = body.push(row_button(line.into(), selected, Message::Reveal(page, entry.reveal)));
             }
         }
         if !palette.keys.is_empty() {
             body = body.push(container(section_label("Config keys", scale)).padding([spacing::SM, 0.0]));
-            for (screen, entry) in palette.keys {
+            for (page, entry) in palette.keys {
                 let selected = take_first();
                 // The stored value in the plain text colour, not the
                 // mockup's green-for-true and red-for-false: a setting
@@ -1564,7 +1501,7 @@ impl App {
                     None => hint_text("not set here", scale),
                 };
                 line = line.push(if selected { value.color(text()) } else { value });
-                body = body.push(row_button(line.into(), selected, Message::Reveal(screen, entry.reveal)));
+                body = body.push(row_button(line.into(), selected, Message::Reveal(page, entry.reveal)));
             }
         }
         if total == 0 {
@@ -1611,21 +1548,139 @@ impl App {
             .into()
     }
 
-    /// The main window: the mockup's `1b` shell.
-    ///
-    /// A header bar across the top holding the app's mark and the search
-    /// field; a grouped sidebar of drawn marks under it; and the page,
-    /// which is a header the shell draws — title, subtitle, whole-page
-    /// buttons — over the page's own body in the window's one scroll
-    /// area.
+    /// The main window: a sidebar of Home and seven groups, and a pane
+    /// holding one place — Home, a group's page, or a page — under its
+    /// breadcrumb and title. The pane is one scroll area; the Apply bar is
+    /// pinned under it.
     fn settings_view(&self) -> Element<'_, Message> {
         let scale = self.font_scale;
 
         let pending = self.pending();
-        let header = self.header_bar(pending.is_some(), scale);
         let sidebar = self.sidebar(scale);
 
-        let content: Element<'_, Message> = match self.screen.host() {
+        // The crumb line is there on every place, empty on Home and on a
+        // group's page, so a title sits at the same height on all of them.
+        let crumbs: Vec<Crumb<Message>> = self
+            .place
+            .crumbs()
+            .into_iter()
+            .map(|above| Crumb { label: above.title().to_string(), on_press: Some(Message::Go(above)) })
+            .collect();
+        let mut title_row = row![page_heading(crumbs, self.place.title(), scale)].align_y(iced::Alignment::End);
+        // Whatever acts on the whole page — Refresh, Scan — ends on the
+        // column's right edge, level with the title.
+        if let Some(actions) = self.header_actions(scale) {
+            title_row = title_row.push(Space::new().width(Length::Fill)).push(actions);
+        }
+        let mut top = column![title_row].spacing(spacing::XS).width(Length::Fill);
+        // The program a page talks to is for someone who asked to see
+        // config names, as one dim mono line under the title.
+        if let Some(names) = self.program_line() {
+            top = top.push(container(config_line(names, scale)).padding(iced::Padding {
+                left: density::row_gutter(scale),
+                ..iced::Padding::ZERO
+            }));
+        }
+
+        let content: Element<'_, Message> = match self.place {
+            Place::Home => self.home_view(scale),
+            Place::Group(group) => self.group_view(group, scale),
+            Place::Page(page) => self.page_view(page, scale),
+        };
+
+        // The scrollable has to be the *outermost* of these, so its
+        // scrollbar tracks the edge of the content pane. Nesting it inside
+        // the centring containers instead pins the bar to the right edge
+        // of the centred column, which on a wide window reads as a
+        // scrollbar floating in the middle of the screen.
+        //
+        // And it is the only one. Five pages used to wrap themselves in a
+        // scrollable of their own inside this one, so a long page scrolled
+        // twice, with two scrollbars, depending on where the pointer was.
+        let body = iced::widget::scrollable(centred(
+            column![top, Space::new().height(Length::Fixed(scale.apply(24.0))), content].width(Length::Fill).into(),
+            scale,
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let mut page = column![body].width(Length::Fill);
+        // Pinned under the scroll area rather than inside it: changes
+        // waiting to be written are the one thing on a page that must
+        // never be scrolled out of sight.
+        if let Some(p) = pending {
+            page = page.push(pending_bar(p.summary, p.preview, p.discard, p.apply, scale));
+        }
+
+        // The palette floats over the page while there is a query, so the
+        // page it would take you away from stays visible behind it.
+        let page: Element<'_, Message> = match self.search_query.trim().is_empty() {
+            true => page.into(),
+            false => iced::widget::stack![page, self.palette_view(scale)].into(),
+        };
+
+        container(row![sidebar, page].height(Length::Fill))
+            .style(|_theme: &Theme| container::Style {
+                background: Some(Background::Color(surface::root())),
+                ..container::Style::default()
+            })
+            .into()
+    }
+
+    /// The program a page talks to, under its title — only while **Show
+    /// config names** is on. Plain words are the rule otherwise: a page
+    /// is not headed by the name of a daemon.
+    fn program_line(&self) -> Option<String> {
+        if !self.prefs.show_config_names {
+            return None;
+        }
+        self.subtitle_for(self.host()?)
+    }
+
+    /// Home: a link to each place most people come for, and nothing else —
+    /// no switch, no slider, no button. A row opens the page itself.
+    fn home_view(&self, scale: FontScale) -> Element<'_, Message> {
+        let rows = home_rows(self.setup.steps_left()).into_iter().map(|row| {
+            LinkRow::new(row.label, Message::Go(Place::Page(row.opens)), scale)
+                .mark(sign_view(row.sign, scale.apply(ROW_MARK_BASE), text()))
+                .into()
+        });
+        setting_list(rows).into()
+    }
+
+    /// A group's page: its pages as link rows. Sub-pages are not here —
+    /// their own page links them.
+    fn group_view(&self, group: Group, scale: FontScale) -> Element<'_, Message> {
+        let rows = group.pages().into_iter().map(|page| {
+            LinkRow::new(page.title(), Message::Go(Place::Page(page)), scale)
+                .mark(sign_view(page.sign(), scale.apply(ROW_MARK_BASE), text()))
+                .into()
+        });
+        setting_list(rows).into()
+    }
+
+    /// A page: its module's body as it has always been, and under it one
+    /// link row for each sub-page.
+    fn page_view(&self, page: Page, scale: FontScale) -> Element<'_, Message> {
+        let Some(screen) = App::screen_of(Place::Page(page)) else { return Space::new().into() };
+        let body = self.screen_body(screen, scale);
+        let children = page.children();
+        if children.is_empty() {
+            return body;
+        }
+        let links = setting_list(
+            children
+                .into_iter()
+                .map(|child| LinkRow::new(child.title(), Message::Go(Place::Page(child)), scale).into()),
+        );
+        column![body, container(links).padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO })]
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// One old screen's body, from its module.
+    fn screen_body(&self, screen: Screen, scale: FontScale) -> Element<'_, Message> {
+        match screen.host() {
             Host::Displays => self.displays.view(scale).map(Message::Displays),
             Host::WindowRules => self.window_rules.view(scale).map(Message::WindowRules),
             Host::Shortcuts => self.shortcuts.view(scale).map(Message::Shortcuts),
@@ -1653,63 +1708,7 @@ impl App {
             ]
             .into(),
             Host::Setup => self.setup.view(scale).map(Message::Setup),
-        };
-
-        // Title row: the page's name and its subtitle, with whatever acts
-        // on the whole page at the right. Outside the scroll area, so the
-        // name of the page you are on never scrolls away from you.
-        let mut title_row = row![page_header(self.screen.title(), self.subtitle_for(self.screen), scale)]
-            .spacing(spacing::SM)
-            .align_y(iced::Alignment::Center);
-        if let Some(actions) = self.header_actions(scale) {
-            title_row = title_row.push(Space::new().width(Length::Fill)).push(actions);
         }
-        let title_row = container(title_row).padding(iced::Padding {
-            top: spacing::LG,
-            left: spacing::LG,
-            right: spacing::LG,
-            bottom: 0.0,
-        });
-
-        // The Monitors editor (canvas + full property panel + policy/swap
-        // sections) routinely exceeds window height — without scrolling,
-        // everything past the window edge was just clipped and silently
-        // invisible, not merely off-screen.
-        //
-        // Order matters here: the scrollable has to be the *outermost* of
-        // these, so its scrollbar tracks the edge of the content pane.
-        // Nesting it inside the max-width/centering containers instead pins
-        // the bar to the right edge of the centered column, which on a wide
-        // window reads as a scrollbar floating in the middle of the screen.
-        //
-        // And it is the only one. Five pages used to wrap themselves in a
-        // scrollable of their own inside this one, so a long page scrolled
-        // twice, with two scrollbars, depending on where the pointer was.
-        let body = iced::widget::scrollable(centred(content))
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        let mut page = column![centred(title_row.into()), body].width(Length::Fill);
-        // Pinned under the scroll area rather than inside it: changes
-        // waiting to be written are the one thing on a page that must
-        // never be scrolled out of sight.
-        if let Some(p) = pending {
-            page = page.push(pending_bar(p.summary, p.preview, p.discard, p.apply, scale));
-        }
-
-        // The palette floats over the page while there is a query, so the
-        // page it would take you away from stays visible behind it.
-        let page: Element<'_, Message> = match self.search_query.trim().is_empty() {
-            true => page.into(),
-            false => iced::widget::stack![page, self.palette_view(scale)].into(),
-        };
-
-        container(column![header, row![sidebar, page].height(Length::Fill)])
-            .style(|_theme: &Theme| container::Style {
-                background: Some(Background::Color(surface::root())),
-                ..container::Style::default()
-            })
-            .into()
     }
 
     /// "This app" on the Advanced page: the one switch that brings config
@@ -1737,141 +1736,82 @@ impl App {
         .into()
     }
 
-    /// The bar across the top: the app's mark over the sidebar, the
-    /// search field over the page, and whether this page has anything
-    /// waiting to be written.
-    fn header_bar(&self, has_pending: bool, scale: FontScale) -> Element<'_, Message> {
-        let mark_side = scale.apply(20.0);
-        let mark = container(Space::new())
-            .width(Length::Fixed(mark_side))
-            .height(Length::Fixed(mark_side))
-            .style(move |_t: &Theme| container::Style {
-                // The accent, filled: the one piece of chrome that is
-                // purple without being selected, because it *is* the
-                // app's identity, and the mockup's mark is the accent too.
-                background: Some(Background::Color(Tint::Accent.iced())),
-                border: iced::Border {
-                    radius: (mark_side * 0.3).into(),
-                    ..iced::Border::default()
-                },
-                ..container::Style::default()
-            });
-        let brand = row![
-            mark,
-            scaled_text("Settings", density::ROW_TEXT_BASE, scale)
-                .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
-                .color(text()),
-        ]
-        .spacing(spacing::SM + spacing::XS)
-        .align_y(iced::Alignment::Center);
-
-        let search = search_field(
-            "Search settings",
-            &self.search_query,
-            Message::SearchChanged,
-            Some(Message::SearchSubmit),
-            Some(self.search_id.clone()),
-            scale,
-        )
-        .width(Length::Fill);
-
-        // The sidebar's button first, where the sidebar begins, as in
-        // Files and Media; collapsed, the header's left end is as narrow
-        // as the strip below it and holds the button alone.
-        let toggle = hyprforge_ui::widgets::sidebar_toggle(!self.prefs.sidebar_collapsed, Message::ToggleSidebar, scale);
-        let start: Element<'_, Message> = if self.prefs.sidebar_collapsed {
-            container(toggle).width(Length::Fixed(hyprforge_ui::widgets::NAV_RAIL_WIDTH - spacing::MD)).into()
-        } else {
-            container(row![toggle, brand].spacing(spacing::SM).align_y(iced::Alignment::Center))
-                .width(Length::Fixed(SIDEBAR_WIDTH - spacing::MD))
-                .into()
-        };
-        container(
-            row![
-                start,
-                search,
-                // Said only while something is held back. The everyday state
-                // — what the page shows is what is running — needs no badge;
-                // a green "live" on every page was the app describing its
-                // own plumbing.
-                match has_pending {
-                    false => Element::from(Space::new()),
-                    true => chip("Not applied yet", Tint::Warning, scale),
-                },
-            ]
-            .spacing(spacing::MD)
-            .align_y(iced::Alignment::Center),
-        )
-        .height(Length::Fixed(density::bar_height(scale) + spacing::SM))
-        .center_y(Length::Fixed(density::bar_height(scale) + spacing::SM))
-        .padding([0.0, spacing::MD])
-        .width(Length::Fill)
-        .style(|_t: &Theme| container::Style {
-            background: Some(Background::Color(surface::sidebar())),
-            border: iced::Border {
-                width: 1.0,
-                color: surface::card_border(),
-                ..iced::Border::default()
-            },
-            ..container::Style::default()
-        })
-        .into()
-    }
-
-    /// The grouped list of pages down the left.
+    /// The sidebar: the toggle and the search field on one line, then Home,
+    /// a gap, and the seven groups — never page names.
     ///
-    /// Never filtered by the search field: the palette answers searches,
-    /// and a sidebar that emptied itself while you typed would take away
-    /// the one map of the app that stays put.
+    /// Not filtered by the search field: the palette answers searches, and
+    /// a sidebar that emptied itself while you typed would take away the
+    /// one map of the app that stays put.
     fn sidebar(&self, scale: FontScale) -> Element<'_, Message> {
-        let groups = NAV
-            .iter()
-            .map(|category| hyprforge_ui::widgets::NavGroup {
-                label: Some(category.label),
-                items: category.screens.iter().map(|screen| self.nav_item(*screen, scale)).collect(),
-            })
-            .collect();
-        if self.prefs.sidebar_collapsed {
-            hyprforge_ui::widgets::nav_rail(groups, scale)
-        } else {
-            hyprforge_ui::widgets::nav_sidebar(groups, SIDEBAR_WIDTH, scale)
-        }
-    }
-
-    /// One page's entry in the sidebar: its mark, its name, and whatever
-    /// badge its module offers. The row itself is the suite's
-    /// (`hyprforge_ui::widgets::nav_row`), which the process manager's
-    /// tabs share.
-    fn nav_item(&self, screen: Screen, scale: FontScale) -> hyprforge_ui::widgets::NavItem<'_, Message> {
-        let selected = self.screen == screen;
-        // The text colour on the current page, dim elsewhere. Not the
-        // accent: the row's own fill already says "selected" in it, and
-        // an accent mark on an accent fill disappeared into it.
-        let mark_color = if selected { text() } else { text_dim() };
-        let badge: Option<Element<'_, Message>> = match self.badge_for(screen) {
-            // In the row's own type, not config type: a count is not a
-            // config name. The text colour on the selected row — dim on
-            // the accent fill, it all but disappeared.
-            Some(NavBadge::Text(t)) => {
-                Some(scaled_text(t, density::ROW_TEXT_BASE * 0.8, scale).color(if selected { text() } else { text_dim() }).into())
+        let selected = self.place.sidebar_selection();
+        let item = |row: SidebarRow| {
+            let (label, sign) = match row {
+                SidebarRow::Home => ("Home", Sign::Mark(hyprforge_ui::glyph::Mark::Home)),
+                SidebarRow::Group(group) => (group.title(), group.sign()),
+            };
+            let on = row == selected;
+            // The text colour on the current row, dim elsewhere. Not the
+            // accent: the row's own fill already says "selected" in it,
+            // and an accent mark on an accent fill disappeared into it.
+            hyprforge_ui::widgets::NavItem {
+                label: label.to_string(),
+                mark: Some(sign_view(sign, scale.apply(NAV_MARK_BASE), if on { text() } else { text_dim() })),
+                badge: None,
+                selected: on,
+                on_press: Message::Go(sidebar_target(row)),
             }
-            Some(NavBadge::Dot(tint)) => Some(status_dot(tint, scale)),
-            None => None,
         };
-        hyprforge_ui::widgets::NavItem {
-            label: screen.title().to_string(),
-            mark: Some(hyprforge_ui::glyph::page(screen.glyph(), scale.apply(NAV_MARK_BASE), mark_color)),
-            badge,
-            selected,
-            on_press: Message::Navigate(screen),
+        // Home on its own, then the groups: the 12 between is the library's
+        // gap between groups.
+        let groups = vec![
+            hyprforge_ui::widgets::NavGroup { label: None, items: vec![item(SidebarRow::Home)] },
+            hyprforge_ui::widgets::NavGroup {
+                label: None,
+                items: groups_among(Page::ALL).into_iter().map(|g| item(SidebarRow::Group(g))).collect(),
+            },
+        ];
+        let toggle = hyprforge_ui::widgets::sidebar_toggle(!self.prefs.sidebar_collapsed, Message::ToggleSidebar, scale);
+        if self.prefs.sidebar_collapsed {
+            let side = density::glyph_button(scale);
+            let magnifier = iced::widget::button(
+                container(hyprforge_ui::glyph::mark(hyprforge_ui::glyph::Mark::Search, scale.apply(NAV_MARK_BASE), text_dim()))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .padding(0)
+            .on_press(Message::SearchFromRail)
+            .style(|_t: &Theme, status| iced::widget::button::Style {
+                background: matches!(status, iced::widget::button::Status::Hovered)
+                    .then(|| Background::Color(surface::row())),
+                border: iced::Border { radius: density::inner_radius().into(), ..iced::Border::default() },
+                ..iced::widget::button::Style::default()
+            });
+            let top: Element<'_, Message> = column![toggle, magnifier].spacing(spacing::XS).into();
+            hyprforge_ui::widgets::nav_rail_with(top, groups, scale)
+        } else {
+            let search = search_field(
+                "Search",
+                &self.search_query,
+                Message::SearchChanged,
+                Some(Message::SearchSubmit),
+                Some(self.search_id.clone()),
+                scale,
+            )
+            .width(Length::Fill);
+            let top: Element<'_, Message> = row![toggle, search].spacing(spacing::SM).align_y(iced::Alignment::Center).into();
+            hyprforge_ui::widgets::nav_sidebar_with(top, groups, SIDEBAR_WIDTH, scale)
         }
     }
 
     /// The one keyboard grammar used across the whole app (vision pillar
     /// #9 — pick once, document it, never diverge per-module):
     ///
-    /// - `Ctrl+1` / `Ctrl+2` / `Ctrl+3` — switch to Monitors / Window Rules /
-    ///   Shortcuts
+    /// - `Ctrl+1` / `Ctrl+2` / `Ctrl+3` — switch to Displays / Window rules /
+    ///   Keyboard shortcuts
+    /// - `Alt+Left`, `Backspace` (outside a field) and the mouse's back
+    ///   button — up one level
     /// - `Ctrl+F` / `Ctrl+K` — focus the search field
     /// - `Ctrl+R` — refresh the active module
     /// - `Escape` — clear the search box if it has text, else cancel
@@ -1894,27 +1834,18 @@ impl App {
             ]);
         }
 
+        // `listen`, not `listen_with`: it delivers only the key presses no
+        // widget took. A Backspace in a focused field is the field's — it
+        // deletes a character — so it never arrives here and never goes
+        // Back, with no focus tracking of ours to get wrong.
         let shortcuts = keyboard::listen().filter_map(|event| {
             let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
                 return None;
             };
-            if !modifiers.control() {
-                return match key {
-                    Key::Named(key::Named::Escape) => Some(Message::ClearOrCancel),
-                    _ => None,
-                };
-            }
-            match key.as_ref() {
-                Key::Character("1") => Some(Message::Navigate(Screen::Monitors)),
-                Key::Character("2") => Some(Message::Navigate(Screen::WindowRules)),
-                Key::Character("3") => Some(Message::Navigate(Screen::Shortcuts)),
-                // Ctrl+K is the mockup's, and the one most palettes use;
-                // Ctrl+F stays because it has always worked here.
-                Key::Character("f") | Key::Character("k") => Some(Message::FocusSearch),
-                Key::Character("r") => Some(Message::RefreshActive),
-                _ => None,
-            }
+            key_message(&key, modifiers)
         });
+        // The mouse's back button, wherever the pointer is.
+        let back = iced::event::listen_with(mouse_message);
 
         Subscription::batch([
             self.displays.subscription().map(Message::Displays),
@@ -1923,9 +1854,74 @@ impl App {
             self.bluetooth.subscription().map(Message::Bluetooth),
             self.power.subscription().map(Message::Power),
             shortcuts,
+            back,
             window::close_events().map(Message::WindowClosed),
             Subscription::run(ipc_stream),
         ])
+    }
+}
+
+/// What a key press nobody else took means to the shell. A pure function
+/// of the key and modifiers so the grammar is a table in a test.
+///
+/// Only `key` is read, and only to recognise keys that produce no text of
+/// their own: Escape, Backspace, the arrow, digits and letters under
+/// Ctrl. Nothing typed ever reaches here — a letter with no Ctrl is not a
+/// shortcut — and nothing derived from a press is logged.
+fn key_message(key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if !modifiers.control() {
+        return match key {
+            Key::Named(key::Named::Escape) => Some(Message::ClearOrCancel),
+            // Alt+Left, the browser's and the file manager's Back.
+            Key::Named(key::Named::ArrowLeft) if modifiers.alt() && !modifiers.shift() => Some(Message::Back),
+            // Backspace, with nothing held: Back, from wherever no field
+            // has the focus.
+            Key::Named(key::Named::Backspace) if modifiers.is_empty() => Some(Message::Back),
+            _ => None,
+        };
+    }
+    match key.as_ref() {
+        Key::Character("1") => Some(Message::Go(Place::Page(Page::Displays))),
+        Key::Character("2") => Some(Message::Go(Place::Page(Page::WindowRules))),
+        Key::Character("3") => Some(Message::Go(Place::Page(Page::KeyboardShortcuts))),
+        // Ctrl+K is the mockup's, and the one most palettes use;
+        // Ctrl+F stays because it has always worked here.
+        Key::Character("f") | Key::Character("k") => Some(Message::FocusSearch),
+        Key::Character("r") => Some(Message::RefreshActive),
+        _ => None,
+    }
+}
+
+/// The mouse's back button goes back, as it does in every browser and file
+/// manager. Any window, whatever else saw the press.
+fn mouse_message(event: iced::Event, _status: iced::event::Status, _window: window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => Some(Message::Back),
+        _ => None,
+    }
+}
+
+/// Where a sidebar row goes: Home, or the group's *page* — never the page
+/// last visited there, so a row always means the same thing.
+fn sidebar_target(row: SidebarRow) -> Place {
+    match row {
+        SidebarRow::Home => Place::Home,
+        SidebarRow::Group(group) => Place::Group(group),
+    }
+}
+
+/// A row's mark, `side` square, stroked `color`.
+fn sign_view<'a>(sign: Sign, side: f32, color: iced::Color) -> Element<'a, Message> {
+    match sign {
+        Sign::Page(page) => hyprforge_ui::glyph::page(page, side, color),
+        Sign::Mark(mark) => hyprforge_ui::glyph::mark(mark, side, color),
+        // A battery is drawn twice as wide as it is tall: half the height
+        // makes it as wide as the other marks, in the same square.
+        Sign::Battery => container(hyprforge_ui::glyph::battery(0.5, side * 0.5, color, color))
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .center(Length::Fixed(side))
+            .into(),
     }
 }
 
@@ -1963,6 +1959,14 @@ fn ipc_stream() -> impl iced::futures::Stream<Item = Message> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+    use crate::places::Parent;
+
+    fn page(name: &str) -> Option<Page> {
+        match place_from_cli(name) {
+            Some(Place::Page(p)) => Some(p),
+            _ => None,
+        }
+    }
 
     /// Every tray icon opens the page its own setting is on. Night light
     /// and keep-awake used to be the reason `--screen` could name a tab:
@@ -1972,52 +1976,27 @@ mod cli_tests {
     #[test]
     fn each_tray_icon_opens_the_page_carrying_its_own_setting() {
         for (icon, expected) in [
-            ("network", Screen::Network),
-            ("bluetooth", Screen::Bluetooth),
-            ("night-light", Screen::NightLight),
-            ("idle", Screen::Idle),
-            ("keep-awake", Screen::Idle),
-            ("power", Screen::Power),
-            ("tray", Screen::Tray),
+            ("network", Page::Network),
+            ("bluetooth", Page::Bluetooth),
+            ("night-light", Page::NightLight),
+            ("idle", Page::SleepAndHibernate),
+            ("keep-awake", Page::SleepAndHibernate),
+            ("power", Page::BatteryAndPower),
+            ("displays", Page::Displays),
+            ("tray", Page::Tray),
         ] {
-            assert_eq!(screen_from_cli(icon), Some(expected), "{icon} does not open where its setting lives");
+            assert_eq!(page(icon), Some(expected), "{icon} does not open where its setting lives");
         }
     }
 
-    /// Every name `--screen` accepted before the sidebar was regrouped
-    /// still opens a page — the one its setting now lives on. A desktop
-    /// entry, a tray build or a script written against the old names
-    /// must not start failing because the pages moved.
+    /// procman's "Open Settings" button sends `session`, and `--setup`
+    /// hands a running window `show-screen setup`.
     #[test]
-    fn every_old_screen_name_still_opens_a_screen() {
-        for (old, expected) in [
-            ("monitors", Screen::Monitors),
-            ("window-rules", Screen::WindowRules),
-            ("shortcuts", Screen::Shortcuts),
-            ("input", Screen::Input),
-            ("network", Screen::Network),
-            ("bluetooth", Screen::Bluetooth),
-            ("power", Screen::Power),
-            ("tray", Screen::Tray),
-            ("appearance", Screen::Appearance),
-            // Desktop opened on its first tab, Wallpaper.
-            ("desktop", Screen::Wallpaper),
-            ("default-apps", Screen::DefaultApps),
-            ("wallpaper", Screen::Wallpaper),
-            ("night-light", Screen::NightLight),
-            ("idle", Screen::Idle),
-            ("screen-sharing", Screen::Sharing),
-            // Session's four lists are pages now; the old name opens the
-            // first, as it always did.
-            ("session", Screen::Startup),
-            ("autostart", Screen::Startup),
-            ("environment", Screen::Environment),
-            ("gestures", Screen::Gestures),
-            ("permissions", Screen::Permissions),
-            ("system", Screen::System),
-        ] {
-            assert_eq!(screen_from_cli(old), Some(expected), "--screen {old}");
-        }
+    fn the_names_other_programs_send_still_land() {
+        assert_eq!(page("session"), Some(Page::Startup));
+        assert_eq!(page("setup"), Some(Page::SetUp));
+        assert!(screen_name_is_known("setup"));
+        assert!(screen_name_is_known("session"));
     }
 
     /// A name in the help text that the parser rejects is a promise the
@@ -2025,19 +2004,71 @@ mod cli_tests {
     #[test]
     fn every_name_the_usage_message_lists_actually_parses() {
         for name in SCREEN_NAMES {
-            assert!(screen_from_cli(name).is_some(), "{name} is offered in --help but is not accepted");
+            assert!(place_from_cli(name).is_some(), "{name} is offered in --help but is not accepted");
         }
     }
 
-    /// Every page in the sidebar can be opened by name, or it could not be
-    /// screenshotted — and that is how every page here gets checked.
+    /// Every page can be opened by a name `--help` lists, or it could not
+    /// be screenshotted — and that is how every page here gets checked.
     #[test]
-    fn every_sidebar_page_has_a_name_that_opens_it() {
-        for screen in NAV.iter().flat_map(|c| c.screens) {
+    fn every_page_has_a_name_the_usage_message_lists() {
+        for page in Page::ALL {
             assert!(
-                SCREEN_NAMES.iter().any(|n| screen_from_cli(n) == Some(*screen)),
-                "{screen:?} has no --screen name"
+                SCREEN_NAMES.iter().any(|n| place_from_cli(n) == Some(Place::Page(*page))),
+                "{page:?} has no --screen name in the usage message"
             );
+        }
+    }
+
+    #[test]
+    fn an_unknown_name_is_refused_rather_than_falling_back() {
+        assert_eq!(place_from_cli("bogus"), None);
+        assert_eq!(place_from_cli(""), None);
+        assert!(!screen_name_is_known("bogus"));
+    }
+
+    /// The old screens, all of them, each drawn by one page: nothing from
+    /// before the regroup is lost, and none is drawn in two places.
+    #[test]
+    fn every_old_screen_is_drawn_by_exactly_one_page() {
+        let drawn: Vec<Screen> = Page::ALL
+            .iter()
+            .map(|p| match body(*p) {
+                Body::Old(screen) => screen,
+            })
+            .collect();
+        for screen in Screen::ALL {
+            // Compile-time: a new `Screen` variant has to be added to
+            // `ALL` and to this match before the suite builds.
+            match screen {
+                Screen::Monitors | Screen::Power | Screen::Input | Screen::DefaultApps | Screen::Network
+                | Screen::Bluetooth | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
+                | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
+                | Screen::Gestures | Screen::Permissions | Screen::System | Screen::Appearance
+                | Screen::Wallpaper | Screen::NightLight | Screen::Sharing | Screen::Tray
+                | Screen::AppShortcuts | Screen::Setup => {}
+            }
+            let times = drawn.iter().filter(|d| **d == screen).count();
+            assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
+        }
+        assert_eq!(Screen::ALL.len(), 23);
+    }
+
+    /// Every old screen can be reached from the sidebar in two clicks: a
+    /// group row, then its page row — or, for a sub-page, one more.
+    #[test]
+    fn every_old_screen_is_reachable_within_three_clicks_from_the_sidebar() {
+        for page in Page::ALL {
+            let depth = Place::Page(*page).crumbs().len() + 1;
+            // crumbs = group (+ parent pages); clicks = sidebar row, then
+            // one per page down to this one.
+            assert!(depth <= 3, "{page:?} is {depth} clicks deep");
+            // And it is linked from where its crumbs say it is.
+            let listed = match page.parent() {
+                Parent::Group(g) => g.pages().contains(page),
+                Parent::Page(p) => p.children().contains(page),
+            };
+            assert!(listed, "{page:?} is not linked from its parent");
         }
     }
 
@@ -2045,7 +2076,8 @@ mod cli_tests {
     /// or it draws whichever tab that module last showed.
     #[test]
     fn every_page_over_a_shared_module_names_its_tab() {
-        for screen in NAV.iter().flat_map(|c| c.screens) {
+        for page in Page::ALL {
+            let Body::Old(screen) = body(*page);
             match screen.host() {
                 Host::Appearance => assert!(screen.appearance_tab().is_some(), "{screen:?}"),
                 Host::Desktop => assert!(screen.desktop_tab().is_some(), "{screen:?}"),
@@ -2060,55 +2092,169 @@ mod cli_tests {
     /// same list and the other two would be unreachable.
     #[test]
     fn each_session_list_is_a_page_and_names_its_tab() {
-        use modules::session::Tab;
+        use modules::session::{Field, Tab};
         let pages = [Screen::Startup, Screen::Environment, Screen::Gestures, Screen::Permissions];
         let tabs: Vec<Tab> = pages.iter().map(|p| p.session_tab().expect("a Session page names its list")).collect();
         for (i, tab) in tabs.iter().enumerate() {
             assert!(!tabs[i + 1..].contains(tab), "{tab:?} is named by two pages");
         }
-        for page in pages {
-            assert_eq!(page.host(), Host::Session);
-            assert!(NAV.iter().any(|c| c.screens.contains(&page)), "{page:?} is not in the sidebar");
+        for screen in pages {
+            assert_eq!(screen.host(), Host::Session);
+            assert!(Page::ALL.iter().any(|p| body(*p) == Body::Old(screen)), "{screen:?} has no page");
         }
         // Opening one points the module at its list.
         crate::modules::with_temp_env(|_dir| {
             let (mut app, _) = App::new();
-            app.screen = Screen::Gestures;
+            app.place = Place::Page(Page::TouchpadGestures);
             app.open_tabs();
             assert_eq!(app.session.current_tab(), Tab::Gestures);
+
+            // A draft typed on Startup is still waiting after a visit to
+            // Environment variables and back: the lists are pages of one
+            // module, and moving between them drops nothing.
+            app.place = Place::Page(Page::Startup);
+            app.open_tabs();
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            assert!(app.pending().is_some(), "a draft is waiting");
+            let _ = app.update(Message::Go(Place::Page(Page::EnvironmentVariables)));
+            assert_eq!(app.session.current_tab(), Tab::Environment);
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            assert!(app.pending().is_some(), "the draft is still waiting after going and coming back");
         });
     }
 
-    /// Every page appears in the sidebar exactly once.
+    /// Settings opens on Home, and a first launch with steps left no
+    /// longer moves the window to Set up: Home's first row says so.
     #[test]
-    fn every_page_is_in_the_sidebar_once() {
-        let listed: Vec<Screen> = NAV.iter().flat_map(|c| c.screens.iter().copied()).collect();
-        for (i, a) in listed.iter().enumerate() {
-            assert!(!listed[i + 1..].contains(a), "{a:?} is listed twice");
-        }
-        assert_eq!(listed.len(), 23, "a page was added or dropped without updating this count");
+    fn a_first_launch_opens_on_home_and_never_moves_to_set_up() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            assert_eq!(app.place, Place::Home);
+            assert!(!app.setup.steps_left(), "nothing is known before the check answers");
+            let todo = |item| (item, hyprforge_setup::State::Todo { what: "x".into() });
+            let report = modules::setup::Report {
+                states: hyprforge_setup::ITEMS.iter().map(todo).collect(),
+                record: Err("none".into()),
+            };
+            let _ = app.update(Message::Setup(modules::setup::Message::Checked(Box::new(report))));
+            assert_eq!(app.place, Place::Home, "the check answered; the window stays where it is");
+            assert!(app.setup.steps_left());
+        });
     }
 
-    /// `--setup` hands a running window `show-screen setup`, and that has
-    /// to land on the page rather than be refused as unknown.
+    /// The program a page talks to is a config name: said under the title
+    /// only while Show config names is on.
     #[test]
-    fn the_name_setup_hands_off_with_opens_the_set_up_page() {
-        assert_eq!(screen_from_cli("setup"), Some(Screen::Setup));
-        assert!(screen_name_is_known("setup"));
+    fn a_program_name_appears_under_a_title_only_while_config_names_are_shown() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            let any = |app: &mut App, on: bool| {
+                app.prefs.show_config_names = on;
+                Page::ALL.iter().any(|p| {
+                    app.place = Place::Page(*p);
+                    app.program_line().is_some()
+                })
+            };
+            assert!(!any(&mut app, false), "no page names its program with config names hidden");
+            assert!(any(&mut app, true), "some page has a program to name once they are shown");
+            app.place = Place::Home;
+            assert_eq!(app.program_line(), None, "Home talks to no program");
+        });
     }
 
-    /// A launch that named a page is never waiting on the first check.
+    /// Back goes up exactly one level, and nowhere from Home or a group.
     #[test]
-    fn a_requested_screen_means_the_first_check_cannot_move_the_window() {
-        assert!(first_launch_waits(None));
-        assert!(!first_launch_waits(Some(Screen::Network)));
-        assert!(!first_launch_waits(Some(Screen::Setup)), "already there; nothing to decide");
+    fn the_shell_goes_back_one_level_at_a_time() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            app.place = Place::Page(Page::NightLight);
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Page(Page::Displays));
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Group(Group::Devices));
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Group(Group::Devices), "a group's page has no level above");
+            app.place = Place::Home;
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Home);
+        });
     }
 
     #[test]
-    fn an_unknown_screen_is_refused_rather_than_falling_back() {
-        assert_eq!(screen_from_cli("bogus"), None);
-        assert_eq!(screen_from_cli(""), None);
+    fn the_sidebar_opens_a_groups_page_not_the_page_last_visited_there() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            let _ = app.update(Message::Go(Place::Page(Page::SleepAndHibernate)));
+            // The Power row, pressed.
+            let _ = app.update(Message::Go(sidebar_target(SidebarRow::Group(Group::Power))));
+            assert_eq!(app.place, Place::Group(Group::Power));
+            let _ = app.update(Message::Go(sidebar_target(SidebarRow::Home)));
+            assert_eq!(app.place, Place::Home);
+        });
+    }
+
+    fn press(key: Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+        key_message(&key, modifiers)
+    }
+
+    #[test]
+    fn backspace_and_alt_left_go_back_and_backspace_in_a_field_never_does() {
+        let none = keyboard::Modifiers::empty();
+        assert!(matches!(press(Key::Named(key::Named::Backspace), none), Some(Message::Back)));
+        assert!(matches!(press(Key::Named(key::Named::ArrowLeft), keyboard::Modifiers::ALT), Some(Message::Back)));
+        // Left alone is the cursor; Shift+Backspace and Ctrl+Backspace
+        // are text editing, not navigation.
+        assert!(press(Key::Named(key::Named::ArrowLeft), none).is_none());
+        assert!(press(Key::Named(key::Named::Backspace), keyboard::Modifiers::SHIFT).is_none());
+        assert!(press(Key::Named(key::Named::Backspace), keyboard::Modifiers::CTRL).is_none());
+        // "In a field" is iced's own captured status, not ours: the
+        // subscription is `keyboard::listen`, which hands over only the
+        // presses no widget took, so a Backspace that deletes a character
+        // never reaches `key_message`. `listen_with` would deliver it, and
+        // that is the one change that would make Back eat typed input.
+        let source = include_str!("main.rs");
+        // The needles are built in two pieces so this test's own text is
+        // not what it finds.
+        assert!(source.contains(concat!("keyboard::listen()", ".filter_map")), "the keys come from keyboard::listen");
+        assert!(!source.contains(concat!("keyboard::listen", "_with")), "listen_with would see keys a field took");
+    }
+
+    #[test]
+    fn the_control_keys_keep_their_places() {
+        let ctrl = keyboard::Modifiers::CTRL;
+        let ch = |c: &str| Key::Character(c.into());
+        assert!(matches!(press(ch("1"), ctrl), Some(Message::Go(Place::Page(Page::Displays)))));
+        assert!(matches!(press(ch("2"), ctrl), Some(Message::Go(Place::Page(Page::WindowRules)))));
+        assert!(matches!(press(ch("3"), ctrl), Some(Message::Go(Place::Page(Page::KeyboardShortcuts)))));
+        assert!(matches!(press(ch("f"), ctrl), Some(Message::FocusSearch)));
+        assert!(matches!(press(ch("k"), ctrl), Some(Message::FocusSearch)));
+        assert!(matches!(press(Key::Named(key::Named::Escape), keyboard::Modifiers::empty()), Some(Message::ClearOrCancel)));
+        // A plain letter is typing, never a shortcut.
+        assert!(press(ch("a"), keyboard::Modifiers::empty()).is_none());
+    }
+
+    #[test]
+    fn the_mouse_back_button_goes_back() {
+        let id = window::Id::unique();
+        let status = iced::event::Status::Ignored;
+        let button = |b| iced::Event::Mouse(iced::mouse::Event::ButtonPressed(b));
+        assert!(matches!(mouse_message(button(iced::mouse::Button::Back), status, id), Some(Message::Back)));
+        assert!(mouse_message(button(iced::mouse::Button::Left), status, id).is_none());
+        assert!(mouse_message(button(iced::mouse::Button::Forward), status, id).is_none());
+    }
+
+    /// Home and a group's page are link rows and nothing else.
+    #[test]
+    fn home_and_group_pages_draw_without_a_pending_bar() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            for place in std::iter::once(Place::Home).chain(Group::ALL.into_iter().map(Place::Group)) {
+                app.place = place;
+                assert!(app.pending().is_none(), "{place:?} has no controls, so nothing to apply");
+                let _ = app.settings_view();
+            }
+        });
     }
 }
 
@@ -2164,25 +2310,25 @@ mod palette_tests {
     #[test]
     fn enter_takes_the_row_the_palette_highlights() {
         let with_page = Palette {
-            pages: vec![Screen::Network],
-            settings: vec![(Screen::Input, entry("Natural scroll", "input:natural_scroll"))],
+            pages: vec![Page::Network],
+            settings: vec![(Page::KeyboardAndMouse, entry("Natural scroll", "input:natural_scroll"))],
             keys: vec![],
         };
-        assert!(matches!(with_page.first(), Some(Message::Navigate(Screen::Network))));
+        assert!(matches!(with_page.first(), Some(Message::Go(Place::Page(Page::Network)))));
 
         let settings_first = Palette {
             pages: vec![],
-            settings: vec![(Screen::Input, entry("Natural scroll", "input:natural_scroll"))],
-            keys: vec![(Screen::System, entry("Other", "misc:other"))],
+            settings: vec![(Page::KeyboardAndMouse, entry("Natural scroll", "input:natural_scroll"))],
+            keys: vec![(Page::Advanced, entry("Other", "misc:other"))],
         };
-        assert!(matches!(settings_first.first(), Some(Message::Reveal(Screen::Input, _))));
+        assert!(matches!(settings_first.first(), Some(Message::Reveal(Page::KeyboardAndMouse, _))));
 
         let keys_only = Palette {
             pages: vec![],
             settings: vec![],
-            keys: vec![(Screen::System, entry("Other", "misc:other"))],
+            keys: vec![(Page::Advanced, entry("Other", "misc:other"))],
         };
-        assert!(matches!(keys_only.first(), Some(Message::Reveal(Screen::System, _))));
+        assert!(matches!(keys_only.first(), Some(Message::Reveal(Page::Advanced, _))));
 
         let empty = Palette { pages: vec![], settings: vec![], keys: vec![] };
         assert!(empty.first().is_none());
@@ -2220,10 +2366,10 @@ mod revert_prompt_tests {
 
 #[cfg(test)]
 mod render {
-    //! Draws every screen to `$SHOTS/settings-<screen>.png`, from a copy of
-    //! this user's own Hyprland and Hyprforge config in a temporary
-    //! directory — Settings' modules write config as they start (their
-    //! `require` lines), and a render must never touch the real files.
+    //! Draws every place to `$SHOTS/settings-<place>.png`, from an empty
+    //! config home in a temporary directory — Settings' modules write
+    //! config as they start (their `require` lines), and a render must
+    //! never touch the real files, nor show anything from them.
     //! A tool, not a check (the suite's `manual` tier).
     //!
     //! For layout and colour only. What `App::new` loads in the
@@ -2235,21 +2381,6 @@ mod render {
     use iced::{Color, Rectangle};
     use iced_runtime::core::renderer::Style;
     use iced_runtime::user_interface::{Cache, UserInterface};
-
-    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-        let Ok(entries) = std::fs::read_dir(from) else { return };
-        let _ = std::fs::create_dir_all(to);
-        for e in entries.flatten() {
-            let target = to.join(e.file_name());
-            match e.file_type() {
-                Ok(t) if t.is_dir() => copy_dir(&e.path(), &target),
-                Ok(t) if t.is_file() => {
-                    let _ = std::fs::copy(e.path(), &target);
-                }
-                _ => {}
-            }
-        }
-    }
 
     /// One screen of `app`, drawn offscreen through the software renderer at
     /// `size` logical pixels and `scale`, to `$SHOTS/settings-<name>.png`.
@@ -2284,73 +2415,110 @@ mod render {
         pixmap.save_png(std::path::Path::new(shots).join(format!("settings-{name}.png"))).unwrap();
     }
 
+    /// The look the pictures are drawn in: the suite's own default theme,
+    /// the Dracula-purple accent of the approved mock, nothing read from
+    /// this machine — not its accent, which `resolve` asks the live
+    /// compositor for, and not its fonts or its colour scheme.
+    fn fixture_theme() -> hyprforge_look::Theme {
+        hyprforge_look::Theme { font: "Noto Sans".into(), font_size: 14.0, ..hyprforge_look::Theme::default() }
+    }
+
+    /// A page's picture name: `page-night-light`.
+    fn slug(place: Place) -> String {
+        let words = |t: &str| t.to_lowercase().replace(' ', "-");
+        match place {
+            Place::Home => "home".into(),
+            Place::Group(g) => format!("group-{}", g.cli_name()),
+            Place::Page(p) => format!("page-{}", words(p.title())),
+        }
+    }
+
+    /// Every place a person can be: Home, the seven groups, every page.
+    fn every_place() -> Vec<Place> {
+        std::iter::once(Place::Home)
+            .chain(Group::ALL.into_iter().map(Place::Group))
+            .chain(Page::ALL.iter().map(|p| Place::Page(*p)))
+            .collect()
+    }
+
     #[test]
-    #[ignore = "manual: draws every screen to $SHOTS; a tool, never run automatically"]
+    #[ignore = "manual: draws every place to $SHOTS; a tool, never run automatically"]
     fn render_every_screen() {
         let Ok(shots) = std::env::var("SHOTS") else {
             eprintln!("HYPRFORGE-SKIP: render_every_screen draws only with $SHOTS set");
             return;
         };
-        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
-        crate::modules::with_temp_env(|dir| {
-            copy_dir(&home.join(".config/hypr"), &dir.join("hypr"));
-            copy_dir(&home.join(".config/hyprforge"), &dir.join("hyprforge"));
-            // dconf too: gsettings reads `$XDG_CONFIG_HOME/dconf/user`, and
-            // `resolve` takes the fonts from it — without the copy the
-            // render is in the fallback font.
-            copy_dir(&home.join(".config/dconf"), &dir.join("dconf"));
-            hyprforge_ui::theme::init(hyprforge_appearance::look::resolve());
+        // Nothing from this machine: an empty config home (the modules
+        // write their `require` lines into it as they start), no dconf,
+        // no Hyprland config, and a theme made here. What a module would
+        // load in a background task arrives as a fixture instead.
+        crate::modules::with_temp_env(|_dir| {
+            hyprforge_ui::theme::init(fixture_theme());
             let (mut app, _) = App::new();
             // The render is only of any use if it draws what a window
             // draws: Compact here would silently show the old sizes.
             assert_eq!(density::active(), density::Density::Comfortable, "the render drew at Compact");
+            // Home's first row exists once Set up's first check says steps
+            // are left: told so here, from the catalogue's own items.
+            let todo = |item| (item, hyprforge_setup::State::Todo { what: "to do".into() });
+            let _ = app.update(Message::Setup(modules::setup::Message::Checked(Box::new(modules::setup::Report {
+                states: hyprforge_setup::ITEMS.iter().map(todo).collect(),
+                record: Ok(Default::default()),
+            }))));
             // App shortcuts asks the installed apps in a task, which a
-            // render does not run; asked here instead, the same way.
-            let _ = app.app_keys.update(modules::app_keys::Message::Loaded(modules::app_keys::ask_installed()));
-            // Window rules name apps from the installed entries, also read
-            // in a task.
+            // render does not run; answered with none installed.
+            let _ = app.app_keys.update(modules::app_keys::Message::Loaded(Vec::new()));
+            // Window rules name apps from the installed entries: none.
             let _ = app.window_rules.update(modules::window_rules::Message::AppsLoaded(std::sync::Arc::new(
-                hyprforge_mime::MimeDb::load(),
+                hyprforge_mime::MimeDb::load_from(&[], &[]),
             )));
-            let screens = [
-                Screen::Monitors, Screen::Power, Screen::Input, Screen::DefaultApps, Screen::Network, Screen::Bluetooth,
-                Screen::WindowsWorkspaces, Screen::Shortcuts, Screen::Animations, Screen::WindowRules, Screen::Idle,
-                Screen::Startup, Screen::Environment, Screen::Gestures, Screen::Permissions, Screen::System,
-                Screen::Appearance, Screen::Wallpaper, Screen::NightLight, Screen::Sharing,
-                Screen::Tray, Screen::AppShortcuts, Screen::Setup,
-            ];
-            // Every screen as it opens, then two with the sidebar collapsed
-            // to its icons, as `<screen>-collapsed`.
-            let shots_to_take = screens
-                .into_iter()
-                .map(|s| (s, false))
-                .chain([(Screen::WindowRules, true), (Screen::Monitors, true)]);
-            for (screen, collapsed) in shots_to_take {
-                app.screen = screen;
-                app.prefs.sidebar_collapsed = collapsed;
-                // What a sidebar click does after setting the screen.
-                // Without it Appearance and Desktop draw whichever tab
-                // they were last told — every one of Desktop's pages
-                // rendered as Wallpaper.
-                app.open_tabs();
-                // The one screen that shows a path from this machine's
-                // config: its picture is of an invented home instead.
-                if screen == Screen::Wallpaper {
-                    app.desktop.render_fixture_wallpaper();
-                }
-                let name = format!("{screen:?}{}", if collapsed { "-collapsed" } else { "" }).to_lowercase();
-                draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
-            }
+            app.displays.render_fixture(true);
+            app.network.render_fixture();
+            app.default_apps.render_fixture();
+            app.window_rules.render_fixture_lists();
 
-            // The editors and forms the screens above do not open, filled
+            // Every place, at the window's own size on this screen's scale,
+            // and again at the approved pictures' size, 1100 x 760 at 1,
+            // as `-mock`, so a render can be laid over `s01`..`s11`.
+            // Two with the sidebar collapsed to its icons.
+            let places = every_place();
+            let collapsed_too = [Place::Home, Place::Page(Page::WindowRules), Place::Page(Page::Displays)];
+            for place in places {
+                for collapsed in [false, true] {
+                    if collapsed && !collapsed_too.contains(&place) {
+                        continue;
+                    }
+                    app.place = place;
+                    app.prefs.sidebar_collapsed = collapsed;
+                    // What a sidebar click does after setting the place.
+                    // Without it Appearance, Desktop and Session draw
+                    // whichever tab they were last told.
+                    app.open_tabs();
+                    // The one screen that shows a path from this machine's
+                    // config: its picture is of an invented home instead.
+                    if place == Place::Page(Page::Wallpaper) {
+                        app.desktop.render_fixture_wallpaper();
+                    }
+                    let name = format!("{}{}", slug(place), if collapsed { "-collapsed" } else { "" });
+                    draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                }
+            }
+            app.prefs.sidebar_collapsed = false;
+            app.place = Place::Home;
+
+            // The editors and forms the places above do not open, filled
             // with invented data (voldemort, Home-5G, a Dell U2723QE) fed
             // through each module's own `update`, never a service: the
             // pictures that show whether the controls swept in S1/S2 are one
             // height and one set of widths. Each is its own `App`, so one
             // fixture cannot leak into the next.
-            let editor = |screen: Screen, name: &str, size: (f32, f32), set: &dyn Fn(&mut App)| {
+            let editor = |page: Page, name: &str, size: (f32, f32), set: &dyn Fn(&mut App)| {
                 let (mut app, _) = App::new();
-                app.screen = screen;
+                let _ = app.window_rules.update(modules::window_rules::Message::AppsLoaded(std::sync::Arc::new(
+                    hyprforge_mime::MimeDb::load_from(&[], &[]),
+                )));
+                app.place = Place::Page(page);
                 app.open_tabs();
                 set(&mut app);
                 draw(&app, &shots, name, size.0, size.1, 1.6);
@@ -2361,18 +2529,18 @@ mod render {
             let normal = (1280.0, 1800.0);
             let tall = (1280.0, 4600.0);
             let smallest = (760.0, 4600.0);
-            editor(Screen::Monitors, "monitors-editor", normal, &|a| a.displays.render_fixture(true));
-            editor(Screen::Monitors, "monitors-editor-no-modes", normal, &|a| a.displays.render_fixture(false));
-            editor(Screen::WindowRules, "windowrules-editor", tall, &|a| a.window_rules.render_fixture_editor());
-            editor(Screen::WindowRules, "windowrules-editor-smallest", smallest, &|a| a.window_rules.render_fixture_editor());
-            editor(Screen::WindowRules, "windowrules-lists", (1280.0, 1100.0), &|a| a.window_rules.render_fixture_lists());
-            editor(Screen::WindowRules, "windowrules-lists-smallest", (760.0, 1400.0), &|a| a.window_rules.render_fixture_lists());
-            editor(Screen::Shortcuts, "shortcuts-editor", normal, &|a| a.shortcuts.render_fixture(false));
-            editor(Screen::Shortcuts, "shortcuts-editor-capturing", normal, &|a| a.shortcuts.render_fixture(true));
-            editor(Screen::Network, "network-list", normal, &|a| a.network.render_fixture());
-            editor(Screen::Network, "network-join", normal, &|a| a.network.render_fixture_join());
-            editor(Screen::DefaultApps, "defaultapps-rows", normal, &|a| a.default_apps.render_fixture());
-            editor(Screen::Animations, "animations-rows", normal, &|a| {
+            editor(Page::Displays, "monitors-editor", normal, &|a| a.displays.render_fixture(true));
+            editor(Page::Displays, "monitors-editor-no-modes", normal, &|a| a.displays.render_fixture(false));
+            editor(Page::WindowRules, "windowrules-editor", tall, &|a| a.window_rules.render_fixture_editor());
+            editor(Page::WindowRules, "windowrules-editor-smallest", smallest, &|a| a.window_rules.render_fixture_editor());
+            editor(Page::WindowRules, "windowrules-lists", (1280.0, 1100.0), &|a| a.window_rules.render_fixture_lists());
+            editor(Page::WindowRules, "windowrules-lists-smallest", (760.0, 1400.0), &|a| a.window_rules.render_fixture_lists());
+            editor(Page::KeyboardShortcuts, "shortcuts-editor", normal, &|a| a.shortcuts.render_fixture(false));
+            editor(Page::KeyboardShortcuts, "shortcuts-editor-capturing", normal, &|a| a.shortcuts.render_fixture(true));
+            editor(Page::Network, "network-list", normal, &|a| a.network.render_fixture());
+            editor(Page::Network, "network-join", normal, &|a| a.network.render_fixture_join());
+            editor(Page::DefaultApps, "defaultapps-rows", normal, &|a| a.default_apps.render_fixture());
+            editor(Page::Animations, "animations-rows", normal, &|a| {
                 use hyprforge_appearance::animations::{Animation, Curve, LiveAnimation};
                 let leaf = |name: &str, speed: f64, bezier: &str, overridden: bool| LiveAnimation {
                     leaf: name.into(),
@@ -2390,21 +2558,13 @@ mod render {
             {
                 use modules::session::{Field, Tab};
                 let sessions = [
-                    (Tab::Autostart, "autostart", &[(Field::Command, "waybar"), (Field::Note, "the bar")][..]),
-                    (Tab::Environment, "environment", &[(Field::Name, "GTK_THEME"), (Field::Value, "Adwaita:dark")][..]),
-                    (Tab::Gestures, "gestures", &[(Field::Fingers, "3"), (Field::Mods, "SUPER")][..]),
-                    (Tab::Permissions, "permissions", &[(Field::Binary, "/usr/bin/grim")][..]),
+                    (Tab::Autostart, "autostart", Page::Startup, &[(Field::Command, "waybar"), (Field::Note, "the bar")][..]),
+                    (Tab::Environment, "environment", Page::EnvironmentVariables, &[(Field::Name, "GTK_THEME"), (Field::Value, "Adwaita:dark")][..]),
+                    (Tab::Gestures, "gestures", Page::TouchpadGestures, &[(Field::Fingers, "3"), (Field::Mods, "SUPER")][..]),
+                    (Tab::Permissions, "permissions", Page::Privacy, &[(Field::Binary, "/usr/bin/grim")][..]),
                 ];
-                for (tab, label, fields) in sessions {
-                    let screen = match tab {
-                        Tab::Autostart => Screen::Startup,
-                        Tab::Environment => Screen::Environment,
-                        Tab::Gestures => Screen::Gestures,
-                        Tab::Permissions => Screen::Permissions,
-                    };
-                    editor(screen, &format!("session-{label}"), normal, &|a| {
-                        a.session.render_fixture(tab, fields)
-                    });
+                for (tab, label, page, fields) in sessions {
+                    editor(page, &format!("session-{label}"), normal, &|a| a.session.render_fixture(tab, fields));
                 }
             }
         });

@@ -279,11 +279,10 @@ impl SetupModule {
             .collect()
     }
 
-    /// Whether the first check found anything still to do: Home's first
-    /// row, "Finish setting up". Nothing until the check has answered —
-    /// a row appears, it never vanishes under the pointer.
-    pub(crate) fn steps_left(&self) -> bool {
-        self.todo_count() > 0
+    /// How many steps the first check found still to do; `None` until it
+    /// has answered, which is not the same as none.
+    pub(crate) fn steps_left_count(&self) -> Option<usize> {
+        self.report.as_ref().map(|_| self.todo_count())
     }
 
     fn todo_count(&self) -> usize {

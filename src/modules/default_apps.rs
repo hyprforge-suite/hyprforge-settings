@@ -302,6 +302,14 @@ pub enum Message {
 }
 
 impl DefaultAppsModule {
+    /// The application that opens web pages, once the database is read.
+    pub(crate) fn default_browser(&self) -> Option<String> {
+        if !self.loaded {
+            return None;
+        }
+        self.rows.first()?.current.as_ref().map(|c| c.name.clone())
+    }
+
     /// The state of a machine with no shared MIME database: the module has
     /// finished reading and found nothing that says what kinds of file
     /// exist. (`new` starts with an empty database.) For the shell's

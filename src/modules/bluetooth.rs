@@ -38,12 +38,16 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 pub struct LoadError {
     message: String,
     unavailable: bool,
+    /// [`BluetoothError::NoAdapter`]: BlueZ is running and this machine has
+    /// no Bluetooth adapter — a kind of machine, not a failure.
+    no_adapter: bool,
 }
 
 impl From<BluetoothError> for LoadError {
     fn from(e: BluetoothError) -> Self {
         LoadError {
             unavailable: matches!(e, BluetoothError::Unavailable),
+            no_adapter: matches!(e, BluetoothError::NoAdapter),
             message: e.to_string(),
         }
     }
@@ -166,6 +170,14 @@ pub struct BluetoothModule<B: BluetoothBackend + 'static> {
     /// refresh, so it doesn't flash away before it's been read.
     error: Option<String>,
     status: Option<Status>,
+    /// BlueZ answered that there is no adapter. Kept apart from `error`,
+    /// which Home must not read: a machine without Bluetooth has no
+    /// Bluetooth row, and one that failed to answer has not said so.
+    no_adapter: bool,
+    /// The last load's status or device call failed for a reason other than
+    /// BlueZ being absent or there being no adapter, so `status` and
+    /// `devices` hold the load before — which Home must not repeat.
+    silent: bool,
     /// Already grouped and sorted by [`for_display`] — this module does
     /// not re-implement that.
     devices: Vec<Device>,
@@ -219,12 +231,60 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             unavailable: None,
             error: tray_error,
             status: None,
+            no_adapter: false,
+            silent: false,
             devices: Vec::new(),
             tray_prefs,
             pairing: None,
         };
         let task = Task::perform(load(Arc::clone(&module.backend)), Message::Loaded);
         (module, task)
+    }
+
+    /// What the offscreen render shows of Home: an adapter that is on and
+    /// one connected keyboard. Invented, fed straight to `update`.
+    #[cfg(test)]
+    pub(crate) fn render_fixture(&mut self) {
+        let keyboard = Device {
+            address: Address::new("00:00:00:00:00:01"),
+            alias: "Keychron K3".into(),
+            name: Some("Keychron K3".into()),
+            kind: hyprforge_bluetooth::DeviceKind::Keyboard,
+            paired: true,
+            trusted: true,
+            connected: true,
+            rssi: Some(-50),
+        };
+        let _ = self.update(Message::Loaded(Loaded {
+            status: Ok(Status { state: AdapterState::On, discovering: false, alias: "adapter".into() }),
+            devices: Ok(vec![keyboard]),
+        }));
+    }
+
+    /// What Home and the group pages say about Bluetooth, from what this
+    /// module already holds. `Ready(None)` is BlueZ saying there is no
+    /// adapter; `Pending` is everything else that is not an answer.
+    pub(crate) fn reading(&self) -> crate::states::Reading<Option<crate::states::BluetoothFacts>> {
+        use crate::states::{Adapter, BluetoothFacts, Reading};
+        if self.unavailable.is_some() {
+            return Reading::NotRunning;
+        }
+        if self.no_adapter {
+            return Reading::Ready(None);
+        }
+        if self.silent {
+            return Reading::Silent;
+        }
+        let Some(status) = &self.status else { return Reading::Pending };
+        let adapter = match status.state {
+            AdapterState::On => Adapter::On,
+            AdapterState::Off | AdapterState::HardwareBlocked => Adapter::Off,
+            AdapterState::Changing => Adapter::Changing,
+        };
+        Reading::Ready(Some(BluetoothFacts {
+            adapter,
+            connected: self.devices.iter().filter(|d| d.connected).map(|d| d.alias.clone()).collect(),
+        }))
     }
 
     fn refresh_task(&self) -> Task<Message> {
@@ -268,14 +328,37 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                     return Task::none();
                 }
                 self.unavailable = None;
+                let mut status_failed = false;
                 match result.status {
-                    Ok(status) => self.status = Some(status),
-                    Err(e) => self.error = Some(e.message),
+                    Ok(status) => {
+                        self.no_adapter = false;
+                        status_failed = false;
+                        self.status = Some(status);
+                    }
+                    // BlueZ says there is no adapter: what was held from an
+                    // adapter that has since gone is cleared, so neither
+                    // this page nor Home shows it.
+                    Err(e) if e.no_adapter => {
+                        self.no_adapter = true;
+                        self.status = None;
+                        self.error = Some(e.message);
+                    }
+                    Err(e) => {
+                        status_failed = true;
+                        self.error = Some(e.message);
+                    }
                 }
+                let mut devices_failed = false;
                 match result.devices {
                     Ok(devices) => self.devices = for_display(devices),
-                    Err(e) => self.error = Some(e.message),
+                    // No adapter has no devices to list either: not a failure.
+                    Err(e) if e.no_adapter => self.devices.clear(),
+                    Err(e) => {
+                        devices_failed = true;
+                        self.error = Some(e.message);
+                    }
                 }
+                self.silent = status_failed || devices_failed;
                 Task::none()
             }
             Message::AdapterToggled(on) => {
@@ -1099,6 +1182,28 @@ mod tests {
 
     fn status(state: AdapterState, discovering: bool) -> Status {
         Status { state, discovering, alias: "mock-adapter".to_string() }
+    }
+
+    /// BlueZ answering "no adapter" after there was one clears what the
+    /// module held — this page's status and devices, and Home's row with
+    /// them — and a load that merely failed leaves Home saying nothing.
+    #[test]
+    fn no_adapter_clears_a_stale_status_and_a_failed_load_leaves_home_silent() {
+        use crate::states::Reading;
+        with_temp_config(|_| {
+            let (mut m, _backend) = module();
+            let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![device("K3", "AA:00", true, true)])));
+            assert!(matches!(m.reading(), Reading::Ready(Some(_))));
+
+            let timed_out = LoadError::from(BluetoothError::TimedOut(std::time::Duration::from_secs(5)));
+            let _ = m.update(Message::Loaded(Loaded { status: Err(timed_out), devices: Ok(vec![]) }));
+            assert_eq!(m.reading(), Reading::Silent, "no stale name, and the row stays");
+
+            let none = || LoadError::from(BluetoothError::NoAdapter);
+            let _ = m.update(Message::Loaded(Loaded { status: Err(none()), devices: Err(none()) }));
+            assert_eq!(m.reading(), Reading::Ready(None), "BlueZ said there is no adapter");
+            assert!(m.status.is_none() && m.devices.is_empty(), "nothing held from the adapter that went");
+        });
     }
 
     fn loaded(status: Status, devices: Vec<Device>) -> Loaded {

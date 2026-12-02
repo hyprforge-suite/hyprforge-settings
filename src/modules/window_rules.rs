@@ -770,6 +770,11 @@ enum PickerState {
 }
 
 impl WindowRulesModule {
+    /// Whether the stored rules would not parse.
+    pub(crate) fn settings_unreadable(&self) -> bool {
+        self.store_unreadable.is_some()
+    }
+
     /// What the offscreen render shows of the rule form: a new rule with
     /// every advanced section open. Invented, and sets nothing on disk.
     #[cfg(test)]

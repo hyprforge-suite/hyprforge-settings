@@ -192,6 +192,26 @@ pub struct AppearanceModule {
 }
 
 impl AppearanceModule {
+    /// Whether the stored Hyprland settings would not parse.
+    pub(crate) fn settings_unreadable(&self) -> bool {
+        self.store_unreadable.is_some()
+    }
+
+    /// Whether Hyprland settings have drafts not yet applied. The desktop
+    /// and animation rows write through their own buttons and hold nothing
+    /// back, so these are all of it — and they are all on Windows and
+    /// tiling.
+    pub(crate) fn has_pending_drafts(&self) -> bool {
+        !self.drafts.is_empty()
+    }
+
+    /// The desktop's light-or-dark choice as the desktop reported it
+    /// (`prefer-dark`, `default`…), once read; `None` before, or on a
+    /// desktop with no such setting.
+    pub(crate) fn color_scheme(&self) -> Option<&str> {
+        self.desktop.get("color-scheme").map(String::as_str)
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         // A failure here must never look like "you've configured
         // nothing": that reading is what turns one bad parse into a wiped

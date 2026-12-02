@@ -243,6 +243,12 @@ where
     /// position until the refresh, so a second click would race the first
     /// (two holders being started or stopped at once); it is ignored.
     keep_awake_busy: bool,
+    /// Which of the three calls failed on the last load for a reason other
+    /// than the service being absent. Each section then still holds the
+    /// load before, which Home must not repeat as if it were current.
+    inhibit_silent: bool,
+    battery_silent: bool,
+    profiles_silent: bool,
 }
 
 impl<I, Bat, P> PowerModule<I, Bat, P>
@@ -273,8 +279,70 @@ where
             profiles: ProfileDisplayState::Unknown,
             error: None,
             keep_awake_busy: false,
+            inhibit_silent: false,
+            battery_silent: false,
+            profiles_silent: false,
         };
         (module, task)
+    }
+
+    /// What the offscreen render shows of Home: a battery at 62% with
+    /// three hours left, the three power modes on Balanced, and Keep awake
+    /// held or not. Invented, set directly.
+    #[cfg(test)]
+    pub(crate) fn render_fixture(&mut self, keep_awake: bool) {
+        self.battery = BatteryDisplayState::Present(BatteryInfo {
+            percentage: 62,
+            state: BatteryState::Discharging,
+            time_to_empty: Some(std::time::Duration::from_secs(3 * 3600)),
+            time_to_full: None,
+        });
+        self.profiles = ProfileDisplayState::Ready {
+            available: vec![PowerProfile::PowerSaver, PowerProfile::Balanced, PowerProfile::Performance],
+            active: PowerProfile::Balanced,
+        };
+        self.inhibit = InhibitDisplayState::Ready {
+            held: keep_awake.then(|| hyprforge_power::WhatSet::new([hyprforge_power::What::Sleep])),
+            others: Vec::new(),
+        };
+    }
+
+    /// Whether Keep awake is held, as the last load found it — for Home's
+    /// "Kept awake". `None` while unknown (not read yet, or logind not
+    /// answering): neither is "not held".
+    pub(crate) fn keep_awake_held(&self) -> Option<bool> {
+        match &self.inhibit {
+            InhibitDisplayState::Unavailable(_) => None,
+            _ if self.inhibit_silent => None,
+            InhibitDisplayState::Ready { held, .. } => Some(held.is_some()),
+            InhibitDisplayState::Unknown => None,
+        }
+    }
+
+    /// The battery, as UPower last answered. `Ready(None)` is "this machine
+    /// has no battery", which is not `NotRunning`.
+    pub(crate) fn battery_reading(&self) -> crate::states::Reading<Option<hyprforge_power::BatteryInfo>> {
+        use crate::states::Reading;
+        match &self.battery {
+            BatteryDisplayState::Unavailable(_) => Reading::NotRunning,
+            _ if self.battery_silent => Reading::Silent,
+            BatteryDisplayState::Unknown => Reading::Pending,
+            BatteryDisplayState::NoBattery => Reading::Ready(None),
+            BatteryDisplayState::Present(info) => Reading::Ready(Some(*info)),
+        }
+    }
+
+    /// The power modes on offer and the one in effect.
+    pub(crate) fn profile_reading(&self) -> crate::states::Reading<crate::states::ProfileFacts> {
+        use crate::states::{ProfileFacts, Reading};
+        match &self.profiles {
+            ProfileDisplayState::Unavailable(_) => Reading::NotRunning,
+            _ if self.profiles_silent => Reading::Silent,
+            ProfileDisplayState::Unknown => Reading::Pending,
+            ProfileDisplayState::Ready { available, active } => {
+                Reading::Ready(ProfileFacts { offered: available.len(), active: *active })
+            }
+        }
     }
 
     fn refresh_task(&self) -> Task<Message> {
@@ -319,24 +387,50 @@ where
                 // own single daemon.
                 match loaded.inhibit {
                     Ok(i) => {
+                        self.inhibit_silent = false;
                         self.inhibit = InhibitDisplayState::Ready { held: i.held, others: i.others }
                     }
-                    Err(e) if e.unavailable => self.inhibit = InhibitDisplayState::Unavailable(e.message),
-                    Err(e) => self.error = Some(e.message),
+                    Err(e) if e.unavailable => {
+                        self.inhibit_silent = false;
+                        self.inhibit = InhibitDisplayState::Unavailable(e.message)
+                    }
+                    Err(e) => {
+                        self.inhibit_silent = true;
+                        self.error = Some(e.message);
+                    }
                 }
                 match loaded.battery {
-                    Ok(Some(info)) => self.battery = BatteryDisplayState::Present(info),
-                    Ok(None) => self.battery = BatteryDisplayState::NoBattery,
-                    Err(e) if e.unavailable => self.battery = BatteryDisplayState::Unavailable(e.message),
-                    Err(e) => self.error = Some(e.message),
+                    Ok(Some(info)) => {
+                        self.battery_silent = false;
+                        self.battery = BatteryDisplayState::Present(info)
+                    }
+                    Ok(None) => {
+                        self.battery_silent = false;
+                        self.battery = BatteryDisplayState::NoBattery
+                    }
+                    Err(e) if e.unavailable => {
+                        self.battery_silent = false;
+                        self.battery = BatteryDisplayState::Unavailable(e.message)
+                    }
+                    Err(e) => {
+                        self.battery_silent = true;
+                        self.error = Some(e.message);
+                    }
                 }
                 match loaded.profiles {
                     Ok(p) => {
+                        self.profiles_silent = false;
                         self.profiles =
                             ProfileDisplayState::Ready { available: p.available, active: p.active }
                     }
-                    Err(e) if e.unavailable => self.profiles = ProfileDisplayState::Unavailable(e.message),
-                    Err(e) => self.error = Some(e.message),
+                    Err(e) if e.unavailable => {
+                        self.profiles_silent = false;
+                        self.profiles = ProfileDisplayState::Unavailable(e.message)
+                    }
+                    Err(e) => {
+                        self.profiles_silent = true;
+                        self.error = Some(e.message);
+                    }
                 }
                 Task::none()
             }
@@ -822,6 +916,35 @@ mod tests {
         assert!(matches!(m.battery, BatteryDisplayState::Present(_)));
         assert!(matches!(m.profiles, ProfileDisplayState::Ready { .. }));
         let _ = m.view(FontScale::default());
+    }
+
+    /// A call that timed out and then found the service gone says "not
+    /// running", not "did not answer": the newer fact wins, and the
+    /// readings check absence first.
+    #[test]
+    fn a_service_that_stops_after_timing_out_reads_not_running() {
+        use crate::states::Reading;
+        use hyprforge_power::{ProfileError, InhibitError};
+        let (mut m, _i, _b, _p) = module();
+        let slow = std::time::Duration::from_secs(5);
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Err(LoadError::from(InhibitError::TimedOut(slow))),
+            battery: Err(LoadError::from(BatteryError::TimedOut(slow))),
+            profiles: Err(LoadError::from(ProfileError::TimedOut(slow))),
+        }));
+        assert_eq!(m.battery_reading(), Reading::Silent);
+        assert_eq!(m.profile_reading(), Reading::Silent);
+        assert_eq!(m.keep_awake_held(), None);
+        // Then the services stop.
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Err(LoadError::from(InhibitError::Unavailable)),
+            battery: Err(LoadError::from(BatteryError::Unavailable)),
+            profiles: Err(LoadError::from(ProfileError::Unavailable)),
+        }));
+        assert_eq!(m.battery_reading(), Reading::NotRunning);
+        assert_eq!(m.profile_reading(), Reading::NotRunning);
+        assert_eq!(m.keep_awake_held(), None);
+        assert!(!m.battery_silent && !m.profiles_silent && !m.inhibit_silent, "the flags are cleared");
     }
 
     /// The same property, for UPower: a battery read failing must not

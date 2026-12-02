@@ -259,6 +259,10 @@ pub struct NetworkModule<B: NetworkBackend + 'static> {
     /// been read.
     error: Option<String>,
     status: Option<Status>,
+    /// The last load's status call failed for a reason other than
+    /// NetworkManager being absent or there being no Wi-Fi adapter. `status`
+    /// then still holds the load before, which Home must not repeat.
+    status_silent: bool,
     /// Already deduplicated and sorted by [`for_display`] — this module
     /// does not re-implement that.
     access_points: Vec<AccessPoint>,
@@ -319,6 +323,7 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             unavailable: None,
             error: tray_error,
             status: None,
+            status_silent: false,
             access_points: Vec::new(),
             saved: Vec::new(),
             wired: Vec::new(),
@@ -336,6 +341,38 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
 
     fn refresh_task(&self) -> Task<Message> {
         Task::perform(load(Arc::clone(&self.backend)), |loaded| Message::Loaded(Box::new(loaded)))
+    }
+
+    /// What Home and the group pages say about the network, from what this
+    /// module already holds — no call of its own. `Pending` until the first
+    /// load has said something to build on (a load that failed for any
+    /// reason but NetworkManager being absent is not something to build
+    /// on); `NotRunning` for the one failure that means exactly that.
+    pub(crate) fn reading(&self) -> crate::states::Reading<crate::states::NetworkFacts> {
+        use crate::states::{NetworkFacts, Reading, WifiFacts};
+        if self.unavailable.is_some() {
+            return Reading::NotRunning;
+        }
+        let wired = self.wired.iter().map(|w| w.state).collect();
+        if !self.wifi_present {
+            // NetworkManager answered that there is no Wi-Fi adapter.
+            return Reading::Ready(NetworkFacts { wifi: None, wired });
+        }
+        // The last answer failed: what is held is the one before, and a
+        // stale network name is a wrong value. The row stays; it says nothing.
+        if self.status_silent {
+            return Reading::Silent;
+        }
+        match &self.status {
+            None => Reading::Pending,
+            Some(status) => Reading::Ready(NetworkFacts {
+                wifi: Some(WifiFacts {
+                    radio_on: status.radio == hyprforge_network::RadioState::On,
+                    connected_to: status.connected_to.as_ref().map(|name| name.to_string()),
+                }),
+                wired,
+            }),
+        }
     }
 }
 
@@ -395,8 +432,14 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 }
                 self.unavailable = None;
                 match result.status {
-                    Ok(status) => self.status = Some(status),
-                    Err(e) => self.error = Some(e.message),
+                    Ok(status) => {
+                        self.status_silent = false;
+                        self.status = Some(status);
+                    }
+                    Err(e) => {
+                        self.status_silent = !e.no_wifi_device;
+                        self.error = Some(e.message);
+                    }
                 }
                 match result.access_points {
                     Ok(points) => {
@@ -1342,6 +1385,31 @@ mod tests {
             connection: (state == WiredState::Connected).then(|| "Wired connection 1".to_string()),
             speed_mbps: (state == WiredState::Connected).then_some(1000),
         }
+    }
+
+    /// Home says what the network is now. A later load that failed (it
+    /// timed out) leaves the module holding the load before — a stale name
+    /// — and Home says nothing rather than that.
+    #[test]
+    fn a_failed_load_does_not_leave_the_last_network_name_on_home() {
+        use crate::states::Reading;
+        with_temp_config(|_| {
+            let (mut m, _backend) = module();
+            assert_eq!(m.reading(), Reading::Pending);
+            let _ = m.update(loaded_message(loaded(status(RadioState::On, Some("Home-5G")), vec![], vec![])));
+            let named = |m: &NetworkModule<MockBackend>| match m.reading() {
+                Reading::Ready(n) => n.wifi.and_then(|w| w.connected_to),
+                _ => None,
+            };
+            assert_eq!(named(&m).as_deref(), Some("Home-5G"));
+            let timed_out = LoadError::from(NetworkError::TimedOut(std::time::Duration::from_secs(5)));
+            let failed = Loaded { status: Err(timed_out), ..loaded(status(RadioState::On, None), vec![], vec![]) };
+            let _ = m.update(loaded_message(failed));
+            assert_eq!(m.reading(), Reading::Silent, "the row stays and says nothing");
+            // A load that works again says it again.
+            let _ = m.update(loaded_message(loaded(status(RadioState::On, Some("Home-5G")), vec![], vec![])));
+            assert_eq!(named(&m).as_deref(), Some("Home-5G"));
+        });
     }
 
     fn loaded_with_wired(wired: Vec<WiredStatus>) -> Loaded {

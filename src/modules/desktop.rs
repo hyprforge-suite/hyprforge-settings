@@ -289,6 +289,9 @@ pub struct DesktopModule {
     /// running portal.
     portal_needs_restart: bool,
     store_unreadable: Option<String>,
+    /// Which of the four files `store_unreadable` is about, so a page can
+    /// say it could not read *its* settings and not a sibling's.
+    unreadable_tabs: Vec<Tab>,
     /// The review shown after "Import from …", before anything is
     /// written. `None` when no import is in progress.
     adopt: Option<AdoptReview>,
@@ -346,10 +349,24 @@ impl DesktopModule {
         // nothing": that reading is what turns one bad parse into a wiped
         // store on the next save.
         let mut unreadable = Vec::new();
+        let mut unreadable_tabs = Vec::new();
+        let mut note = |tab: Tab, problems: &Vec<String>, before: usize| {
+            if problems.len() > before {
+                unreadable_tabs.push(tab);
+            }
+        };
+        let before = unreadable.len();
         let wallpapers = load_or_note(&wallpaper_toml(), &mut unreadable);
+        note(Tab::Wallpaper, &unreadable, before);
+        let before = unreadable.len();
         let sunset = load_or_note(&sunset_toml(), &mut unreadable);
+        note(Tab::NightLight, &unreadable, before);
+        let before = unreadable.len();
         let idle = load_or_note(&idle_toml(), &mut unreadable);
+        note(Tab::Idle, &unreadable, before);
+        let before = unreadable.len();
         let portal = load_or_note(&portal_toml(), &mut unreadable);
+        note(Tab::ScreenSharing, &unreadable, before);
         // A missing tray.toml is first run and loads as defaults; a file
         // that exists and will not parse is reported in this screen's own
         // error banner, rather than silently treated as "no tray icons" —
@@ -376,6 +393,7 @@ impl DesktopModule {
                 adopt: None,
                 pending_retire: None,
                 store_unreadable: (!unreadable.is_empty()).then(|| unreadable.join("; ")),
+                unreadable_tabs,
                 tray_prefs,
             },
             Task::perform(load_system(), Message::Loaded),
@@ -396,6 +414,9 @@ impl DesktopModule {
             Ok(idle) => self.idle = idle,
             Err(e) => {
                 let note = e.to_string();
+                if !self.unreadable_tabs.contains(&Tab::Idle) {
+                    self.unreadable_tabs.push(Tab::Idle);
+                }
                 self.store_unreadable = Some(match self.store_unreadable.take() {
                     Some(others) => format!("{others}; {note}"),
                     None => note,
@@ -417,6 +438,31 @@ impl DesktopModule {
                     _ => false,
                 }
         });
+    }
+
+    /// Whether this tab's settings file exists and would not parse.
+    pub(crate) fn unreadable_in(&self, tab: Tab) -> bool {
+        self.unreadable_tabs.contains(&tab)
+    }
+
+    /// Whether this tab has drafts not yet applied. The drafts of all four
+    /// tabs share one map; each field knows its tab.
+    pub(crate) fn has_pending(&self, tab: Tab) -> bool {
+        self.drafts.keys().any(|(_, field)| field.tab() == tab)
+    }
+
+    /// One picture on every screen, or a picture per screen — nothing when
+    /// no wallpaper is set, or when the file would not read.
+    pub(crate) fn wallpaper_kind(&self) -> Option<crate::states::WallpaperKind> {
+        use crate::states::WallpaperKind;
+        if self.unreadable_in(Tab::Wallpaper) || self.wallpapers.entries.is_empty() {
+            return None;
+        }
+        Some(if self.wallpapers.entries.iter().any(|e| !e.is_fallback()) {
+            WallpaperKind::PerScreen
+        } else {
+            WallpaperKind::One
+        })
     }
 
     fn draft(&self, index: usize, field: Field, current: impl std::fmt::Display) -> String {

@@ -541,6 +541,9 @@ pub enum Message {
     ToggleOtherProfiles,
     EditLayout(String),
     LayoutLoaded(Result<ProfileDetail, String>),
+    /// The daemon's answer for the current layout's monitors: which request
+    /// it answers, which layout, and what it said. Home's, and nobody else's.
+    CurrentLayoutRead(u64, String, Result<ProfileDetail, String>),
     SelectHead(String),
     ModesLoaded(String, Vec<(i32, i32, i32, bool)>),
     HeadDragMoved(String, i32, i32),
@@ -594,6 +597,22 @@ pub struct DisplaysModule {
     /// and, as a fallback for the very first load, by comparing
     /// `current_fingerprint` against exact-match profile ids.
     current_profile_id: Option<String>,
+    /// The monitors that are switched on in the *current* layout, read from
+    /// the daemon for that profile and kept with its id. Home reads this,
+    /// not the editor: the editor may hold another saved profile (Edit on
+    /// any row replaces it) or unsaved changes, and neither is what is on
+    /// the desk. Only [`Message::CurrentLayoutRead`] writes it, so editing
+    /// another profile never can.
+    current_monitors: Option<(String, Vec<crate::states::Monitor>)>,
+    /// Which request for the current layout's monitors is the one whose
+    /// answer counts: bumped on each, so a late answer for an earlier one —
+    /// or for a layout that has since stopped being current — is dropped.
+    current_gen: u64,
+    /// The request in flight, so a signal arriving twice asks once.
+    current_fetching: Option<String>,
+    /// The last read of the current layout failed: Home says nothing, and
+    /// not the layout before.
+    current_silent: bool,
     competing_monitor_rules: Vec<String>,
     renaming: Option<(String, String)>,
     /// A delete awaiting confirmation. Holds pre-rendered strings because
@@ -783,6 +802,45 @@ impl ImportSummary {
 }
 
 impl DisplaysModule {
+    /// Asks the daemon for the current layout's monitors, unless they are
+    /// already held (or already being asked for) — or always when `force`,
+    /// for a layout that may have changed under the same id. The module's
+    /// own bounded call, on signals it already handles, into the snapshot
+    /// alone: the editor is never touched.
+    fn read_current_layout(&mut self, force: bool) -> Task<Message> {
+        let Some(id) = self.current_profile_id.clone() else { return Task::none() };
+        if force {
+            self.current_monitors = None;
+        } else if self.current_fetching.as_ref() == Some(&id)
+            || self.current_monitors.as_ref().is_some_and(|(have, _)| *have == id)
+        {
+            return Task::none();
+        }
+        self.current_gen += 1;
+        self.current_fetching = Some(id.clone());
+        let generation = self.current_gen;
+        Task::perform(load_profile(id.clone()), move |result| Message::CurrentLayoutRead(generation, id.clone(), result))
+    }
+
+    /// The monitors that are on, for Home: the current layout's, as the
+    /// daemon last described it. `NotRunning` once the daemon has failed to answer;
+    /// `Pending` before it has answered, before the current layout has been
+    /// read, and after a different layout became current until that one is
+    /// read — nothing, rather than the previous layout's screens.
+    pub(crate) fn reading(&self) -> crate::states::Reading<Vec<crate::states::Monitor>> {
+        use crate::states::Reading;
+        if !self.connected {
+            return if self.error.is_some() { Reading::NotRunning } else { Reading::Pending };
+        }
+        if self.current_silent {
+            return Reading::Silent;
+        }
+        match (&self.current_monitors, &self.current_profile_id) {
+            (Some((id, monitors)), Some(current)) if id == current => Reading::Ready(monitors.clone()),
+            _ => Reading::Pending,
+        }
+    }
+
     /// What the offscreen render shows of the layout editor: a desk with
     /// an external monitor and a built-in panel, the built-in one
     /// selected, Advanced open. `with_modes` false is the daemon not
@@ -817,6 +875,8 @@ impl DisplaysModule {
             last_used: "today".into(),
         }];
         self.current_profile_id = Some("fixture".into());
+        let _ = self.read_current_layout(true);
+        let _ = self.update(Message::CurrentLayoutRead(self.current_gen, "fixture".into(), Ok(detail.clone())));
         let _ = self.update(Message::LayoutLoaded(Ok(detail)));
         let _ = self.update(Message::SelectHead("eDP-1".into()));
         if with_modes {
@@ -863,6 +923,10 @@ impl DisplaysModule {
                 profiles: Vec::new(),
                 current_fingerprint: String::new(),
                 current_profile_id: None,
+                current_monitors: None,
+                current_gen: 0,
+                current_fetching: None,
+                current_silent: false,
                 competing_monitor_rules: Vec::new(),
                 renaming: None,
                 deleting: None,
@@ -1239,7 +1303,39 @@ impl SettingsModule for DisplaysModule {
                 {
                     self.current_profile_id = Some(p.id.clone());
                 }
-                self.maybe_autoload_editor()
+                let autoload = self.maybe_autoload_editor();
+                // The current layout may be a different one than last time
+                // (a dock, a hotplug); Home says what is on the desk.
+                let read = self.read_current_layout(false);
+                Task::batch([autoload, read])
+            }
+            Message::CurrentLayoutRead(generation, id, result) => {
+                // Only the answer to the latest request, for the layout that
+                // is still current. Anything else describes a desk that is
+                // no longer there.
+                if generation != self.current_gen || self.current_profile_id.as_ref() != Some(&id) {
+                    return Task::none();
+                }
+                self.current_fetching = None;
+                match result {
+                    Ok(profile) => {
+                        self.current_silent = false;
+                        let on = profile
+                            .heads
+                            .iter()
+                            .filter(|h| h.enabled)
+                            .map(|h| crate::states::Monitor { connector: h.connector_hint.clone(), model: h.model.clone() })
+                            .collect();
+                        self.current_monitors = Some((id, on));
+                    }
+                    // Not shown on this page, which has its own way of
+                    // failing: Home just does not say.
+                    Err(_) => {
+                        self.current_silent = true;
+                        self.current_monitors = None;
+                    }
+                }
+                Task::none()
             }
             Message::Loaded(Err(e)) => {
                 self.connected = false;
@@ -1249,7 +1345,10 @@ impl SettingsModule for DisplaysModule {
             Message::Apply(id) => Task::perform(apply(id), |(id, result)| Message::Applied(id, result)),
             Message::Applied(id, Ok(())) => {
                 self.current_profile_id = Some(id);
-                Task::perform(load(), Message::Loaded)
+                // The same profile re-applied after edits holds different
+                // monitors: read it again either way.
+                let read = self.read_current_layout(true);
+                Task::batch([Task::perform(load(), Message::Loaded), read])
             }
             Message::Applied(_, Err(e)) => {
                 self.error = Some(e);
@@ -1351,6 +1450,7 @@ impl SettingsModule for DisplaysModule {
                 Task::none()
             }
             Message::SignalReceived(kind) => {
+                let applied = matches!(kind, SignalKind::ProfileApplied { .. });
                 self.last_event = Some(match kind {
                     SignalKind::ProfileApplied { id, name, tier } => {
                         self.current_profile_id = Some(id);
@@ -1383,11 +1483,15 @@ impl SettingsModule for DisplaysModule {
                             ),
                             None => Task::none(),
                         };
-                        return Task::batch([reload, refresh_editor]);
+                        // A revert rolls the layout back: what is on the desk
+                        // is read again.
+                        let read = self.read_current_layout(true);
+                        return Task::batch([reload, refresh_editor, read]);
                     }
                 });
                 let reload = Task::perform(load(), Message::Loaded);
-                Task::batch([reload, self.maybe_autoload_editor()])
+                let read = self.read_current_layout(applied);
+                Task::batch([reload, self.maybe_autoload_editor(), read])
             }
             Message::RevertTick => {
                 // Purely cosmetic: the daemon's timer is the one that counts.
@@ -2863,6 +2967,151 @@ mod tests {
 
     fn detail() -> ProfileDetail {
         serde_json::from_str(GET_PROFILE_JSON).expect("GetProfile payload must decode")
+    }
+
+    /// A profile with the given heads: connector, model, switched on.
+    fn profile(id: &str, heads: &[(&str, &str, bool)]) -> ProfileDetail {
+        let head = |(connector, model, on): &(&str, &str, bool)| {
+            serde_json::json!({
+                "make": "Maker", "model": model, "serial": "0", "connector_hint": connector,
+                "x": 0, "y": 0, "width": 1920, "height": 1080, "refresh_mhz": 60000,
+                "scale": 1.0, "transform": "Normal", "enabled": on,
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "extra_output_policy": "extend_right", "head_swaps": [],
+            "head": heads.iter().map(head).collect::<Vec<_>>(),
+        }))
+        .expect("a profile")
+    }
+
+    /// What Home says about the screens is what is switched on in the
+    /// layout that is current — not every monitor the profile lists, not a
+    /// profile opened for editing, and not the last layout once another is.
+    #[test]
+    fn home_counts_only_screens_that_are_on_and_only_of_the_current_layout() {
+        use crate::states::{displays_phrase, Reading};
+        let phrase = |m: &DisplaysModule| match m.reading() {
+            Reading::Ready(screens) => displays_phrase(&screens),
+            _ => None,
+        };
+        // The daemon's answer to the request just made.
+        let answer = |m: &mut DisplaysModule, id: &str, heads: &[(&str, &str, bool)]| {
+            let _ = m.update(Message::CurrentLayoutRead(m.current_gen, id.into(), Ok(profile(id, heads))));
+        };
+        crate::modules::with_temp_env(|_dir| {
+            let (mut m, _) = DisplaysModule::new();
+            assert_eq!(m.reading(), Reading::Pending, "nothing answered yet");
+            m.connected = true;
+            m.current_profile_id = Some("clamshell".into());
+            let _ = m.read_current_layout(false);
+            assert_eq!(m.current_fetching.as_deref(), Some("clamshell"), "the module asks for the current layout");
+            // The lid is closed: the built-in panel is off and one monitor on.
+            answer(&mut m, "clamshell", &[("eDP-1", "Built-in", false), ("DP-2", "Dell U2723QE", true)]);
+            assert_eq!(phrase(&m).as_deref(), Some("Dell U2723QE"), "a switched-off screen is not counted");
+
+            // Edit on another saved profile replaces the editor, and not
+            // what is on the desk: the snapshot is not written by it.
+            let _ = m.update(Message::LayoutLoaded(Ok(profile(
+                "desk",
+                &[("eDP-1", "Built-in", true), ("DP-2", "A", true), ("DP-3", "B", true)],
+            ))));
+            assert_eq!(phrase(&m).as_deref(), Some("Dell U2723QE"));
+        });
+    }
+
+    /// A dock or a hotplug changes the current layout under a running
+    /// window: the signal that says so makes the module ask for the new
+    /// one, and Home says what that one holds — not the layout before, and
+    /// not an answer for a layout that has since stopped being current.
+    #[test]
+    fn a_new_current_layout_is_read_and_a_late_answer_for_an_old_one_is_dropped() {
+        use crate::states::{displays_phrase, Reading};
+        let phrase = |m: &DisplaysModule| match m.reading() {
+            Reading::Ready(screens) => displays_phrase(&screens),
+            _ => None,
+        };
+        let applied = |id: &str| {
+            Message::SignalReceived(SignalKind::ProfileApplied { id: id.into(), name: id.into(), tier: "exact".into() })
+        };
+        crate::modules::with_temp_env(|_dir| {
+            let (mut m, _) = DisplaysModule::new();
+            m.connected = true;
+            m.current_profile_id = Some("desk".into());
+            let _ = m.read_current_layout(false);
+            let _ = m.update(Message::CurrentLayoutRead(
+                m.current_gen,
+                "desk".into(),
+                Ok(profile("desk", &[("eDP-1", "Built-in", true)])),
+            ));
+            assert_eq!(phrase(&m).as_deref(), Some("Built-in screen"));
+
+            // Docked: a signal names another profile.
+            let _ = m.update(applied("docked"));
+            assert_eq!(m.current_profile_id.as_deref(), Some("docked"));
+            assert_eq!(m.current_fetching.as_deref(), Some("docked"), "the module asks for the layout that became current");
+            assert_eq!(phrase(&m), None, "nothing, not the desk it left, while that is read");
+            let asked_for_docked = m.current_gen;
+
+            // An answer for the layout it left arrives late: dropped.
+            let _ = m.update(Message::CurrentLayoutRead(
+                asked_for_docked - 1,
+                "desk".into(),
+                Ok(profile("desk", &[("eDP-1", "Built-in", true)])),
+            ));
+            assert_eq!(phrase(&m), None);
+
+            let _ = m.update(Message::CurrentLayoutRead(
+                asked_for_docked,
+                "docked".into(),
+                Ok(profile("docked", &[("eDP-1", "Built-in", false), ("DP-2", "Dell U2723QE", true), ("DP-3", "B", true)])),
+            ));
+            assert_eq!(phrase(&m).as_deref(), Some("2 screens"));
+
+            // Undocked again; before the answer comes, the layout changes
+            // once more: the first answer is for a layout no longer current.
+            let _ = m.update(applied("desk"));
+            let first = m.current_gen;
+            let _ = m.update(applied("lid-closed"));
+            let _ = m.update(Message::CurrentLayoutRead(
+                first,
+                "desk".into(),
+                Ok(profile("desk", &[("eDP-1", "Built-in", true)])),
+            ));
+            assert_eq!(phrase(&m), None, "the answer for 'desk' is not for what is current");
+
+            // A read that failed says nothing: not the layout before.
+            let _ = m.update(Message::CurrentLayoutRead(m.current_gen, "lid-closed".into(), Err("timed out".into())));
+            assert_eq!(m.reading(), Reading::Silent);
+            // And the next read that works says it again.
+            let _ = m.update(applied("desk"));
+            let _ = m.update(Message::CurrentLayoutRead(
+                m.current_gen,
+                "desk".into(),
+                Ok(profile("desk", &[("eDP-1", "Built-in", true)])),
+            ));
+            assert_eq!(phrase(&m).as_deref(), Some("Built-in screen"));
+
+            // The same layout applied again after edits holds different
+            // monitors: it is read again, and the answer to the earlier
+            // request — same id, older request — is dropped.
+            let before = m.current_gen;
+            let _ = m.update(applied("desk"));
+            assert!(m.current_gen > before, "re-applied: asked again");
+            assert_eq!(phrase(&m), None);
+            let _ = m.update(Message::CurrentLayoutRead(
+                before,
+                "desk".into(),
+                Ok(profile("desk", &[("eDP-1", "Built-in", true), ("DP-2", "Old", true)])),
+            ));
+            assert_eq!(phrase(&m), None, "an answer to an earlier request is not what was just asked");
+            let _ = m.update(Message::CurrentLayoutRead(
+                m.current_gen,
+                "desk".into(),
+                Ok(profile("desk", &[("eDP-1", "Built-in", false), ("DP-2", "Dell U2723QE", true)])),
+            ));
+            assert_eq!(phrase(&m).as_deref(), Some("Dell U2723QE"));
+        });
     }
 
     #[test]

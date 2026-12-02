@@ -126,6 +126,17 @@ impl SessionModule {
         }
     }
 
+    /// Whether the stored settings would not parse.
+    pub(crate) fn settings_unreadable(&self) -> bool {
+        self.store_unreadable.is_some()
+    }
+
+    /// Whether this list has drafts not yet applied. The four lists share
+    /// one map of drafts; each field knows its list.
+    pub(crate) fn has_pending(&self, tab: Tab) -> bool {
+        self.drafts.keys().any(|(_, field)| field.tab() == tab)
+    }
+
     /// Which list this module draws now. For the shell's tests: nothing
     /// else asks, because the shell is what tells it.
     #[cfg(test)]

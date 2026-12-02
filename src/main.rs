@@ -7,16 +7,18 @@ mod prefs;
 mod search;
 mod setup_cli;
 mod singleton;
+mod states;
 
 use hyprforge_ui::density;
 use hyprforge_ui::theme::{app_theme, spacing, surface, text, text_dim, FontScale};
 use hyprforge_ui::widgets::{
     config_line, countdown_ring, hint_text, page_heading, pending_bar, primary_button, scaled_text, search_field, secondary_button,
-    breadcrumb_trail, section_label, setting_list, setting_row, toggle, Crumb, LinkRow, SettingRow,
+    breadcrumb_trail, section_label, setting_list, setting_row, status_dot, toggle, Crumb, LinkRow, SettingRow, Tint,
 };
 use crate::module::{Pending, SearchEntry, SettingsModule};
+use crate::states::{Facts, Row, Tone};
 use crate::places::{
-    groups_among, home_rows, place_from_cli, Group, Page, Place, SidebarRow, Sign,
+    groups_among, place_from_cli, Group, Page, Place, SidebarRow, Sign,
 };
 use iced::keyboard::{self, key, Key};
 use iced::widget::{column, container, operation, row, Id, Space};
@@ -101,6 +103,13 @@ const SCREEN_NAMES: &[&str] = &[
 /// The sidebar's width. Settings' own: procman passes its own to the same
 /// widget.
 const SIDEBAR_WIDTH: f32 = 232.0;
+
+/// The longest Home waits for the services that decide which rows exist.
+/// Each is bounded inside its own library, so this is normally not what
+/// ends the wait — a service that answers, or fails, does. It is what ends
+/// it for one that is slow: drawing Home late is better than drawing it
+/// wrong, and drawing it at all beats drawing it never.
+const HOME_SETTLES_BY: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The most settings the results list: enough to find what you meant; past
 /// this the query wants another letter rather than the page a scrollbar.
@@ -814,6 +823,9 @@ struct App {
     session: SessionModule,
     system: SystemModule,
     setup: SetupModule,
+    /// When the app started: Home holds its list back until the services
+    /// that decide its rows have answered, or [`HOME_SETTLES_BY`] has passed.
+    started: std::time::Instant,
     search_query: String,
     search_id: Id,
     font_scale: FontScale,
@@ -896,6 +908,7 @@ impl App {
                 session,
                 system,
                 setup,
+                started: std::time::Instant::now(),
                 search_query: INITIAL_SEARCH.get().cloned().unwrap_or_default(),
                 search_id: Id::unique(),
                 font_scale: FontScale(hyprforge_ui::theme::active().font_scale),
@@ -1333,7 +1346,11 @@ impl App {
 
     /// The active page's unapplied changes, mapped into the app's messages.
     fn pending(&self) -> Option<Pending<Message>> {
-        match self.host()? {
+        self.pending_of(self.host()?)
+    }
+
+    fn pending_of(&self, host: Host) -> Option<Pending<Message>> {
+        match host {
             Host::Displays => self.displays.pending().map(|p| p.map(Message::Displays)),
             Host::WindowRules => self.window_rules.pending().map(|p| p.map(Message::WindowRules)),
             Host::Shortcuts => self.shortcuts.pending().map(|p| p.map(Message::Shortcuts)),
@@ -1604,26 +1621,122 @@ impl App {
         self.subtitle_for(self.host()?)
     }
 
+    /// Whether `page` has changes not applied, for its dot. Per page where
+    /// a module's drafts say which page they belong to (the four Session
+    /// lists, the four Desktop pages, the Hyprland settings on Windows and
+    /// tiling), and the module's own say otherwise.
+    fn has_pending(&self, page: Page) -> bool {
+        let Body::Old(screen) = body(page);
+        if let Some(tab) = screen.session_tab() {
+            return self.session.has_pending(tab);
+        }
+        if let Some(tab) = screen.desktop_tab() {
+            return self.desktop.has_pending(tab);
+        }
+        match screen {
+            Screen::WindowsWorkspaces => self.appearance.has_pending_drafts(),
+            Screen::Appearance | Screen::Animations => false,
+            other => self.pending_of(other.host()).is_some(),
+        }
+    }
+
+    /// The groups holding a page with changes not applied.
+    fn waiting_groups(&self) -> Vec<Group> {
+        let mut groups = Vec::new();
+        for page in Page::ALL.iter().filter(|p| self.has_pending(**p)) {
+            if !groups.contains(&page.group()) {
+                groups.push(page.group());
+            }
+        }
+        groups
+    }
+
+    /// Whether the settings file behind `page` exists and would not parse.
+    fn page_unreadable(&self, page: Page) -> bool {
+        let Body::Old(screen) = body(page);
+        if let Some(tab) = screen.desktop_tab() {
+            return self.desktop.unreadable_in(tab);
+        }
+        match screen.host() {
+            Host::Appearance => self.appearance.settings_unreadable(),
+            Host::Input => self.input.store_unreadable.is_some(),
+            Host::System => self.system.store_unreadable.is_some(),
+            Host::Session => self.session.settings_unreadable(),
+            Host::WindowRules => self.window_rules.settings_unreadable(),
+            Host::Shortcuts => self.shortcuts.settings_unreadable(),
+            _ => false,
+        }
+    }
+
+    /// Everything Home and the group pages say, read from what the modules
+    /// already hold. Asks nothing and starts nothing.
+    fn facts(&self) -> Facts {
+        let mut facts = Facts {
+            steps_left: self.setup.steps_left_count(),
+            network: self.network.reading(),
+            bluetooth: self.bluetooth.reading(),
+            screens: self.displays.reading(),
+            battery: self.power.battery_reading(),
+            profiles: self.power.profile_reading(),
+            keep_awake: self.power.keep_awake_held(),
+            color_scheme: self.appearance.color_scheme().map(str::to_string),
+            wallpaper: self.desktop.wallpaper_kind(),
+            shortcuts: self.shortcuts.shortcut_count(),
+            default_browser: self.default_apps.default_browser(),
+            unreadable: Page::ALL.iter().copied().filter(|p| self.page_unreadable(*p)).collect(),
+            waiting: Page::ALL.iter().copied().filter(|p| self.has_pending(*p)).collect(),
+            settled: false,
+        };
+        facts.settled = facts.answered() || self.started.elapsed() >= HOME_SETTLES_BY;
+        facts
+    }
+
+    /// The rows of Home.
+    fn home_rows(&self) -> Vec<Row> {
+        states::home_rows(&self.facts())
+    }
+
+    /// A row of Home or of a group's page: mark, name, what it says and a
+    /// chevron; the dot in the gutter while its page has changes waiting.
+    fn state_row(&self, row: Row, scale: FontScale) -> Element<'_, Message> {
+        let mut link = LinkRow::new(row.label, Message::Go(Place::Page(row.opens)), scale)
+            .mark(sign_view(row.sign, scale.apply(ROW_MARK_BASE), text()))
+            .waiting(row.waiting);
+        if let Some(state) = row.state {
+            link = link.value(state.text);
+            if state.tone == Tone::Warning {
+                link = link.value_tone(Tint::Warning);
+            }
+        }
+        link.into()
+    }
+
     /// Home: a link to each place most people come for, and nothing else —
-    /// no switch, no slider, no button. A row opens the page itself.
+    /// no switch, no slider, no button. A row opens the page itself, and
+    /// says what that page is now.
+    ///
+    /// Nothing is drawn until the services that decide which rows exist
+    /// have answered (see [`states::home_rows`]): a row that arrived late
+    /// would push every row below it down under the pointer.
     fn home_view(&self, scale: FontScale) -> Element<'_, Message> {
-        let rows = home_rows(self.setup.steps_left()).into_iter().map(|row| {
-            LinkRow::new(row.label, Message::Go(Place::Page(row.opens)), scale)
-                .mark(sign_view(row.sign, scale.apply(ROW_MARK_BASE), text()))
-                .into()
-        });
+        let rows = self.home_rows().into_iter().map(|row| self.state_row(row, scale));
         setting_list(rows).into()
     }
 
-    /// A group's page: its pages as link rows. Sub-pages are not here —
-    /// their own page links them.
+    /// A group's page: its pages as link rows, each saying what it is now.
+    /// Sub-pages are not here — their own page links them.
     fn group_view(&self, group: Group, scale: FontScale) -> Element<'_, Message> {
-        let rows = group.pages().into_iter().map(|page| {
-            LinkRow::new(page.title(), Message::Go(Place::Page(page)), scale)
-                .mark(sign_view(page.sign(), scale.apply(ROW_MARK_BASE), text()))
-                .into()
-        });
+        let facts = self.facts();
+        let rows = states::group_rows(&facts, &group.pages()).into_iter().map(|row| self.state_row(row, scale));
         setting_list(rows).into()
+    }
+
+    /// The links at the foot of `page`, one per sub-page, and whether each
+    /// has changes waiting: the dot that carries a person from the group's
+    /// row, through the parent's, to the sub-page the changes are on.
+    fn foot_links(&self, page: Page) -> Vec<(Page, bool)> {
+        let facts = self.facts();
+        page.children().into_iter().map(|child| (child, states::waiting_under(&facts, child))).collect()
     }
 
     /// A page: its module's body as it has always been, and under it one
@@ -1631,15 +1744,13 @@ impl App {
     fn page_view(&self, page: Page, scale: FontScale) -> Element<'_, Message> {
         let Some(screen) = App::screen_of(Place::Page(page)) else { return Space::new().into() };
         let body = flush(self.screen_body(screen, scale), scale);
-        let children = page.children();
+        let children = self.foot_links(page);
         if children.is_empty() {
             return body;
         }
-        let links = setting_list(
-            children
-                .into_iter()
-                .map(|child| LinkRow::new(child.title(), Message::Go(Place::Page(child)), scale).into()),
-        );
+        let links = setting_list(children.into_iter().map(|(child, waiting)| {
+            LinkRow::new(child.title(), Message::Go(Place::Page(child)), scale).waiting(waiting).into()
+        }));
         column![body, container(links).padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO })]
             .width(Length::Fill)
             .into()
@@ -1711,6 +1822,10 @@ impl App {
     /// one map of the app that stays put.
     fn sidebar(&self, scale: FontScale) -> Element<'_, Message> {
         let selected = self.sidebar_selection();
+        // The groups holding changes not applied: a 6px dot at the row's
+        // end, and nothing else — no count, no connection dot. One sign,
+        // one meaning.
+        let waiting = self.waiting_groups();
         let item = |row: SidebarRow| {
             let (label, sign) = match row {
                 SidebarRow::Home => ("Home", Sign::Mark(hyprforge_ui::glyph::Mark::Home)),
@@ -1723,7 +1838,10 @@ impl App {
             hyprforge_ui::widgets::NavItem {
                 label: label.to_string(),
                 mark: Some(sign_view(sign, scale.apply(NAV_MARK_BASE), if on { text() } else { text_dim() })),
-                badge: None,
+                badge: match row {
+                    SidebarRow::Group(group) if waiting.contains(&group) => Some(status_dot(Tint::Warning, scale)),
+                    _ => None,
+                },
                 selected: on,
                 on_press: Message::Go(sidebar_target(row)),
             }
@@ -1795,6 +1913,13 @@ impl App {
             Subscription::run(ipc_stream),
         ];
         subscriptions.extend(self.key_subscriptions());
+        // Home draws its list when the services it reads have answered or
+        // the bound has passed; a screen does not redraw by itself when a
+        // bound passes, so it is given a pulse until then. Not a service
+        // call, nothing is read, and it stops when Home has drawn.
+        if self.place == Place::Home && !self.facts().settled {
+            subscriptions.push(iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::Noop));
+        }
         Subscription::batch(subscriptions)
     }
 
@@ -2170,7 +2295,7 @@ mod cli_tests {
         crate::modules::with_temp_env(|_dir| {
             let (mut app, _) = App::new();
             assert_eq!(app.place, Place::Home);
-            assert!(!app.setup.steps_left(), "nothing is known before the check answers");
+            assert!(!app.setup.steps_left_count().is_some_and(|n| n > 0), "nothing is known before the check answers");
             let todo = |item| (item, hyprforge_setup::State::Todo { what: "x".into() });
             let report = modules::setup::Report {
                 states: hyprforge_setup::ITEMS.iter().map(todo).collect(),
@@ -2178,7 +2303,7 @@ mod cli_tests {
             };
             let _ = app.update(Message::Setup(modules::setup::Message::Checked(Box::new(report))));
             assert_eq!(app.place, Place::Home, "the check answered; the window stays where it is");
-            assert!(app.setup.steps_left());
+            assert!(app.setup.steps_left_count().is_some_and(|n| n > 0));
         });
     }
 
@@ -2749,6 +2874,149 @@ mod search_tests {
 }
 
 #[cfg(test)]
+mod home_tests {
+    use super::*;
+    use crate::states::{PageState, Tone};
+
+    fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            f(&mut app)
+        })
+    }
+
+    fn says(app: &App, page: Page) -> Option<String> {
+        states::page_state(&app.facts(), page, true).map(|s| s.text)
+    }
+
+    /// Before any service has answered Home holds its list back: a row that
+    /// arrived late would push every row below it down under the pointer.
+    /// Past the bound it draws what always exists, with no values.
+    #[test]
+    fn home_draws_before_any_service_answers_only_once_the_bound_has_passed_and_then_without_values() {
+        app_in(|app| {
+            assert!(app.home_rows().is_empty(), "nothing is drawn while the services are still being asked");
+            let _ = app.settings_view();
+            app.started -= HOME_SETTLES_BY;
+            let rows = app.home_rows();
+            let labels: Vec<_> = rows.iter().map(|r| r.label).collect();
+            assert_eq!(labels, ["Displays", "Sleep and hibernate", "Wallpaper and look"]);
+            assert!(rows.iter().all(|r| r.state.is_none()), "nothing is guessed: no value, no error text");
+            let _ = app.settings_view();
+        });
+    }
+
+    #[test]
+    fn what_a_module_holds_is_what_home_says() {
+        app_in(|app| {
+            app.started -= HOME_SETTLES_BY;
+            app.network.render_fixture();
+            assert_eq!(says(app, Page::Network).as_deref(), Some("Home-5G"));
+            app.displays.render_fixture(true);
+            assert_eq!(says(app, Page::Displays).as_deref(), Some("2 screens"));
+            let rows = app.home_rows();
+            assert!(rows.iter().any(|r| r.label == "Wi-Fi"), "a Wi-Fi adapter answered, so the row exists");
+        });
+    }
+
+    /// Settings Home draws before an answer is "nothing", and a settings
+    /// file that would not parse is a warning — never "Off" or a default.
+    #[test]
+    fn an_unreadable_file_is_a_warning_on_its_page_and_on_home() {
+        app_in(|app| {
+            app.started -= HOME_SETTLES_BY;
+            assert_eq!(app.facts().unreadable, Vec::<Page>::new());
+            app.input.store_unreadable = Some("bad toml".into());
+            assert!(app.facts().unreadable.contains(&Page::KeyboardAndMouse));
+            let state = states::group_rows(&app.facts(), &[Page::KeyboardAndMouse]).remove(0).state;
+            assert_eq!(state, Some(PageState { text: states::COULDNT_READ.into(), tone: Tone::Warning }));
+            // And not the sibling pages that share nothing with it.
+            assert!(!app.facts().unreadable.contains(&Page::Network));
+        });
+    }
+
+    /// A draft marks its page and its group — and only those. The four
+    /// Session lists share one map of drafts, and each field knows its page.
+    #[test]
+    fn a_page_with_changes_waiting_and_its_group_show_the_dot_and_no_sibling_does() {
+        app_in(|app| {
+            use modules::session::{Field, Tab};
+            assert!(app.waiting_groups().is_empty());
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            assert!(app.has_pending(Page::Startup));
+            assert!(!app.has_pending(Page::EnvironmentVariables), "another list of the same module");
+            assert!(!app.has_pending(Page::Privacy));
+            assert!(!app.has_pending(Page::Network));
+            assert_eq!(app.waiting_groups(), vec![Group::Apps]);
+            let facts = app.facts();
+            assert_eq!(facts.waiting, vec![Page::Startup]);
+            let rows = states::group_rows(&facts, &Group::Apps.pages());
+            assert!(rows.iter().find(|r| r.opens == Page::Startup).unwrap().waiting);
+            assert!(!rows.iter().find(|r| r.opens == Page::DefaultApps).unwrap().waiting);
+            // The sidebar and the group's page build with it.
+            app.place = Place::Group(Group::Apps);
+            let _ = app.settings_view();
+        });
+    }
+
+    /// A draft on a sub-page can be followed to: the group's sidebar row,
+    /// the parent's row on the group's page, and the link at the foot of
+    /// the parent each carry the dot — and nothing else does.
+    #[test]
+    fn a_sub_page_with_changes_waiting_can_be_followed_from_its_group_to_it() {
+        app_in(|app| {
+            use modules::session::{Field, Tab};
+            let _ = app.session.update(modules::session::Message::Added(Tab::Environment));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Name, "GTK_THEME".into()));
+            assert!(app.has_pending(Page::EnvironmentVariables));
+            assert!(!app.has_pending(Page::Startup), "the draft is not on Startup itself");
+            // The sidebar: Apps, and no other group.
+            assert_eq!(app.waiting_groups(), vec![Group::Apps]);
+            // The group's page: Startup's row, not Default apps'.
+            let facts = app.facts();
+            let rows = states::group_rows(&facts, &Group::Apps.pages());
+            let waiting: Vec<_> = rows.iter().filter(|r| r.waiting).map(|r| r.opens).collect();
+            assert_eq!(waiting, vec![Page::Startup]);
+            // The foot of Startup: the link to Environment variables.
+            assert_eq!(app.foot_links(Page::Startup), vec![(Page::EnvironmentVariables, true)]);
+            // No other group's rows, and no other page's foot links.
+            for group in Group::ALL.into_iter().filter(|g| *g != Group::Apps) {
+                assert!(states::group_rows(&facts, &group.pages()).iter().all(|r| !r.waiting), "{group:?}");
+            }
+            for page in Page::ALL.iter().copied().filter(|p| *p != Page::Startup) {
+                assert!(app.foot_links(page).iter().all(|(_, w)| !*w), "{page:?}");
+            }
+            // Home's rows too: none of them leads to it.
+            assert!(states::home_rows(&facts).iter().all(|r| !r.waiting));
+            app.place = Place::Page(Page::Startup);
+            let _ = app.settings_view();
+        });
+    }
+
+    /// Home's list is the same size before and after "Finish setting up"
+    /// is known only if it is not drawn until it is: the rows below never
+    /// move once drawn.
+    #[test]
+    fn finish_setting_up_never_arrives_above_rows_already_drawn() {
+        app_in(|app| {
+            // Before the first check: nothing drawn.
+            assert!(app.home_rows().is_empty());
+            // The check answers with steps left, and the rest has answered
+            // too: the list is drawn once, with the row already on top.
+            let todo = |item| (item, hyprforge_setup::State::Todo { what: "x".into() });
+            let _ = app.update(Message::Setup(modules::setup::Message::Checked(Box::new(modules::setup::Report {
+                states: hyprforge_setup::ITEMS.iter().map(todo).collect(),
+                record: Ok(Default::default()),
+            }))));
+            app.started -= HOME_SETTLES_BY;
+            let rows = app.home_rows();
+            assert_eq!(rows[0].label, "Finish setting up");
+        });
+    }
+}
+
+#[cfg(test)]
 mod revert_tests {
     use super::*;
 
@@ -2868,14 +3136,26 @@ mod render {
         crate::modules::with_temp_env(|_dir| {
             hyprforge_ui::theme::init(fixture_theme());
             let (mut app, _) = App::new();
+            // As if the window had been open a while: the list is drawn from
+            // the fixtures below and not held back for the bound.
+            app.started -= HOME_SETTLES_BY;
             // The render is only of any use if it draws what a window
             // draws: Compact here would silently show the old sizes.
             assert_eq!(density::active(), density::Density::Comfortable, "the render drew at Compact");
             // Home's first row exists once Set up's first check says steps
             // are left: told so here, from the catalogue's own items.
-            let todo = |item| (item, hyprforge_setup::State::Todo { what: "to do".into() });
+            // Two steps to do and the rest done: "2 steps left". (The Set up
+            // page itself then shows two to-do items among finished ones.)
+            let step = |(at, item): (usize, _)| {
+                let state = if at < 2 {
+                    hyprforge_setup::State::Todo { what: "to do".into() }
+                } else {
+                    hyprforge_setup::State::Done
+                };
+                (item, state)
+            };
             let _ = app.update(Message::Setup(modules::setup::Message::Checked(Box::new(modules::setup::Report {
-                states: hyprforge_setup::ITEMS.iter().map(todo).collect(),
+                states: hyprforge_setup::ITEMS.iter().enumerate().map(step).collect(),
                 record: Ok(Default::default()),
             }))));
             // App shortcuts asks the installed apps in a task, which a
@@ -2887,8 +3167,20 @@ mod render {
             )));
             app.displays.render_fixture(true);
             app.network.render_fixture();
+            // Everything Home reads from the modules, invented: Bluetooth
+            // with a keyboard, a battery at 62%, the desktop on dark, one
+            // picture on every screen, 48 shortcuts' worth is left empty
+            // (that page's list is the fixture's editor).
+            app.bluetooth.render_fixture();
+            app.power.render_fixture(false);
+            let _ = app.appearance.update(modules::appearance::Message::DesktopLoaded(vec![("color-scheme", "prefer-dark".into())]));
+            app.desktop.render_fixture_wallpaper();
             app.default_apps.render_fixture();
             app.window_rules.render_fixture_lists();
+
+            // The fixtures above stand for services that have answered; the
+            // list is drawn from them, not held back for the bound.
+            assert!(app.facts().answered(), "the fixtures leave a service unanswered");
 
             // Every place, at the window's own size on this screen's scale,
             // and again at the approved pictures' size, 1100 x 760 at 1,
@@ -2919,6 +3211,29 @@ mod render {
             }
             app.prefs.sidebar_collapsed = false;
             app.place = Place::Home;
+
+            // Home with Keep awake held, a group's page and the sidebar
+            // with changes waiting on one page, and Home as it is drawn
+            // before any service has answered.
+            app.power.render_fixture(true);
+            app.place = Place::Home;
+            draw(&app, &shots, "home-kept-awake", 1280.0, 800.0, 1.6);
+            draw(&app, &shots, "home-kept-awake-mock", 1100.0, 760.0, 1.0);
+            app.power.render_fixture(false);
+            {
+                use modules::session::{Field, Tab};
+                let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+                let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+                for place in [Place::Home, Place::Group(Group::Apps), Place::Page(Page::Startup)] {
+                    app.place = place;
+                    draw(&app, &shots, &format!("{}-changes-waiting", slug(place)), 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("{}-changes-waiting-mock", slug(place)), 1100.0, 760.0, 1.0);
+                }
+            }
+            {
+                let (fresh, _) = App::new();
+                draw(&fresh, &shots, "home-first-draw", 1100.0, 760.0, 1.0);
+            }
 
             // Results in place of a page: a word with page and setting
             // matches, one with nothing, and with config names shown.

@@ -604,6 +604,16 @@ pub struct ShortcutsModule {
 }
 
 impl ShortcutsModule {
+    /// Whether the stored shortcuts would not parse.
+    pub(crate) fn settings_unreadable(&self) -> bool {
+        self.store_unreadable.is_some()
+    }
+
+    /// How many shortcuts there are — the count the page's own line makes.
+    pub(crate) fn shortcut_count(&self) -> usize {
+        self.shortcuts.len()
+    }
+
     /// What the offscreen render shows of the bind editor: a new bind
     /// with an action that has dropdown settings, and the Key row either
     /// idle or waiting for a chord. Fed through `update`, as a click

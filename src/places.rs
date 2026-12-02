@@ -365,38 +365,6 @@ impl Place {
     }
 }
 
-/// One row of Home: what it says, its mark, and the page it opens — the
-/// page itself, never its group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HomeRow {
-    pub label: &'static str,
-    pub sign: Sign,
-    pub opens: Page,
-}
-
-/// The rows of Home, in order: Set up first while it has steps left, then
-/// the sidebar's own order. Every row leads to a page that exists; the
-/// design's Sound and Notifications rows are not here until those pages
-/// are.
-pub fn home_rows(steps_left: bool) -> Vec<HomeRow> {
-    let row = |label, sign, opens| HomeRow { label, sign, opens };
-    let mut rows = Vec::new();
-    if steps_left {
-        rows.push(row("Finish setting up", Page::SetUp.sign(), Page::SetUp));
-    }
-    rows.extend([
-        row("Wi-Fi", Sign::Mark(Mark::Wifi), Page::Network),
-        row("Bluetooth", Page::Bluetooth.sign(), Page::Bluetooth),
-        row("Displays", Page::Displays.sign(), Page::Displays),
-        row("Battery and power", Page::BatteryAndPower.sign(), Page::BatteryAndPower),
-        row("Sleep and hibernate", Page::SleepAndHibernate.sign(), Page::SleepAndHibernate),
-        // "Wallpaper and look" opens Appearance: the look is its Dark and
-        // Light, and the wallpaper is one click on from there.
-        row("Wallpaper and look", Page::Wallpaper.sign(), Page::Appearance),
-    ]);
-    rows
-}
-
 /// The pages among `built` that `query` finds, best first: by title, then
 /// by [`Page::words`]. A title that starts with the query beats one that
 /// merely contains it, and a title beats a word at the same tier, so
@@ -686,20 +654,4 @@ mod tests {
         assert_eq!(place_from_cli(""), None);
     }
 
-    #[test]
-    fn home_leads_with_set_up_only_while_steps_are_left_and_every_row_opens_a_page() {
-        let with = home_rows(true);
-        let without = home_rows(false);
-        assert_eq!(with[0].label, "Finish setting up");
-        assert_eq!(with[0].opens, Page::SetUp);
-        assert_eq!(with[1..], without[..]);
-        assert!(without.iter().all(|r| r.label != "Finish setting up"));
-        assert!(with.len() <= 10, "Home never scrolls");
-        for row in &with {
-            assert!(Page::ALL.contains(&row.opens));
-        }
-        // "Wallpaper and look" opens Appearance, the page, not its group.
-        let look = with.iter().find(|r| r.label == "Wallpaper and look").unwrap();
-        assert_eq!(look.opens, Page::Appearance);
-    }
 }

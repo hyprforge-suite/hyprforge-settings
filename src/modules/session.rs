@@ -1,9 +1,11 @@
 //! What starts with the session, what environment it runs in, what the
 //! touchpad does, and what applications are allowed to do.
 //!
-//! Four tabs over four `hl.*` call types that share a generated file.
-//! Two of them behave unlike anything else in the app, and the screen is
-//! shaped around those differences:
+//! Four lists over four `hl.*` call types that share a generated file,
+//! each a page of its own in the sidebar (the shell picks the list with
+//! `Message::TabSelected`; this module draws no tab row). Two of them
+//! behave unlike anything else in the app, and the page is shaped around
+//! those differences:
 //!
 //! - **Gestures** can't be resolved by ordering. Hyprland *refuses* a
 //!   gesture that duplicates one already declared, and a refused call
@@ -16,8 +18,7 @@
 use hyprforge_core::lua_setup;
 use hyprforge_ui::theme::{spacing, FontScale};
 use hyprforge_ui::widgets::{
-    hint_text, meta_text, scaled_text, secondary_button, section,
-    segmented_choice, toggle,
+    hint_text, meta_text, scaled_text, secondary_button, section, toggle,
 };
 use crate::modules::setup_notice::setup_notice;
 use crate::module::SettingsModule;
@@ -41,16 +42,12 @@ pub enum Tab {
 }
 
 impl Tab {
+    /// Every list, for tests that walk them all. Nothing else lists them:
+    /// each is a sidebar page now, and the shell names the one it wants
+    /// (`Message::TabSelected`), the way Appearance's and Desktop's tabs
+    /// became pages.
+    #[cfg(test)]
     const ALL: [Tab; 4] = [Tab::Autostart, Tab::Environment, Tab::Gestures, Tab::Permissions];
-
-    fn label(self) -> &'static str {
-        match self {
-            Tab::Autostart => "Autostart",
-            Tab::Environment => "Environment",
-            Tab::Gestures => "Gestures",
-            Tab::Permissions => "Permissions",
-        }
-    }
 }
 
 /// A text field somewhere in the four lists.
@@ -127,6 +124,13 @@ impl SessionModule {
         for (field, value) in fields {
             self.apply_draft(index, *field, value);
         }
+    }
+
+    /// Which list this module draws now. For the shell's tests: nothing
+    /// else asks, because the shell is what tells it.
+    #[cfg(test)]
+    pub(crate) fn current_tab(&self) -> Tab {
+        self.tab
     }
 
     pub fn new() -> (Self, Task<Message>) {
@@ -590,16 +594,8 @@ impl SettingsModule for SessionModule {
             content = content.push(meta_text(s.clone(), 12.0, scale));
         }
 
-        // Four lists that share one generated file, so they stay tabs of
-        // one page — as a segmented choice, the chosen one in the accent.
-        content = content.push(segmented_choice(
-            &Tab::ALL,
-            Some(&self.tab),
-            |t| t.label().to_string(),
-            Message::TabSelected,
-            scale,
-        ));
-
+        // No tab row: the four lists share one generated file but are four
+        // pages in the sidebar, and the shell says which one it wants.
         content = content.push(match self.tab {
             Tab::Autostart => self.autostart_view(scale),
             Tab::Environment => self.environment_view(scale),
@@ -1003,6 +999,57 @@ mod tests {
             line: Some(1),
             args: vec![body],
         }
+    }
+
+    /// The four lists are four pages in the sidebar, so the page itself
+    /// draws no row of tabs above them. Proved the only way that does not
+    /// depend on how such a row is drawn: press the left button all over
+    /// the top of each list's view and see whether anything answers with
+    /// `TabSelected` — which only a tab row ever sent.
+    #[test]
+    fn the_session_page_draws_no_tab_row_of_its_own() {
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        with_temp_config(|m| {
+            for tab in Tab::ALL {
+                let _ = m.update(Message::Added(tab));
+            }
+            for tab in Tab::ALL {
+                let _ = m.update(Message::TabSelected(tab));
+                let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+                    iced::Font::DEFAULT,
+                    iced::Pixels(14.0),
+                ));
+                let mut ui = UserInterface::build(
+                    m.view(FontScale::default()),
+                    iced::Size::new(900.0, 1600.0),
+                    Cache::default(),
+                    &mut renderer,
+                );
+                let mut sent = Vec::new();
+                let press = [
+                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+                ];
+                // Every 16 across and 4 down the first 300: no control is
+                // narrower or shorter than that, and a tab row lives at the
+                // top of the page.
+                for y in (0..300).step_by(4) {
+                    for x in (0..900).step_by(16) {
+                        let _ = ui.update(
+                            &press,
+                            iced::mouse::Cursor::Available(iced::Point::new(x as f32, y as f32)),
+                            &mut renderer,
+                            &mut iced_runtime::core::clipboard::Null,
+                            &mut sent,
+                        );
+                    }
+                }
+                assert!(
+                    !sent.iter().any(|message| matches!(message, Message::TabSelected(_))),
+                    "{tab:?}: something on the page still switches lists"
+                );
+            }
+        });
     }
 
     #[test]

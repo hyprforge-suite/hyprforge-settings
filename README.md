@@ -1,11 +1,12 @@
 # hyprforge-settings
 
 The Settings app for Hyprforge — an [iced](https://iced.rs) GUI of
-twenty pages in five sidebar groups: Get started (Set up), System
+twenty-three pages in five sidebar groups: Get started (Set up), System
 (Displays, Power & battery, Keyboard & mouse, Default apps), Connectivity
 (Network, Bluetooth),
 Desktop (Windows & workspaces, Keybinds, Animations, Window rules, Idle &
-lock, Session, Advanced) and Personal (Appearance, Wallpaper, Night light,
+lock, Startup, Environment variables, Touchpad gestures, Privacy, Advanced)
+and Personal (Appearance, Wallpaper, Night light,
 Screen sharing, Tray, App shortcuts) — `src/main.rs`'s `Screen` enum and `NAV`. A search
 palette in the header finds any page or setting, by its name or its
 config key. Config names are hidden unless Advanced → **Show config

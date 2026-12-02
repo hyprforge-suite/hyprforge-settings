@@ -59,8 +59,9 @@ Every sizing is a ratio of the Theme at 100% scale (`hyprforge-ui`'s
 
 ## Departures from the mockup
 
-- **Session keeps its name**, not "Autostart & environment": the page also
-  holds gestures and permissions.
+- **Session's four lists are four pages**: Startup, Environment
+  variables, Touchpad gestures and Privacy, one module behind all four.
+  They were tabs of one Session page until the redesign's shell.
 - **No Sound, Users or Notifications entries**: there is no module behind
   them, and an entry that opens onto nothing is a promise the app does not
   keep.

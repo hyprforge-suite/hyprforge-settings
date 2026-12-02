@@ -62,7 +62,13 @@ fn screen_from_cli(name: &str) -> Option<Screen> {
         // `keep-awake` is the tray's name for it, and has been since
         // before idle was a page of its own.
         "idle" | "keep-awake" | "idle-lock" => Screen::Idle,
-        "session" | "autostart" => Screen::Session,
+        // `session` was the one page these four lists were tabs of, and it
+        // always opened on its first — so it still opens there. procman's
+        // "Open Settings" button sends it.
+        "session" | "autostart" | "startup" => Screen::Startup,
+        "environment" => Screen::Environment,
+        "gestures" => Screen::Gestures,
+        "privacy" | "permissions" => Screen::Permissions,
         "advanced" | "system" => Screen::System,
         "appearance" | "theme" => Screen::Appearance,
         // `desktop` was the screen these four pages were tabs of, and it
@@ -106,6 +112,10 @@ const SCREEN_NAMES: &[&str] = &[
     "window-rules",
     "idle",
     "session",
+    "startup",
+    "environment",
+    "gestures",
+    "privacy",
     "advanced",
     "appearance",
     "wallpaper",
@@ -570,7 +580,10 @@ enum Screen {
     Animations,
     WindowRules,
     Idle,
-    Session,
+    Startup,
+    Environment,
+    Gestures,
+    Permissions,
     System,
     Appearance,
     Wallpaper,
@@ -595,10 +608,12 @@ impl Screen {
             Screen::Animations => "Animations",
             Screen::WindowRules => "Window rules",
             Screen::Idle => "Idle & lock",
-            // Not the mockup's "Autostart & environment": the page also
-            // holds gestures and permissions, and a name listing two of
-            // its four tabs hides the other two.
-            Screen::Session => "Session",
+            // Session's four lists, one page each. The names are the
+            // ones grouping candidate a gives them.
+            Screen::Startup => "Startup",
+            Screen::Environment => "Environment variables",
+            Screen::Gestures => "Touchpad gestures",
+            Screen::Permissions => "Privacy",
             Screen::System => "Advanced",
             Screen::Appearance => "Appearance",
             Screen::Wallpaper => "Wallpaper",
@@ -625,7 +640,9 @@ impl Screen {
             Screen::Animations => Page::Animation,
             Screen::WindowRules => Page::WindowRules,
             Screen::Idle => Page::Idle,
-            Screen::Session => Page::Session,
+            Screen::Startup | Screen::Permissions => Page::Session,
+            Screen::Environment => Page::Advanced,
+            Screen::Gestures => Page::Keyboard,
             Screen::System => Page::Advanced,
             Screen::Appearance => Page::Appearance,
             Screen::Wallpaper => Page::Wallpaper,
@@ -648,7 +665,7 @@ impl Screen {
             Screen::Bluetooth => Host::Bluetooth,
             Screen::Shortcuts => Host::Shortcuts,
             Screen::WindowRules => Host::WindowRules,
-            Screen::Session => Host::Session,
+            Screen::Startup | Screen::Environment | Screen::Gestures | Screen::Permissions => Host::Session,
             Screen::System => Host::System,
             Screen::Tray => Host::Tray,
             Screen::AppShortcuts => Host::AppKeys,
@@ -667,6 +684,18 @@ impl Screen {
             Screen::Appearance => Some(Tab::Theme),
             Screen::WindowsWorkspaces => Some(Tab::Windows),
             Screen::Animations => Some(Tab::Animations),
+            _ => None,
+        }
+    }
+
+    /// Which of Session's four lists this page is, if it is one.
+    fn session_tab(self) -> Option<modules::session::Tab> {
+        use modules::session::Tab;
+        match self {
+            Screen::Startup => Some(Tab::Autostart),
+            Screen::Environment => Some(Tab::Environment),
+            Screen::Gestures => Some(Tab::Gestures),
+            Screen::Permissions => Some(Tab::Permissions),
             _ => None,
         }
     }
@@ -745,7 +774,10 @@ const NAV: &[NavCategory] = &[
             Screen::Animations,
             Screen::WindowRules,
             Screen::Idle,
-            Screen::Session,
+            Screen::Startup,
+            Screen::Environment,
+            Screen::Gestures,
+            Screen::Permissions,
             Screen::System,
         ],
     },
@@ -880,7 +912,10 @@ impl App {
             let _ = desktop.update(modules::desktop::Message::TabSelected(tab));
         }
         let (default_apps, default_apps_task) = DefaultAppsModule::new();
-        let (session, session_task) = SessionModule::new();
+        let (mut session, session_task) = SessionModule::new();
+        if let Some(tab) = screen.session_tab() {
+            let _ = session.update(modules::session::Message::TabSelected(tab));
+        }
         let (system, system_task) = SystemModule::new();
         // The first check runs on the blocking pool and the window opens
         // without it; `Message::Setup` decides on arrival whether it
@@ -1367,7 +1402,7 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Points Appearance and Desktop at the tab the current page is.
+    /// Points Appearance, Desktop and Session at the tab the current page is.
     ///
     /// Called wherever the page changes. Their tabs are pages of their
     /// own now, and the module still draws whichever tab it was last
@@ -1381,6 +1416,9 @@ impl App {
         }
         if let Some(tab) = self.screen.desktop_tab() {
             let _ = self.desktop.update(modules::desktop::Message::TabSelected(tab));
+        }
+        if let Some(tab) = self.screen.session_tab() {
+            let _ = self.session.update(modules::session::Message::TabSelected(tab));
         }
     }
 
@@ -1969,7 +2007,13 @@ mod cli_tests {
             ("night-light", Screen::NightLight),
             ("idle", Screen::Idle),
             ("screen-sharing", Screen::Sharing),
-            ("session", Screen::Session),
+            // Session's four lists are pages now; the old name opens the
+            // first, as it always did.
+            ("session", Screen::Startup),
+            ("autostart", Screen::Startup),
+            ("environment", Screen::Environment),
+            ("gestures", Screen::Gestures),
+            ("permissions", Screen::Permissions),
             ("system", Screen::System),
         ] {
             assert_eq!(screen_from_cli(old), Some(expected), "--screen {old}");
@@ -2005,9 +2049,34 @@ mod cli_tests {
             match screen.host() {
                 Host::Appearance => assert!(screen.appearance_tab().is_some(), "{screen:?}"),
                 Host::Desktop => assert!(screen.desktop_tab().is_some(), "{screen:?}"),
+                Host::Session => assert!(screen.session_tab().is_some(), "{screen:?}"),
                 _ => {}
             }
         }
+    }
+
+    /// Session's four lists are four pages, each saying which list it is,
+    /// and no two say the same one — or two sidebar rows would open the
+    /// same list and the other two would be unreachable.
+    #[test]
+    fn each_session_list_is_a_page_and_names_its_tab() {
+        use modules::session::Tab;
+        let pages = [Screen::Startup, Screen::Environment, Screen::Gestures, Screen::Permissions];
+        let tabs: Vec<Tab> = pages.iter().map(|p| p.session_tab().expect("a Session page names its list")).collect();
+        for (i, tab) in tabs.iter().enumerate() {
+            assert!(!tabs[i + 1..].contains(tab), "{tab:?} is named by two pages");
+        }
+        for page in pages {
+            assert_eq!(page.host(), Host::Session);
+            assert!(NAV.iter().any(|c| c.screens.contains(&page)), "{page:?} is not in the sidebar");
+        }
+        // Opening one points the module at its list.
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            app.screen = Screen::Gestures;
+            app.open_tabs();
+            assert_eq!(app.session.current_tab(), Tab::Gestures);
+        });
     }
 
     /// Every page appears in the sidebar exactly once.
@@ -2017,7 +2086,7 @@ mod cli_tests {
         for (i, a) in listed.iter().enumerate() {
             assert!(!listed[i + 1..].contains(a), "{a:?} is listed twice");
         }
-        assert_eq!(listed.len(), 20, "a page was added or dropped without updating this count");
+        assert_eq!(listed.len(), 23, "a page was added or dropped without updating this count");
     }
 
     /// `--setup` hands a running window `show-screen setup`, and that has
@@ -2246,7 +2315,8 @@ mod render {
             let screens = [
                 Screen::Monitors, Screen::Power, Screen::Input, Screen::DefaultApps, Screen::Network, Screen::Bluetooth,
                 Screen::WindowsWorkspaces, Screen::Shortcuts, Screen::Animations, Screen::WindowRules, Screen::Idle,
-                Screen::Session, Screen::System, Screen::Appearance, Screen::Wallpaper, Screen::NightLight, Screen::Sharing,
+                Screen::Startup, Screen::Environment, Screen::Gestures, Screen::Permissions, Screen::System,
+                Screen::Appearance, Screen::Wallpaper, Screen::NightLight, Screen::Sharing,
                 Screen::Tray, Screen::AppShortcuts, Screen::Setup,
             ];
             // Every screen as it opens, then two with the sidebar collapsed
@@ -2326,7 +2396,13 @@ mod render {
                     (Tab::Permissions, "permissions", &[(Field::Binary, "/usr/bin/grim")][..]),
                 ];
                 for (tab, label, fields) in sessions {
-                    editor(Screen::Session, &format!("session-{label}"), normal, &|a| {
+                    let screen = match tab {
+                        Tab::Autostart => Screen::Startup,
+                        Tab::Environment => Screen::Environment,
+                        Tab::Gestures => Screen::Gestures,
+                        Tab::Permissions => Screen::Permissions,
+                    };
+                    editor(screen, &format!("session-{label}"), normal, &|a| {
                         a.session.render_fixture(tab, fields)
                     });
                 }

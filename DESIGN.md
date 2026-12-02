@@ -75,7 +75,7 @@ Every sizing is a ratio of the Theme at 100% scale (`hyprforge-ui`'s
 ## Deferred — each needs a backend, not a restyle
 
 - The Sound page (PipeWire devices, meters, per-app mixer).
-- Network's IP/DNS detail rail and throughput graph.
+- Network's throughput graph.
 - Power's 24-hour chart and charge limit.
 - The live tiling preview on Windows & workspaces.
 - Displays' VRR and 10-bit rows — the display model has neither.

@@ -17,14 +17,14 @@
 //! `Debug` renders a count, from the moment a keystroke lands to the
 //! moment it crosses into `hyprforge_network::NetworkBackend::connect`.
 
-use hyprforge_network::backend::{for_display, NetworkBackend, SavedNetwork, Status};
+use hyprforge_network::backend::{for_display, ConnectionDetails, NetworkBackend, SavedNetwork, Status};
 use hyprforge_network::{
     AccessPoint, NetworkError, Psk, RadioState, Security, WiredState, WiredStatus,
 };
 use hyprforge_tray::Prefs as TrayPrefs;
 use hyprforge_ui::theme::{self, spacing, FontScale, BASE_TEXT_SIZE};
 use hyprforge_ui::widgets::{
-    chip, config_line, hero_card, hint_text, inset_input_style, meta_text, primary_button,
+    chip, config_line, fact, hero_card, hint_text, inset_input_style, meta_text, primary_button,
     scaled_text, secondary_button, section_label, setting_list, setting_row, toggle, Tint,
 };
 use iced::widget::{column, row, text_input};
@@ -70,16 +70,17 @@ impl From<NetworkError> for LoadError {
     }
 }
 
-/// The result of one refresh: four independent calls, four independent
-/// outcomes. A failure in `access_points` must not discard a successful
-/// `status`, and vice versa — the screen shows as much true information
-/// as it has, not the least common denominator of four calls.
+/// The result of one refresh: independent calls, independent outcomes.
+/// A failure in `access_points` must not discard a successful `status`,
+/// and vice versa — the screen shows as much true information as it has,
+/// not the least common denominator of the calls.
 #[derive(Debug, Clone)]
 pub struct Loaded {
     status: Result<Status, LoadError>,
     access_points: Result<Vec<AccessPoint>, LoadError>,
     saved: Result<Vec<SavedNetwork>, LoadError>,
     wired: Result<Vec<WiredStatus>, LoadError>,
+    details: Result<Option<ConnectionDetails>, LoadError>,
 }
 
 async fn load<B: NetworkBackend + ?Sized>(backend: Arc<B>) -> Loaded {
@@ -88,7 +89,39 @@ async fn load<B: NetworkBackend + ?Sized>(backend: Arc<B>) -> Loaded {
         access_points: backend.access_points().await.map_err(LoadError::from),
         saved: backend.saved_networks().await.map_err(LoadError::from),
         wired: backend.wired().await.map_err(LoadError::from),
+        details: backend.wifi_details().await.map_err(LoadError::from),
     }
+}
+
+/// The connection's facts, as the Wi-Fi card lists them: plain labels,
+/// one value per line, and no row at all for a family or a router that
+/// is not there.
+fn detail_facts(details: &ConnectionDetails) -> Vec<(&'static str, String)> {
+    let lines = |ips: Vec<String>| ips.join("\n");
+    let addresses = |config: &hyprforge_network::IpConfig| {
+        lines(config.shown_addresses().map(|a| a.ip.to_string()).collect())
+    };
+    let routers = lines(
+        details
+            .ipv4
+            .gateway
+            .iter()
+            .chain(details.ipv6.gateway.iter())
+            .map(|ip| ip.to_string())
+            .collect(),
+    );
+    let dns = lines(
+        details.ipv4.dns.iter().chain(details.ipv6.dns.iter()).map(|ip| ip.to_string()).collect(),
+    );
+    [
+        ("IP address", addresses(&details.ipv4)),
+        ("IPv6 address", addresses(&details.ipv6)),
+        ("Router", routers),
+        ("DNS", dns),
+    ]
+    .into_iter()
+    .filter(|(_, value)| !value.is_empty())
+    .collect()
 }
 
 /// What a wired row's button does, if it has one.
@@ -167,7 +200,9 @@ struct JoinDraft {
 #[derive(Debug, Clone)]
 pub enum Message {
     Refresh,
-    Loaded(Loaded),
+    // Boxed: `Loaded` carries five results, and every other variant is a
+    // button press — the enum would be as large as the biggest refresh.
+    Loaded(Box<Loaded>),
     ScanPressed,
     ScanRequested(Result<(), LoadError>),
     RadioToggled(bool),
@@ -235,6 +270,10 @@ pub struct NetworkModule<B: NetworkBackend + 'static> {
     /// A Wi-Fi Disconnect is in flight, so its button can say so and not
     /// be pressed twice.
     wifi_busy: bool,
+    /// The connected network's addresses, router and DNS. `None` while
+    /// not connected *and* when the last read failed — the failure is in
+    /// `error`, so the card still shows the network without the facts.
+    details: Option<ConnectionDetails>,
     /// `false` on a machine with no Wi-Fi adapter — see
     /// [`LoadError::no_wifi_device`]. Starts `true`: a Wi-Fi section that
     /// disappears once the first load says so is better than one that
@@ -284,17 +323,18 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             wired: Vec::new(),
             wired_busy: None,
             wifi_busy: false,
+            details: None,
             wifi_present: true,
             scanning: false,
             joining: None,
             tray_prefs,
         };
-        let task = Task::perform(load(Arc::clone(&module.backend)), Message::Loaded);
+        let task = Task::perform(load(Arc::clone(&module.backend)), |loaded| Message::Loaded(Box::new(loaded)));
         (module, task)
     }
 
     fn refresh_task(&self) -> Task<Message> {
-        Task::perform(load(Arc::clone(&self.backend)), Message::Loaded)
+        Task::perform(load(Arc::clone(&self.backend)), |loaded| Message::Loaded(Box::new(loaded)))
     }
 }
 
@@ -333,9 +373,10 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 self.refresh_task()
             }
             Message::Loaded(result) => {
+                let result = *result;
                 self.loading = false;
-                // Any of the three calls can be the one that notices
-                // NetworkManager is gone — the mock fails all three at
+                // Any of the calls can be the one that notices
+                // NetworkManager is gone — the mock fails them all at
                 // once, but the real backend fails whichever call it was
                 // mid-way through. Whichever it is, it wins: an empty
                 // network list must never stand in for this.
@@ -344,6 +385,7 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                     result.access_points.as_ref().err(),
                     result.saved.as_ref().err(),
                     result.wired.as_ref().err(),
+                    result.details.as_ref().err(),
                 ]
                 .into_iter()
                 .flatten()
@@ -356,6 +398,7 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                     self.access_points.clear();
                     self.saved.clear();
                     self.wired.clear();
+                    self.details = None;
                     return Task::none();
                 }
                 self.unavailable = None;
@@ -384,6 +427,15 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 match result.saved {
                     Ok(saved) => self.saved = saved,
                     Err(e) => self.error = Some(e.message),
+                }
+                // A failed read clears the facts rather than keeping
+                // stale ones, and says so; the card stays.
+                match result.details {
+                    Ok(details) => self.details = details,
+                    Err(e) => {
+                        self.details = None;
+                        self.error = Some(e.message);
+                    }
                 }
                 Task::none()
             }
@@ -715,13 +767,23 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 Tint::Accent,
                 row![
                     mark,
-                    column![
-                        scaled_text(ssid.to_display_string(), 15.0, scale)
-                            .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT }),
-                        config_line(detail, scale),
-                    ]
-                    .spacing(2.0)
-                    .width(Length::Fill),
+                    {
+                        let mut name = column![
+                            scaled_text(ssid.to_display_string(), 15.0, scale).font(iced::Font {
+                                weight: iced::font::Weight::Semibold,
+                                ..iced::Font::DEFAULT
+                            }),
+                            config_line(detail, scale),
+                        ]
+                        .spacing(2.0)
+                        .width(Length::Fill);
+                        if let Some(details) = &self.details {
+                            for (label, value) in detail_facts(details) {
+                                name = name.push(fact(label, value, scale));
+                            }
+                        }
+                        name
+                    },
                     secondary_button(if self.wifi_busy { "Disconnecting…" } else { "Disconnect" })
                         .on_press_maybe((!self.wifi_busy).then_some(Message::WifiDisconnect)),
                 ]
@@ -1087,6 +1149,10 @@ impl NetworkBackend for LazyNetworkManagerBackend {
         self.get().await?.disconnect().await
     }
 
+    async fn wifi_details(&self) -> Result<Option<ConnectionDetails>, NetworkError> {
+        self.get().await?.wifi_details().await
+    }
+
     async fn forget(&self, id: &str) -> Result<(), NetworkError> {
         self.get().await?.forget(id).await
     }
@@ -1113,7 +1179,11 @@ mod tests {
     }
 
     fn loaded(status: Status, points: Vec<AccessPoint>, saved: Vec<SavedNetwork>) -> Loaded {
-        Loaded { status: Ok(status), access_points: Ok(points), saved: Ok(saved), wired: Ok(vec![]) }
+        Loaded { status: Ok(status), access_points: Ok(points), saved: Ok(saved), wired: Ok(vec![]), details: Ok(None) }
+    }
+
+    fn loaded_message(loaded: Loaded) -> Message {
+        Message::Loaded(Box::new(loaded))
     }
 
     fn status(radio: RadioState, connected_to: Option<&str>) -> Status {
@@ -1217,7 +1287,7 @@ mod tests {
     fn clicking_a_saved_network_rejoins_it_without_asking_for_the_password() {
         let (mut m, backend) = module();
         let home = ap("home", Security::Wpa2Personal, 70);
-        let _ = m.update(Message::Loaded(loaded(
+        let _ = m.update(loaded_message(loaded(
             status(RadioState::On, None),
             vec![home],
             vec![SavedNetwork {
@@ -1274,7 +1344,7 @@ mod tests {
     #[test]
     fn wired_ports_are_shown_in_every_state() {
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded_with_wired(vec![
+        let _ = m.update(loaded_message(loaded_with_wired(vec![
             port("enp3s0", WiredState::Connected),
             port("enp4s0", WiredState::Disconnected),
             port("enx0011", WiredState::CableUnplugged),
@@ -1290,7 +1360,7 @@ mod tests {
     #[test]
     fn a_machine_with_no_wifi_adapter_is_a_state_not_a_warning() {
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(Loaded {
+        let _ = m.update(loaded_message(Loaded {
             access_points: Err(LoadError::from(NetworkError::NoWifiDevice)),
             ..loaded_with_wired(vec![port("enp3s0", WiredState::Connected)])
         }));
@@ -1305,17 +1375,95 @@ mod tests {
     #[test]
     fn networkmanager_going_away_mid_refresh_is_noticed_by_the_wired_read_too() {
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(Loaded {
+        let _ = m.update(loaded_message(Loaded {
             wired: Err(LoadError::from(NetworkError::Unavailable)),
             ..loaded(status(RadioState::On, None), vec![], vec![])
         }));
         assert!(m.unavailable.is_some());
     }
 
+    fn full_details() -> ConnectionDetails {
+        use hyprforge_network::{Address, IpConfig};
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        ConnectionDetails {
+            ipv4: IpConfig {
+                addresses: vec![Address { ip: ip("192.0.2.11"), prefix: 24 }],
+                gateway: Some(ip("192.0.2.1")),
+                dns: vec![ip("192.0.2.53"), ip("198.51.100.53")],
+            },
+            ipv6: IpConfig {
+                addresses: vec![
+                    Address { ip: ip("2001:db8::11"), prefix: 64 },
+                    Address { ip: ip("fe80::1"), prefix: 64 },
+                ],
+                gateway: Some(ip("2001:db8::1")),
+                dns: vec![],
+            },
+        }
+    }
+
+    fn labels(details: &ConnectionDetails) -> Vec<&'static str> {
+        detail_facts(details).into_iter().map(|(label, _)| label).collect()
+    }
+
+    #[test]
+    fn the_wifi_card_lists_address_router_and_dns_in_plain_words() {
+        let facts = detail_facts(&full_details());
+        assert_eq!(
+            facts,
+            vec![
+                ("IP address", "192.0.2.11".to_string()),
+                ("IPv6 address", "2001:db8::11".to_string()),
+                ("Router", "192.0.2.1\n2001:db8::1".to_string()),
+                ("DNS", "192.0.2.53\n198.51.100.53".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_family_that_is_not_configured_gets_no_row_rather_than_none() {
+        let mut d = full_details();
+        d.ipv6 = Default::default();
+        d.ipv4.gateway = None;
+        assert_eq!(labels(&d), ["IP address", "DNS"]);
+    }
+
+    #[test]
+    fn a_link_local_only_ipv6_is_not_an_ipv6_address_row() {
+        let mut d = full_details();
+        d.ipv6.addresses.retain(|a| a.ip.to_string() == "fe80::1");
+        assert!(!labels(&d).contains(&"IPv6 address"));
+    }
+
+    #[test]
+    fn networkmanager_going_away_is_noticed_by_the_details_read_too() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(Loaded {
+            details: Err(LoadError::from(NetworkError::Unavailable)),
+            ..loaded(status(RadioState::On, None), vec![], vec![])
+        }));
+        assert!(m.unavailable.is_some());
+    }
+
+    /// "Could not read" is not "nothing to show": the card stays, the
+    /// facts go, and the reason is on screen.
+    #[test]
+    fn a_failed_details_read_keeps_the_network_and_says_why() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(Loaded {
+            details: Err(LoadError::from(NetworkError::Refused("No addresses.".to_string()))),
+            ..loaded(status(RadioState::On, Some("home")), vec![], vec![])
+        }));
+        assert!(m.details.is_none());
+        assert_eq!(m.error.as_deref(), Some("No addresses."));
+        assert!(m.status.as_ref().unwrap().connected_to.is_some());
+        let _ = m.view(FontScale::default());
+    }
+
     #[test]
     fn a_second_wired_click_while_one_is_in_flight_does_nothing() {
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded_with_wired(vec![
+        let _ = m.update(loaded_message(loaded_with_wired(vec![
             port("enp3s0", WiredState::Disconnected),
             port("enp4s0", WiredState::Connected),
         ])));
@@ -1329,7 +1477,7 @@ mod tests {
     #[test]
     fn disconnecting_from_wifi_is_one_request_and_a_second_click_waits_for_it() {
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded(
+        let _ = m.update(loaded_message(loaded(
             status(RadioState::On, Some("home")),
             vec![ap("home", Security::Wpa2Personal, 70)],
             vec![],
@@ -1372,11 +1520,12 @@ mod tests {
     fn the_tray_toggle_is_still_reachable_when_networkmanager_is_down() {
         let _guard = crate::modules::CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(Loaded {
+        let _ = m.update(loaded_message(Loaded {
             status: Err(LoadError::from(NetworkError::Unavailable)),
             access_points: Err(LoadError::from(NetworkError::Unavailable)),
             saved: Err(LoadError::from(NetworkError::Unavailable)),
             wired: Err(LoadError::from(NetworkError::Unavailable)),
+            details: Err(LoadError::from(NetworkError::Unavailable)),
         }));
         assert!(m.unavailable.is_some(), "precondition: the screen is on its dead-end path");
         // `view` is what renders the row; it must not panic and must be
@@ -1394,11 +1543,12 @@ mod tests {
     #[test]
     fn an_unavailable_networkmanager_shows_its_message_rather_than_an_empty_list() {
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(Loaded {
+        let _ = m.update(loaded_message(Loaded {
             status: Err(LoadError::from(NetworkError::Unavailable)),
             access_points: Err(LoadError::from(NetworkError::Unavailable)),
             saved: Err(LoadError::from(NetworkError::Unavailable)),
             wired: Err(LoadError::from(NetworkError::Unavailable)),
+            details: Err(LoadError::from(NetworkError::Unavailable)),
         }));
         assert!(m.unavailable.as_ref().is_some_and(|msg| msg.contains("isn't running")));
         assert!(m.access_points.is_empty(), "no networks to show while the daemon is gone");
@@ -1414,7 +1564,7 @@ mod tests {
         assert!(radio_offers_toggle(Some(RadioState::Off)));
 
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded(
+        let _ = m.update(loaded_message(loaded(
             status(RadioState::HardwareOff, None),
             Vec::new(),
             Vec::new(),
@@ -1435,7 +1585,7 @@ mod tests {
         let (mut m, _backend) = module();
         let corp = ap("corp-wifi", Security::Enterprise, 80);
         assert!(corp.security.unsupported_reason().is_some());
-        let _ = m.update(Message::Loaded(loaded(
+        let _ = m.update(loaded_message(loaded(
             status(RadioState::On, None),
             vec![corp],
             Vec::new(),
@@ -1453,7 +1603,7 @@ mod tests {
     fn an_open_network_connects_without_asking_for_a_passphrase() {
         let (mut m, _backend) = module();
         let cafe = ap("cafe", Security::Open, 60);
-        let _ = m.update(Message::Loaded(loaded(status(RadioState::On, None), vec![cafe], Vec::new())));
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![cafe], Vec::new())));
 
         let _ = m.update(Message::RowClicked(0));
         assert!(m.joining.is_none(), "an open network is never routed through the join dialog");
@@ -1488,7 +1638,7 @@ mod tests {
     fn a_secured_network_asks_for_a_passphrase_and_refuses_an_implausible_one_before_the_backend_is_called() {
         let (mut m, backend) = module();
         let home = ap("home", Security::Wpa2Personal, 70);
-        let _ = m.update(Message::Loaded(loaded(status(RadioState::On, None), vec![home], Vec::new())));
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![home], Vec::new())));
 
         let _ = m.update(Message::RowClicked(0));
         assert!(m.joining.is_some(), "a secured network opens the passphrase dialog");
@@ -1514,7 +1664,7 @@ mod tests {
     fn a_wrong_passphrase_reports_a_bad_password_and_does_not_leave_the_screen_claiming_to_be_connected() {
         let (mut m, _backend) = module();
         let home = ap("home", Security::Wpa2Personal, 70);
-        let _ = m.update(Message::Loaded(loaded(status(RadioState::On, None), vec![home], Vec::new())));
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![home], Vec::new())));
         let _ = m.update(Message::RowClicked(0));
         let _ = m.update(Message::PassphraseChanged(Psk::new("a-plausible-passphrase".to_string())));
 
@@ -1538,7 +1688,7 @@ mod tests {
     fn a_successful_join_closes_the_dialog() {
         let (mut m, _backend) = module();
         let home = ap("home", Security::Wpa2Personal, 70);
-        let _ = m.update(Message::Loaded(loaded(status(RadioState::On, None), vec![home], Vec::new())));
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![home], Vec::new())));
         let _ = m.update(Message::RowClicked(0));
         m.error = Some("stale error from a previous attempt".to_string());
 
@@ -1554,7 +1704,7 @@ mod tests {
     fn forgetting_a_saved_network_removes_it_from_the_list() {
         let (mut m, _backend) = module();
         let saved = SavedNetwork { ssid: Ssid::new("home"), id: "conn-1".to_string(), autoconnect: true };
-        let _ = m.update(Message::Loaded(loaded(
+        let _ = m.update(loaded_message(loaded(
             status(RadioState::On, None),
             Vec::new(),
             vec![saved],
@@ -1571,7 +1721,7 @@ mod tests {
     fn a_failed_forget_leaves_the_saved_network_in_place_and_reports_why() {
         let (mut m, _backend) = module();
         let saved = SavedNetwork { ssid: Ssid::new("home"), id: "conn-1".to_string(), autoconnect: true };
-        let _ = m.update(Message::Loaded(loaded(
+        let _ = m.update(loaded_message(loaded(
             status(RadioState::On, None),
             Vec::new(),
             vec![saved],
@@ -1594,16 +1744,17 @@ mod tests {
         let scale = FontScale::default();
         let _ = m.view(scale); // loading
 
-        let _ = m.update(Message::Loaded(Loaded {
+        let _ = m.update(loaded_message(Loaded {
             status: Err(LoadError::from(NetworkError::Unavailable)),
             access_points: Err(LoadError::from(NetworkError::Unavailable)),
             saved: Err(LoadError::from(NetworkError::Unavailable)),
             wired: Err(LoadError::from(NetworkError::Unavailable)),
+            details: Err(LoadError::from(NetworkError::Unavailable)),
         }));
         let _ = m.view(scale); // unavailable
 
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded(
+        let _ = m.update(loaded_message(loaded(
             status(RadioState::HardwareOff, None),
             Vec::new(),
             Vec::new(),
@@ -1626,13 +1777,17 @@ mod tests {
             id: "conn-1".to_string(),
             autoconnect: true,
         }];
-        let _ = m.update(Message::Loaded(Loaded {
+        let _ = m.update(loaded_message(Loaded {
             status: Ok(status(RadioState::On, Some("home"))),
             access_points: Ok(points),
             saved: Ok(saved),
             wired: Ok(vec![]),
+            details: Ok(None),
         }));
         let _ = m.view(scale); // populated, one connected, one saved
+
+        m.details = Some(full_details());
+        let _ = m.view(scale); // connected card with its facts
 
         m.wifi_busy = true;
         let _ = m.view(scale); // Disconnect in flight on the connected card

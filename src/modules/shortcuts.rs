@@ -1545,6 +1545,12 @@ impl SettingsModule for ShortcutsModule {
 /// editor with a 2:3 split did not.
 const EDITOR_WIDTH: f32 = 720.0;
 
+/// [`EDITOR_WIDTH`] at `scale`: its controls and its text grow with the
+/// font scale, and a cap that did not would squeeze them at 160%.
+fn editor_width(scale: FontScale) -> f32 {
+    scale.apply(EDITOR_WIDTH)
+}
+
 /// The key row's hint slot: the lines the longest hint wraps to beside a
 /// key field, reserved whether or not recording is on, so the page below
 /// never jumps. Counted in lines of the *current* hint size — it was a
@@ -1717,7 +1723,7 @@ impl ShortcutsModule {
         let mut body = column![scaled_text(title, 16.0, scale)
             .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })]
         .spacing(spacing::LG)
-        .max_width(EDITOR_WIDTH);
+        .max_width(editor_width(scale));
 
         body = body.push(editor_group("Key", self.key_rows(draft, scale), scale));
         body = body.push(editor_group("Action", self.action_rows(draft, scale), scale));
@@ -2107,6 +2113,48 @@ async fn regenerate_and_reload(shortcuts: Vec<Shortcut>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Record button starts recording a chord: it is what a person
+    /// presses, and the one message it sends is the one that toggles it.
+    #[test]
+    fn pressing_record_in_the_bind_editor_starts_capturing_the_key() {
+        hyprforge_ui::density::init(hyprforge_ui::density::Density::Comfortable);
+        crate::modules::with_temp_env(|_dir| {
+            let (mut m, _) = ShortcutsModule::new();
+            m.render_fixture(false);
+            let mut sim = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                iced::Size::new(1000.0, 1800.0),
+                m.view(FontScale(1.0)),
+            );
+            let _ = sim.click("Record").expect("a Record button");
+            let sent: Vec<Message> = sim.into_messages().collect();
+            assert!(matches!(sent.as_slice(), [Message::DraftCapture]), "{sent:?}");
+        });
+    }
+
+    /// The bind editor's cap grows with the text, as its controls do, and
+    /// the key row's hint slot keeps three lines of the hint at every scale.
+    #[test]
+    fn the_bind_editor_and_its_hint_slot_grow_with_the_font_scale() {
+        hyprforge_ui::density::init(hyprforge_ui::density::Density::Comfortable);
+        for scale in [FontScale(1.0), FontScale(1.6)] {
+            assert!((editor_width(scale) - 720.0 * scale.0).abs() < 0.01);
+            let slot = key_hint_height(scale);
+            assert!((slot - 3.0 * density::hint_line_height(scale)).abs() < 0.01, "{scale:?}: three lines of hint");
+            crate::modules::with_temp_env(|_dir| {
+                let (mut m, _) = ShortcutsModule::new();
+                m.render_fixture(false);
+                let mut view = m.view(scale);
+                let node = crate::modules::testing::layout(&mut view, 3000.0);
+                // Wide window: the editor is as wide as its cap, and every
+                // part of it is inside what it belongs to.
+                let widest = crate::modules::testing::widest_within(&node, 2000.0);
+                assert!((widest - editor_width(scale)).abs() < 1.0, "{scale:?}: the editor is {widest} wide");
+                assert!(crate::modules::testing::contained(&node), "{scale:?}: something is laid out past its parent");
+            });
+        }
+    }
 
     fn act(dispatcher: &str, params: &[(&str, ParamValue)]) -> hyprforge_shortcuts::model::Action {
         hyprforge_shortcuts::model::Action {

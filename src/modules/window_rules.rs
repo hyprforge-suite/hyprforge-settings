@@ -701,6 +701,16 @@ fn load_apps() -> Task<Message> {
 /// appear over it on hover.
 const ROW_ACTIONS_WIDTH: f32 = 140.0;
 
+/// How wide the rule editor grows at 100%: narrow enough that a label and
+/// its control read as one row.
+const RULE_EDITOR_WIDTH: f32 = 520.0;
+
+/// [`RULE_EDITOR_WIDTH`] at `scale`, because the controls in it grow with
+/// the font scale and a cap that did not would squeeze them.
+fn rule_editor_width(scale: FontScale) -> f32 {
+    scale.apply(RULE_EDITOR_WIDTH)
+}
+
 /// Moves `items[from]` to `to`, as a drop on row `to` means: dragged down,
 /// it lands below that row; dragged up, above it. `false` when nothing
 /// moved — the same place, or an index past the end.
@@ -2143,7 +2153,7 @@ impl WindowRulesModule {
             section("Rule", scale, form),
         ]
         .spacing(spacing::LG)
-        .max_width(520.0);
+        .max_width(rule_editor_width(scale));
 
         if let Some(picker) = &self.picker {
             body = body.push(self.picker_view(picker, scale));
@@ -2456,6 +2466,43 @@ async fn regenerate_and_reload(rules: hyprforge_windowrules::storage::Rules) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tri-state matcher sends what was pressed on it: Yes is `Some(true)`
+    /// for the row it is in, and only that row.
+    #[test]
+    fn pressing_yes_on_a_rule_editors_tri_state_matches_on_that_property() {
+        hyprforge_ui::density::init(hyprforge_ui::density::Density::Comfortable);
+        with_isolated_module(|m| {
+            m.render_fixture_editor();
+            let mut sim = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                iced::Size::new(1000.0, 2400.0),
+                m.view(FontScale(1.0)),
+            );
+            // Each of the three rows has its own Yes: the first one found is
+            // Fullscreen's, which is the first row.
+            let _ = sim.click("Yes").expect("a Yes");
+            let sent: Vec<Message> = sim.into_messages().collect();
+            assert!(matches!(sent.as_slice(), [Message::DraftFullscreen(Some(true))]), "{sent:?}");
+        });
+    }
+
+    /// The rule editor's cap grows with the text, as its controls do.
+    #[test]
+    fn the_rule_editor_grows_with_the_font_scale() {
+        hyprforge_ui::density::init(hyprforge_ui::density::Density::Comfortable);
+        for scale in [FontScale(1.0), FontScale(1.6)] {
+            assert!((rule_editor_width(scale) - 520.0 * scale.0).abs() < 0.01);
+            with_isolated_module(|m| {
+                m.render_fixture_editor();
+                let mut view = m.view(scale);
+                let node = crate::modules::testing::layout(&mut view, 3000.0);
+                let widest = crate::modules::testing::widest_within(&node, 2000.0);
+                assert!((widest - rule_editor_width(scale)).abs() < 1.0, "{scale:?}: the editor is {widest} wide");
+                assert!(crate::modules::testing::contained(&node), "{scale:?}: something is laid out past its parent");
+            });
+        }
+    }
 
     /// Runs `f` against a module whose config lives in a throwaway directory.
     ///

@@ -2946,6 +2946,33 @@ mod call_bounds {
 mod tests {
     use super::*;
 
+    /// Choosing a resolution in the editor's dropdown sends that resolution.
+    #[test]
+    fn choosing_a_resolution_from_the_displays_dropdown_sends_it() {
+        hyprforge_ui::density::init(hyprforge_ui::density::Density::Comfortable);
+        crate::modules::with_temp_env(|_dir| {
+            let (mut m, _) = DisplaysModule::new();
+            m.render_fixture(true);
+            let mut sim = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                iced::Size::new(1100.0, 3200.0),
+                m.view(FontScale(1.0)),
+            );
+            let y = crate::modules::testing::row_y(&mut sim, "Resolution");
+            // The dropdown is the row's control, at its end less the page's
+            // padding and the row's own.
+            let x = 1100.0 - spacing::LG - 4.0 - 60.0;
+            crate::modules::testing::press_at(&mut sim, iced::Point::new(x, y));
+            // The list opens under the field, 36 an option: the first.
+            crate::modules::testing::press_at(&mut sim, iced::Point::new(x, y + 18.0 + 18.0));
+            let sent: Vec<Message> = sim.into_messages().collect();
+            assert!(
+                matches!(sent.as_slice(), [Message::ResolutionSelected(_)]),
+                "one resolution chosen, nothing else: {sent:?}"
+            );
+        });
+    }
+
     /// A verbatim `GetProfile` payload, captured from the daemon running
     /// against its mock backend. Kept literal so a rename on the daemon side
     /// (`heads` vs the serialized `head`, say) fails here instead of

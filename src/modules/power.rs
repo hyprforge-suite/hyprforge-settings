@@ -20,7 +20,7 @@ use hyprforge_power::backend::{BatteryBackend, InhibitBackend, PowerProfilesBack
 use hyprforge_power::keep_awake::{self, Mode};
 use hyprforge_power::{
     BatteryError, BatteryHealth, BatteryInfo, BatteryState, HistoryPoint, InhibitError, InhibitorInfo, PowerProfile,
-    ProfileError, WhatSet,
+    ProfileError, ProfileHold, WhatSet,
 };
 use hyprforge_ui::theme::{self, spacing, FontScale};
 use hyprforge_ui::widgets::{
@@ -98,6 +98,71 @@ struct InhibitLoaded {
     /// Already filtered to exclude this screen's own hold — see
     /// `KEEP_AWAKE_WHO`.
     others: Vec<InhibitorInfo>,
+}
+
+/// An application's name as a person would say it, from the id it gave the
+/// daemon. `powerprofilesctl launch`, the commonest holder, sends its
+/// `argv[0]`, so the id is as often a command or a path as a reverse-DNS id:
+///
+/// - a path is its last part;
+/// - `.desktop`, `.sh` and `.py` are dropped, and no other suffix: what
+///   follows a dot is an extension only when it is one of those;
+/// - a reverse-DNS id (three or more parts, the first all letters: `com`,
+///   `org`, `io`) is its last part, and anything else is kept whole —
+///   `python3.12` is not "12";
+/// - a few programs are called something other than their id;
+/// - a name that is one lower-case word starts with a capital, and one with
+///   digits, underscores or capitals of its own is left as written;
+/// - nothing letter-like left is "an app".
+fn holder_name(application_id: &str) -> String {
+    let mut id = application_id.trim();
+    if let Some((_, base)) = id.rsplit_once('/') {
+        id = base;
+    }
+    for suffix in [".desktop", ".sh", ".py"] {
+        id = id.strip_suffix(suffix).unwrap_or(id);
+    }
+    let parts: Vec<&str> = id.split('.').collect();
+    let reverse_dns = parts.len() >= 3
+        && parts.iter().all(|p| !p.is_empty())
+        && parts[0].chars().all(char::is_alphabetic);
+    let name = if reverse_dns { parts[parts.len() - 1] } else { id.trim_matches('.') }.trim();
+    if !name.chars().any(char::is_alphanumeric) {
+        return "an app".to_string();
+    }
+    // Programs whose id is not how anyone says their name.
+    const KNOWN: &[(&str, &str)] = &[("gamemoded", "GameMode"), ("kde", "KDE")];
+    if let Some((_, product)) = KNOWN.iter().find(|(id, _)| id.eq_ignore_ascii_case(name)) {
+        return (*product).to_string();
+    }
+    if name.chars().all(|c| c.is_alphabetic() && c.is_lowercase()) {
+        let mut chars = name.chars();
+        let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+        return format!("{first}{}", chars.as_str());
+    }
+    name.to_string()
+}
+
+/// "Held at Performance by Steam": who is holding the power mode in force,
+/// so a mode that will not change is explained. Only the holds for the mode
+/// that is active are said (a hold for another one is not what is in
+/// effect); each application once; "Steam and one more", "Steam and 2
+/// more". `None` when nothing holds it — and never a guess at who.
+fn held_by(holds: &[ProfileHold], active: PowerProfile) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    for hold in holds.iter().filter(|h| h.profile == active) {
+        let name = holder_name(&hold.application_id);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let first = names.first()?;
+    let who = match names.len() {
+        1 => first.clone(),
+        2 => format!("{first} and one more"),
+        n => format!("{first} and {} more", n - 1),
+    };
+    Some(format!("Held at {} by {who}", crate::states::profile_name(active)))
 }
 
 /// What a successful `PowerProfilesBackend` round trip found.
@@ -432,6 +497,9 @@ pub enum Message {
     /// asked in: dropped, like a poll's, when a mode change has happened
     /// since.
     ExtrasLoaded(u64, Result<Extras, LoadError>),
+    /// Who holds the power mode, read with the profiles on the same poll,
+    /// with the generation it was asked in.
+    HoldsLoaded(u64, Result<Vec<ProfileHold>, LoadError>),
     /// A poll's answer, with the generation it was asked in. One asked
     /// before the last successful mode change is dropped: it describes the
     /// mode before it.
@@ -517,6 +585,11 @@ where
     /// A failure has been retried once already; the next waits out the
     /// usual five minutes.
     extras_retried: bool,
+    /// Applications holding a power mode, as the daemon lists them. Empty
+    /// when nothing does, and when the read failed (`holds_silent`): a
+    /// failed read says nothing, never what it said before.
+    holds: Vec<ProfileHold>,
+    holds_silent: bool,
     /// Battery and power is the open page. Nothing else shows a day's
     /// history, and Home's battery phrase does not use it.
     viewing: bool,
@@ -566,6 +639,8 @@ where
             extras_silent: false,
             extras_asked: None,
             extras_retried: false,
+            holds: Vec::new(),
+            holds_silent: false,
             viewing: false,
             clock: Clock::of(&hyprforge_ui::theme::active().clock_format),
         };
@@ -607,6 +682,7 @@ where
         };
         self.battery = match state {
             BatteryFixture::OnBattery
+            | BatteryFixture::ModeHeld
             | BatteryFixture::NoHistoryYet
             | BatteryFixture::NoHealth
             | BatteryFixture::HistoryReadFailed => info(BatteryState::Discharging, 62, Some(180), None),
@@ -625,9 +701,20 @@ where
             BatteryFixture::NoBattery | BatteryFixture::ServiceNotRunning => (None, Vec::new(), false),
             _ => (health, day, false),
         };
+        let held = matches!(state, BatteryFixture::ModeHeld);
+        self.holds = if held {
+            vec![ProfileHold {
+                profile: PowerProfile::Performance,
+                reason: "Running a game".into(),
+                application_id: "com.valvesoftware.Steam".into(),
+            }]
+        } else {
+            Vec::new()
+        };
+        self.holds_silent = false;
         self.profiles = ProfileDisplayState::Ready {
             available: vec![PowerProfile::PowerSaver, PowerProfile::Balanced, PowerProfile::Performance],
-            active: PowerProfile::Balanced,
+            active: if held { PowerProfile::Performance } else { PowerProfile::Balanced },
         };
         self.profiles_silent = false;
     }
@@ -717,13 +804,29 @@ where
 
     fn refresh_task(&self) -> Task<Message> {
         let generation = self.generation;
-        Task::perform(
+        let poll = Task::perform(
             load(
                 Arc::clone(&self.inhibit_backend),
                 Arc::clone(&self.battery_backend),
                 Arc::clone(&self.profiles_backend),
             ),
             move |loaded| Message::Polled(generation, loaded),
+        );
+        // Who holds the mode is read on the same poll, while Battery and
+        // power is the page open — nothing else shows it, and Home's phrase
+        // does not use it.
+        if self.viewing { Task::batch([poll, self.holds_task()]) } else { poll }
+    }
+
+    /// Asks the daemon who holds the power mode, under the current
+    /// generation: an answer asked before a mode change is not believed
+    /// after it.
+    fn holds_task(&self) -> Task<Message> {
+        let generation = self.generation;
+        let profiles = Arc::clone(&self.profiles_backend);
+        Task::perform(
+            async move { profiles.holds().await.map_err(LoadError::from) },
+            move |result| Message::HoldsLoaded(generation, result),
         )
     }
 }
@@ -881,9 +984,39 @@ where
                 }
                 self.maybe_extras(std::time::Instant::now())
             }
+            Message::HoldsLoaded(generation, result) => {
+                if generation != self.generation {
+                    return Task::none();
+                }
+                match result {
+                    Ok(holds) => {
+                        self.holds_silent = false;
+                        self.holds = holds;
+                    }
+                    Err(e) => {
+                        // An older daemon has no list of holds at all, so
+                        // this is not worth a warning every time: said at
+                        // the change, at debug.
+                        if !self.holds_silent {
+                            tracing::debug!(error = %e.message, "couldn't read who holds the power mode");
+                        }
+                        self.holds_silent = true;
+                        self.holds = Vec::new();
+                    }
+                }
+                Task::none()
+            }
             Message::Viewing(on) => {
                 self.viewing = on;
-                if on { self.maybe_extras(std::time::Instant::now()) } else { Task::none() }
+                if on {
+                    // Opened: who holds the mode is asked at once, with the
+                    // health and history if they are due.
+                    Task::batch([self.holds_task(), self.maybe_extras(std::time::Instant::now())])
+                } else {
+                    // Away: nothing is kept that would be old on return.
+                    self.holds = Vec::new();
+                    Task::none()
+                }
             }
             Message::ExtrasLoaded(generation, result) => {
                 if generation != self.generation {
@@ -1281,13 +1414,35 @@ where
                     Message::ProfileSelected,
                     scale,
                 ));
+                // Under the row, dim: who holds the mode in force, when the
+                // read says someone does (never from a read that failed).
+                let mut hints = column![].spacing(2.0);
+                let said = self.mode_hints();
                 if self.mode_refused {
-                    row = row.hint(hint_text(MODE_REFUSED, scale).color(theme::warning()));
+                    hints = hints.push(hint_text(MODE_REFUSED, scale).color(theme::warning()));
+                }
+                let any_hint = self.mode_refused || said.held.is_some();
+                if let Some(held) = said.held {
+                    hints = hints.push(hint_text(held, scale));
+                }
+                if any_hint {
+                    row = row.hint(hints);
                 }
                 row
             }
         };
         Some(self.outline(Row::PowerMode, row.into(), now))
+    }
+
+    /// What is said under the Power mode row besides a refusal: who holds
+    /// the mode in force. From a read that worked only: while the profile
+    /// read failed nothing is in force that anyone read, so nothing is said.
+    fn mode_hints(&self) -> ModeHints {
+        let held = match (&self.profiles, self.profiles_silent) {
+            (ProfileDisplayState::Ready { active, .. }, false) => held_by(&self.holds, *active),
+            _ => None,
+        };
+        ModeHints { held }
     }
 
     /// Power mode, as the search offers it: while it is drawn, bringing its
@@ -1340,10 +1495,19 @@ pub(crate) enum BatteryFixture {
     ServiceNotRunning,
     /// On battery, nothing recorded yet, and no health.
     NoHistoryYet,
+    /// Performance, held by Steam.
+    ModeHeld,
     /// On battery with a day recorded, and no health to report.
     NoHealth,
     /// On battery, and the read of health and history failed.
     HistoryReadFailed,
+}
+
+/// The lines under the Power mode row.
+#[derive(Debug, PartialEq, Eq)]
+struct ModeHints {
+    /// "Held at Performance by Steam".
+    held: Option<String>,
 }
 
 /// What leads Battery and power.
@@ -1440,7 +1604,7 @@ impl BatteryBackend for LazyUPowerBackend {
 /// The real `PowerProfilesBackend`, connected lazily. Same shape as
 /// [`LazyUPowerBackend`] and for the same reason — see its doc comment.
 pub struct LazyPowerProfilesDaemonBackend {
-    inner: tokio::sync::Mutex<Option<Arc<hyprforge_power::PowerProfilesDaemonBackend>>>,
+    inner: tokio::sync::Mutex<Option<Arc<dyn PowerProfilesBackend>>>,
 }
 
 impl LazyPowerProfilesDaemonBackend {
@@ -1448,12 +1612,19 @@ impl LazyPowerProfilesDaemonBackend {
         LazyPowerProfilesDaemonBackend { inner: tokio::sync::Mutex::new(None) }
     }
 
-    async fn get(&self) -> Result<Arc<hyprforge_power::PowerProfilesDaemonBackend>, ProfileError> {
+    /// Already connected to `backend`: for the test that asks what this
+    /// forwards.
+    #[cfg(test)]
+    fn connected_to(backend: Arc<dyn PowerProfilesBackend>) -> Self {
+        LazyPowerProfilesDaemonBackend { inner: tokio::sync::Mutex::new(Some(backend)) }
+    }
+
+    async fn get(&self) -> Result<Arc<dyn PowerProfilesBackend>, ProfileError> {
         let mut slot = self.inner.lock().await;
         if let Some(backend) = slot.as_ref() {
             return Ok(backend.clone());
         }
-        let backend = Arc::new(hyprforge_power::PowerProfilesDaemonBackend::connect().await?);
+        let backend: Arc<dyn PowerProfilesBackend> = Arc::new(hyprforge_power::PowerProfilesDaemonBackend::connect().await?);
         *slot = Some(backend.clone());
         Ok(backend)
     }
@@ -1481,6 +1652,14 @@ impl PowerProfilesBackend for LazyPowerProfilesDaemonBackend {
     // on.
     async fn set_active_profile(&self, profile: PowerProfile) -> Result<(), ProfileError> {
         self.get().await?.set_active_profile(profile).await
+    }
+
+    // Read-only, and a default in the trait that answers "can't list holds":
+    // forwarded, or every machine reads as one that cannot be asked. The
+    // writes (`hold_profile`, `release_profile`) are not: Settings holds
+    // nothing.
+    async fn holds(&self) -> Result<Vec<ProfileHold>, ProfileError> {
+        self.get().await?.holds().await
     }
 }
 
@@ -2075,6 +2254,20 @@ mod tests {
         assert_eq!(history[0].percent, Some(62.0));
     }
 
+    /// Like the battery's: the trait's default for `holds` is "this backend
+    /// can't list profile holds", so a wrapper that does not forward it makes
+    /// every machine look as though the daemon could not be asked.
+    #[tokio::test]
+    async fn the_lazy_power_profiles_backend_forwards_who_holds_the_mode() {
+        let behind = Arc::new(PowerProfilesMockBackend::with_active(PowerProfile::Performance));
+        behind.hold_profile(PowerProfile::Performance, "running a game", "com.valvesoftware.Steam").await.unwrap();
+        let lazy = LazyPowerProfilesDaemonBackend::connected_to(behind.clone());
+        let holds = lazy.holds().await.expect("the daemon was asked, not refused by the wrapper");
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].application_id, "com.valvesoftware.Steam");
+        assert_eq!(holds[0].profile, PowerProfile::Performance);
+    }
+
     // --- Battery and power ---------------------------------------------------
 
     fn with_battery(m: &mut TestModule, battery: Result<Option<BatteryInfo>, LoadError>, modes: &[PowerProfile]) {
@@ -2347,19 +2540,19 @@ mod tests {
         }
         assert_eq!(m.maybe_extras(std::time::Instant::now() + Duration::from_secs(3600)).units(), 0, "not in an hour either");
         // Opening the page asks at once: nothing is held.
-        assert_eq!(m.update(Message::Viewing(true)).units(), 1);
-        assert_eq!(m.update(Message::Viewing(true)).units(), 0, "and not again within five minutes");
+        assert_eq!(m.update(Message::Viewing(true)).units(), 2, "health and history, and who holds the mode");
+        assert_eq!(m.update(Message::Viewing(true)).units(), 1, "and not health again within five minutes");
         let _ = m.update(Message::Viewing(false));
         assert_eq!(m.update(Message::Loaded(loaded())).units(), 0, "away again: nothing");
         // Back with the answer old: asked at once. Young: not.
-        assert_eq!(m.update(Message::Viewing(true)).units(), 0);
+        assert_eq!(m.update(Message::Viewing(true)).units(), 1);
         m.extras_asked = std::time::Instant::now().checked_sub(Duration::from_secs(600));
         let _ = m.update(Message::Viewing(false));
-        assert_eq!(m.update(Message::Viewing(true)).units(), 1);
+        assert_eq!(m.update(Message::Viewing(true)).units(), 2);
         // No battery: opening the page has nothing to ask about.
         let (mut desk, _i, _b, _p) = module();
         let _ = desk.update(Message::Loaded(loaded_ready(None, Vec::new(), None, THREE.to_vec(), PowerProfile::Balanced)));
-        assert_eq!(desk.update(Message::Viewing(true)).units(), 0);
+        assert_eq!(desk.update(Message::Viewing(true)).units(), 1, "only who holds the mode");
     }
 
     #[test]
@@ -2412,6 +2605,127 @@ mod tests {
         };
         let points = level_points(&[at(600, 60.0), at(585, 59.0), at(120, 40.0), at(105, 39.0)], now);
         assert_eq!(points.iter().filter(|p| p.level.is_none()).count(), 1);
+    }
+
+    fn hold(profile: PowerProfile, application_id: &str) -> ProfileHold {
+        ProfileHold { profile, reason: "running".into(), application_id: application_id.into() }
+    }
+
+    #[test]
+    fn who_holds_the_mode_is_said_the_way_kept_awake_by_says_its_names() {
+        use PowerProfile::{Balanced, Performance, PowerSaver};
+        // The id the application gave the daemon, as a name.
+        for (id, name) in [
+            // What `powerprofilesctl launch` sends is argv[0]: words and
+            // paths as often as reverse-DNS ids.
+            ("./game.sh", "Game"),
+            ("python3.12", "python3.12"),
+            ("/usr/bin/steam", "Steam"),
+            ("steam_app_1234", "steam_app_1234"),
+            ("org.freedesktop.impl.portal.desktop.kde", "KDE"),
+            ("gamemoded", "GameMode"),
+            ("steam.desktop", "Steam"),
+            ("com.valvesoftware.Steam", "Steam"),
+            ("", "an app"),
+            // And the rest of the rule.
+            ("org.gnome.Games.desktop", "Games"),
+            ("com.feralinteractive.GameMode", "GameMode"),
+            ("gamemoded.desktop", "GameMode"),
+            ("MyGame", "MyGame"),
+            ("/home/me/bin/run-game.py", "run-game"),
+            ("steam", "Steam"),
+            ("   ", "an app"),
+            (".", "an app"),
+            ("/", "an app"),
+            ("2048", "2048"),
+        ] {
+            assert_eq!(holder_name(id), name, "{id:?}");
+        }
+        assert_eq!(held_by(&[], Performance), None, "nothing holds it: nothing said");
+        let steam = hold(Performance, "com.valvesoftware.Steam");
+        assert_eq!(held_by(std::slice::from_ref(&steam), Performance).as_deref(), Some("Held at Performance by Steam"));
+        let two = [steam.clone(), hold(Performance, "gamemoded")];
+        assert_eq!(held_by(&two, Performance).as_deref(), Some("Held at Performance by Steam and one more"));
+        let three = [steam.clone(), hold(Performance, "gamemoded"), hold(Performance, "")];
+        assert_eq!(held_by(&three, Performance).as_deref(), Some("Held at Performance by Steam and 2 more"));
+        // One application with two holds is one holder.
+        assert_eq!(
+            held_by(&[steam.clone(), hold(Performance, "steam")], Performance).as_deref(),
+            Some("Held at Performance by Steam")
+        );
+        assert_eq!(held_by(&[hold(PowerSaver, "")], PowerSaver).as_deref(), Some("Held at Power saver by an app"));
+        // A hold for a mode that is not the one in force is not what is said.
+        assert_eq!(held_by(&[steam], Balanced), None);
+    }
+
+    #[tokio::test]
+    async fn a_mode_held_by_an_app_is_said_under_the_power_mode_row_and_only_from_a_read_that_worked() {
+        let (mut m, _i, _b, profiles) = module();
+        profiles.hold_profile(PowerProfile::Performance, "running a game", "com.valvesoftware.Steam").await.unwrap();
+        *profiles.active.lock().unwrap() = Some(PowerProfile::Performance);
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Ok(InhibitLoaded { held: None, others: Vec::new() }),
+            battery: Ok(None),
+            profiles: Ok(ProfilesLoaded { available: THREE.to_vec(), active: PowerProfile::Performance }),
+        }));
+        let said = |m: &TestModule| m.mode_hints().held;
+        assert_eq!(said(&m), None, "nothing read yet: nothing said");
+        // What the poll's second read gets from the daemon, handed over as
+        // its message.
+        let read = profiles.holds().await.map_err(LoadError::from);
+        let _ = m.update(Message::HoldsLoaded(m.generation, read));
+        assert_eq!(said(&m).as_deref(), Some("Held at Performance by Steam"));
+        let _ = m.power_mode_row(FontScale::default(), std::time::Instant::now()).expect("the row, with its hint");
+        // Released: nothing held, no hint.
+        profiles.release_by_user();
+        let read = profiles.holds().await.map_err(LoadError::from);
+        let _ = m.update(Message::HoldsLoaded(m.generation, read));
+        assert_eq!(said(&m), None);
+        // A read that failed says nothing, and does not keep what it said.
+        let _ = m.update(Message::HoldsLoaded(m.generation, Ok(vec![hold(PowerProfile::Performance, "steam")])));
+        assert!(said(&m).is_some());
+        let _ = m.update(Message::HoldsLoaded(
+            m.generation,
+            Err(LoadError::from(ProfileError::TimedOut(Duration::from_secs(5)))),
+        ));
+        assert!(m.holds.is_empty() && said(&m).is_none(), "no stale hint");
+        // So does a daemon that cannot list holds at all.
+        let _ = m.update(Message::HoldsLoaded(
+            m.generation,
+            Err(LoadError::from(ProfileError::Refused("can't list profile holds".into()))),
+        ));
+        assert_eq!(said(&m), None);
+        // And while the mode itself was not read, a hold is not said either.
+        let _ = m.update(Message::HoldsLoaded(m.generation, Ok(vec![hold(PowerProfile::Performance, "steam")])));
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Ok(InhibitLoaded { held: None, others: Vec::new() }),
+            battery: Ok(None),
+            profiles: Err(LoadError::from(ProfileError::TimedOut(Duration::from_secs(5)))),
+        }));
+        assert_eq!(said(&m), None);
+    }
+
+    #[test]
+    fn who_holds_the_mode_is_read_on_the_poll_under_its_generation() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(None), &THREE);
+        assert_eq!(m.refresh_task().units(), 1, "Battery and power is not open: only the poll");
+        let _ = m.update(Message::Viewing(true));
+        assert_eq!(m.refresh_task().units(), 2, "open: the poll and who holds the mode, together");
+        let _ = m.update(Message::HoldsLoaded(m.generation, Ok(vec![hold(PowerProfile::Performance, "steam")])));
+        let _ = m.update(Message::Viewing(false));
+        assert!(m.holds.is_empty(), "nothing kept that would be old on return");
+        let _ = m.update(Message::Viewing(true));
+        // An answer asked before a mode change is not believed after it.
+        let asked = m.generation;
+        let _ = m.update(Message::ProfileSelected(PowerProfile::Performance));
+        let _ = m.update(Message::ProfileSet(PowerProfile::Performance, Ok(())));
+        let _ = m.update(Message::HoldsLoaded(asked, Ok(vec![hold(PowerProfile::Performance, "steam")])));
+        assert!(m.holds.is_empty(), "from before the change");
+        let _ = m.update(Message::HoldsLoaded(m.generation, Ok(vec![hold(PowerProfile::Performance, "steam")])));
+        assert_eq!(m.holds.len(), 1);
+        // The Power group's phrase does not know about holds.
+        assert!(m.battery_search_entries().iter().all(|e| e.shown.as_deref() != Some("Held at Performance by Steam")));
     }
 
     #[test]

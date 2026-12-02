@@ -4238,6 +4238,7 @@ mod render {
                     ("no-battery", NoBattery),
                     ("service-not-running", ServiceNotRunning),
                     ("no-history-yet", NoHistoryYet),
+                    ("mode-held", ModeHeld),
                     ("no-health", NoHealth),
                     ("history-read-failed", HistoryReadFailed),
                 ] {

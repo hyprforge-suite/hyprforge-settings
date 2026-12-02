@@ -772,6 +772,93 @@ mod tests {
             .unwrap_or_else(|| panic!("{key} is in no catalog"))
     }
 
+    // --- pressing and typing through the built row ---------------------------
+
+    /// What a row sent, in the test's own words.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Sent {
+        Set(&'static str, Value),
+        Draft(&'static str, String),
+        Reset(&'static str),
+        Submit,
+    }
+
+    /// The right edge of a control in a 900 wide window: a row ends 4 short
+    /// of its list.
+    const CONTROLS_END: f32 = 900.0 - 4.0;
+
+    /// `key`'s row, built as the pages build it and put in a simulated
+    /// window; `f` does what a person does, and what the row sent comes back.
+    fn through_a_row(key: &str, f: impl FnOnce(&mut iced_test::Simulator<'_, Sent>, f32)) -> Vec<Sent> {
+        density::init(density::Density::Comfortable);
+        let setting = catalogued(key);
+        let (settings, live, drafts, errors, choices) =
+            (Settings::default(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let ctx = RowContext::<Sent> {
+            settings: &settings,
+            live: &live,
+            drafts: &drafts,
+            draft_errors: &errors,
+            choices: &choices,
+            on_set: Sent::Set,
+            on_draft: Sent::Draft,
+            on_reset: Sent::Reset,
+            on_submit: Sent::Submit,
+        };
+        let mut sim = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(900.0, 400.0),
+            ctx.row(setting, 0, FontScale::default()),
+        );
+        let y = crate::modules::testing::row_y(&mut sim, setting.label);
+        f(&mut sim, y);
+        sim.into_messages().collect()
+    }
+
+    #[test]
+    fn pressing_a_catalogue_toggle_sends_the_opposite_value_for_its_key() {
+        let sent = through_a_row("input:natural_scroll", |sim, y| {
+            // The switch is 48 wide at the end of the row.
+            crate::modules::testing::press_at(sim, iced::Point::new(CONTROLS_END - 24.0, y));
+        });
+        assert_eq!(sent, vec![Sent::Set("input:natural_scroll", Value::Bool(true))]);
+    }
+
+    #[test]
+    fn choosing_from_a_catalogue_dropdown_sends_that_choice_for_its_key() {
+        let sent = through_a_row("general:layout", |sim, y| {
+            let at = |dy: f32| iced::Point::new(CONTROLS_END - 60.0, y + dy);
+            crate::modules::testing::press_at(sim, at(0.0));
+            // The list opens under the field, 36 an option: the second.
+            crate::modules::testing::press_at(sim, at(18.0 + 36.0 + 18.0));
+        });
+        let layouts = &hyprforge_appearance::catalog::CATALOG
+            .settings
+            .iter()
+            .find(|s| s.key == "general:layout")
+            .map(|s| match s.kind {
+                Kind::TextEnum { choices, .. } => choices,
+                _ => unreachable!("a layout is one of a few words"),
+            })
+            .unwrap();
+        assert_eq!(sent, vec![Sent::Set("general:layout", Value::Text(layouts[1].to_string()))]);
+    }
+
+    #[test]
+    fn typing_in_a_catalogue_text_field_drafts_each_edit_and_enter_commits() {
+        use iced::keyboard::{key::Named, Key};
+        let sent = through_a_row("input:kb_variant", |sim, y| {
+            crate::modules::testing::press_at(sim, iced::Point::new(CONTROLS_END - 120.0, y));
+            let _ = sim.typewrite("a");
+            let _ = sim.tap_key(Key::Named(Named::Enter));
+        });
+        assert_eq!(
+            sent,
+            vec![Sent::Draft("input:kb_variant", "a".into()), Sent::Submit],
+            "an edit is a draft, and Enter is what commits it"
+        );
+    }
+
     /// A search result says what the setting's own control would show —
     /// "On", the option's label, the number — and never the literal the
     /// file holds (`true`, `dwindle`).

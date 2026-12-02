@@ -621,6 +621,34 @@ fn choice_label(key: &str, value: &'static str) -> &'static str {
     }
 }
 
+/// What a setting's own control shows for `value`, in words: "On", the
+/// option's label, a number as it is. This is what a search result says
+/// beside the setting — never the stored literal, which is config and
+/// appears only while config names are shown.
+///
+/// `None` when no honest plain form exists: a colour, an empty text, or a
+/// value of a different type than its setting's (which is shown as
+/// nothing rather than as a guess). The catalogue carries no units, so a
+/// number is the number alone.
+pub fn shown_value(setting: &Setting, value: &Value) -> Option<String> {
+    match (&setting.kind, value) {
+        (Kind::Bool { .. }, Value::Bool(on)) => Some(if *on { "On" } else { "Off" }.to_string()),
+        (Kind::IntEnum { choices, .. }, Value::Int(i)) => {
+            choices.iter().find(|(v, _)| v == i).map(|(_, label)| label.to_string()).or_else(|| Some(i.to_string()))
+        }
+        (Kind::TextEnum { choices, .. }, Value::Text(t)) => choices
+            .iter()
+            .find(|c| **c == t.as_str())
+            .map(|c| choice_label(setting.key, c).to_string())
+            .or_else(|| (!t.is_empty()).then(|| t.clone())),
+        (Kind::Int { .. } | Kind::Gaps { .. }, Value::Int(i)) => Some(i.to_string()),
+        (Kind::Float { .. }, Value::Float(f)) => Some(f.to_string()),
+        (Kind::Text { .. }, Value::Text(t)) => (!t.is_empty()).then(|| t.clone()),
+        (Kind::Vec2 { .. }, Value::Pair([x, y])) => Some(format!("{}, {}", pair_part(*x), pair_part(*y))),
+        _ => None,
+    }
+}
+
 /// How a value is written into a text field. Floats keep their decimal
 /// point so a field showing `1` for a float setting can't be mistaken for
 /// an integer one.
@@ -735,6 +763,30 @@ mod tests {
                 .any(|c| c.settings.iter().any(|s| s.key == *key));
             assert!(known, "{key} is in no catalog");
         }
+    }
+
+    fn catalogued(key: &str) -> &'static Setting {
+        [&hyprforge_input::catalog::CATALOG, &hyprforge_appearance::catalog::CATALOG]
+            .iter()
+            .find_map(|c| c.settings.iter().find(|s| s.key == key))
+            .unwrap_or_else(|| panic!("{key} is in no catalog"))
+    }
+
+    /// A search result says what the setting's own control would show —
+    /// "On", the option's label, the number — and never the literal the
+    /// file holds (`true`, `dwindle`).
+    #[test]
+    fn a_results_value_is_what_its_control_shows_not_the_stored_literal() {
+        let natural = catalogued("input:natural_scroll");
+        assert_eq!(shown_value(natural, &Value::Bool(true)).as_deref(), Some("On"));
+        assert_eq!(shown_value(natural, &Value::Bool(false)).as_deref(), Some("Off"));
+        let layout = catalogued("general:layout");
+        assert_eq!(shown_value(layout, &Value::Text("dwindle".into())).as_deref(), Some("Spiral"));
+        let gaps = catalogued("general:gaps_in");
+        assert_eq!(shown_value(gaps, &Value::Int(5)).as_deref(), Some("5"));
+        // A value of the wrong type for its setting is nothing, not a guess.
+        assert_eq!(shown_value(natural, &Value::Int(1)), None);
+        assert_eq!(shown_value(&VARIANT, &Value::Text(String::new())), None, "empty text is not a value");
     }
 
     #[test]

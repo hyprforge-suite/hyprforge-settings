@@ -110,6 +110,10 @@ pub struct SearchEntry<M> {
     /// What this page has stored for it, if anything. `None` is "not set
     /// here", never "false".
     pub value: Option<String>,
+    /// The same, as the setting's own control shows it — "On", an
+    /// option's label — for the search results. `None` when it is not set
+    /// here, or when no plain-words form is honest (a colour).
+    pub shown: Option<String>,
     /// The messages that bring it into view on its page: switch to the
     /// right tab, narrow the page's own filter to it.
     pub reveal: Vec<M>,
@@ -122,6 +126,7 @@ impl<M> SearchEntry<M> {
             label: self.label,
             key: self.key,
             value: self.value,
+            shown: self.shown,
             reveal: self.reveal.into_iter().map(f).collect(),
         }
     }

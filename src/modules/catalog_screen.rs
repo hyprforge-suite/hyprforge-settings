@@ -411,6 +411,7 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                 label: setting.label,
                 key: setting.key,
                 value: self.settings.get(setting.key).map(crate::module::value_text),
+                shown: self.settings.get(setting.key).and_then(|v| super::setting_rows::shown_value(setting, v)),
                 reveal: vec![Message::FilterChanged(setting.key.to_string())],
             })
             .collect()

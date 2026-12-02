@@ -1755,7 +1755,7 @@ impl SettingsModule for DisplaysModule {
                 ]
                 .spacing(spacing::SM),
             )
-            .padding(spacing::XL)
+            .padding(spacing::LG)
             .into();
         }
 

@@ -12,7 +12,7 @@ use hyprforge_ui::density;
 use hyprforge_ui::theme::{app_theme, spacing, surface, text, text_dim, FontScale};
 use hyprforge_ui::widgets::{
     config_line, countdown_ring, hint_text, page_heading, pending_bar, primary_button, scaled_text, search_field, secondary_button,
-    section_label, selectable_row_style, setting_list, setting_row, toggle, Crumb, LinkRow,
+    breadcrumb_trail, section_label, setting_list, setting_row, toggle, Crumb, LinkRow, SettingRow,
 };
 use crate::module::{Pending, SearchEntry, SettingsModule};
 use crate::places::{
@@ -102,28 +102,22 @@ const SCREEN_NAMES: &[&str] = &[
 /// widget.
 const SIDEBAR_WIDTH: f32 = 232.0;
 
-/// The most pages the palette lists, and the most rows in each of its
-/// other two groups. Enough to find what you meant; past this the query
-/// wants another letter rather than the palette wanting a scrollbar.
-const PALETTE_PAGES: usize = 4;
-const PALETTE_ROWS: usize = 6;
+/// The most settings the results list: enough to find what you meant; past
+/// this the query wants another letter rather than the page a scrollbar.
+/// Pages are never cut: there are few, and a page is what was meant.
+const RESULT_ROWS: usize = 20;
 
-/// How wide the palette grows at most — wide enough for a label and its
-/// page side by side, narrow enough to read as a panel over the page
-/// rather than a second page.
-const PALETTE_WIDTH: f32 = 640.0;
-
-/// What the palette found, in the order Enter would take it.
-struct Palette {
+/// What a query found, in the order Enter would take it.
+struct Results {
     pages: Vec<Page>,
     settings: Vec<(Page, SearchEntry<Message>)>,
     keys: Vec<(Page, SearchEntry<Message>)>,
 }
 
-impl Palette {
+impl Results {
     /// What Enter does: the first page, else the first setting, else the
-    /// first key — the same order the palette draws them in, so the
-    /// highlighted row is always the one that gets taken.
+    /// first key — the same order the results are drawn in, so the first
+    /// row is always the one that gets taken.
     fn first(&self) -> Option<Message> {
         if let Some(page) = self.pages.first() {
             return Some(Message::Go(Place::Page(*page)));
@@ -133,6 +127,32 @@ impl Palette {
             .or(self.keys.first())
             .map(|(page, entry)| Message::Reveal(*page, entry.reveal.clone()))
     }
+}
+
+/// The title over a list of results.
+fn results_title(query: &str) -> String {
+    format!("Results for \"{}\"", query.trim())
+}
+
+/// The one row a query that finds nothing gets.
+fn nothing_matches(query: &str) -> String {
+    format!("Nothing matches \"{}\"", query.trim())
+}
+
+/// Where a result lives, outermost first: a page by what it sits under, a
+/// setting by the page it is on, that page included.
+fn result_places(page: Page, is_setting: bool) -> Vec<Place> {
+    let mut places = Place::Page(page).crumbs();
+    if is_setting {
+        places.push(Place::Page(page));
+    }
+    places
+}
+
+/// Places as a breadcrumb that is only text: a result is opened by its
+/// row, so no crumb in it is a link of its own.
+fn plain_crumbs(places: Vec<Place>) -> Vec<Crumb<Message>> {
+    places.into_iter().map(|p| Crumb { label: p.title().to_string(), on_press: None }).collect()
 }
 
 /// A row's mark's box at 100%, in the sidebar.
@@ -176,10 +196,10 @@ const APP_ID: &str = "hyprforge-settings";
 static INITIAL_PLACE: std::sync::OnceLock<Place> = std::sync::OnceLock::new();
 
 /// Set from `--search`: text to open the window with in the search
-/// field, palette showing.
+/// field, its results showing.
 ///
 /// For the same reason `--screen` exists — making a state reviewable by
-/// screenshot. The palette only exists while there is a query, and
+/// screenshot. The results only exist while there is a query, and
 /// without this there is no way to raise it from outside the app on a
 /// machine with no input injector. It only applies to a window this
 /// process opens; a second invocation hands its `--screen` to the
@@ -730,9 +750,16 @@ enum Message {
     /// field, and the mouse's back button.
     Back,
     SearchChanged(String),
-    /// Enter in the search field: take the palette's first result.
+    /// A letter typed while no field had the focus, in this window: it
+    /// starts a search. Read from the press's `text`, never its `key`, so
+    /// Shift+j is `J`.
+    SearchLetter(window::Id, String),
+    /// Escape, when the search field itself took it: clears a query and
+    /// does nothing else. See [`window_event`].
+    ClearSearch,
+    /// Enter in the search field: take the first result.
     SearchSubmit,
-    /// A setting picked in the palette: go to its page, then send the
+    /// A setting picked in the results: go to its page, then send the
     /// page what it needs to bring that setting into view.
     Reveal(Page, Vec<Message>),
     FocusSearch,
@@ -946,8 +973,8 @@ impl App {
             Message::Go(place) => {
                 self.place = place;
                 self.open_tabs();
-                // Going somewhere closes the palette, whether it was the
-                // palette that sent you or the sidebar.
+                // Going somewhere closes the search, whether it was a
+                // result that sent you or the sidebar.
                 self.search_query.clear();
                 Task::none()
             }
@@ -957,7 +984,7 @@ impl App {
                 Some(place) => self.update(Message::Go(place)),
                 None => Task::none(),
             },
-            Message::SearchSubmit => match self.palette().first() {
+            Message::SearchSubmit => match self.results().first() {
                 Some(pick) => self.update(pick),
                 None => Task::none(),
             },
@@ -974,6 +1001,31 @@ impl App {
             Message::SearchChanged(query) => {
                 self.search_query = query;
                 Task::none()
+            }
+            // Only the query: the field took the Escape, so `ClearOrCancel`
+            // never saw it, and what it would cancel (a draft, a dialog) is
+            // not what this press was for. Nothing to clear, nothing done.
+            Message::ClearSearch => {
+                if self.searching() {
+                    self.search_query.clear();
+                }
+                Task::none()
+            }
+            Message::SearchLetter(window, letter) => {
+                // Only the main window's keys: the revert countdown is a
+                // window of its own, and what is typed there is not a search.
+                if Some(window) != self.main_window {
+                    return Task::none();
+                }
+                // The rail has no field: open the sidebar, which has one.
+                if self.prefs.sidebar_collapsed {
+                    self.prefs.sidebar_collapsed = false;
+                    if let Err(e) = prefs::save(&self.prefs) {
+                        tracing::warn!(error = %e, "couldn't save whether the sidebar is collapsed");
+                    }
+                }
+                self.search_query.push_str(&letter);
+                operation::focus(self.search_id.clone())
             }
             Message::FocusSearch => operation::focus(self.search_id.clone()),
             Message::ClearOrCancel => {
@@ -1112,6 +1164,10 @@ impl App {
                     if let Some(place) = place_from_cli(&name) {
                         self.place = place;
                         self.open_tabs();
+                        // Going somewhere closes the search, as `Go` does:
+                        // results left on screen would hide the place just
+                        // asked for.
+                        self.search_query.clear();
                     }
                 }
                 Task::perform(focus_self(), |()| Message::Noop)
@@ -1355,7 +1411,7 @@ impl App {
         }
     }
 
-    /// Every setting any page offers the palette, tagged with its page.
+    /// Every setting any page offers the search, tagged with its page.
     fn search_entries(&self) -> Vec<(Page, SearchEntry<Message>)> {
         let tag = |page: Page| move |e: SearchEntry<Message>| (page, e);
         let mut all: Vec<(Page, SearchEntry<Message>)> = Vec::new();
@@ -1382,170 +1438,79 @@ impl App {
         all
     }
 
-    /// What the palette shows for the current query.
-    fn palette(&self) -> Palette {
+    /// Whether the search field holds anything: the pane shows results
+    /// then, in place of the place.
+    fn searching(&self) -> bool {
+        !self.search_query.trim().is_empty()
+    }
+
+    /// What the current query finds.
+    fn results(&self) -> Results {
         let query = &self.search_query;
-        let pages: Vec<Page> = Page::ALL.to_vec();
         let entries = self.search_entries();
         let mut settings: Vec<(Page, SearchEntry<Message>)> =
-            search::best(query, entries.iter(), |(_, e)| e.label, PALETTE_ROWS)
-                .into_iter()
-                .cloned()
-                .collect();
+            search::best(query, entries.iter(), |(_, e)| e.label, RESULT_ROWS).into_iter().cloned().collect();
         let mut keys: Vec<(Page, SearchEntry<Message>)> =
-            search::best(query, entries.iter(), |(_, e)| e.key, PALETTE_ROWS)
-                .into_iter()
-                .cloned()
-                .collect();
-        // A config name still finds its setting with names hidden — someone
-        // pasting `gaps_in` from a guide should land on "Gaps between
-        // windows" — but as the setting, by its name, not as a key = value
-        // line.
-        if !prefs::show_config_names() {
+            search::best(query, entries.iter(), |(_, e)| e.key, RESULT_ROWS).into_iter().cloned().collect();
+        // A config name still finds its setting with names hidden —
+        // someone pasting `gaps_in` from a guide should land on "Gaps
+        // between windows" — but as the setting, by its name, not as a
+        // key = value line.
+        if !self.prefs.show_config_names {
             for found in keys.drain(..) {
-                if settings.len() < PALETTE_ROWS && !settings.iter().any(|(_, e)| e.key == found.1.key) {
+                if settings.len() < RESULT_ROWS && !settings.iter().any(|(_, e)| e.key == found.1.key) {
                     settings.push(found);
                 }
             }
         }
-        Palette {
-            pages: search::best(query, pages.iter(), |p| p.title(), PALETTE_PAGES)
-                .into_iter()
-                .copied()
-                .collect(),
-            settings,
-            keys,
-        }
+        // With names shown a setting found by its label is already a row;
+        // listing it again as a key would draw it twice.
+        keys.retain(|(_, k)| !settings.iter().any(|(_, e)| e.key == k.key));
+        Results { pages: places::find(query, Page::ALL), settings, keys }
     }
 
-    /// The search palette, over the page while the search field has text.
-    ///
-    /// The first result is drawn selected because it is what Enter
-    /// takes — the highlight is the answer to "what happens if I press
-    /// Enter now", which a palette otherwise leaves you to guess.
-    fn palette_view(&self, scale: FontScale) -> Element<'_, Message> {
-        let palette = self.palette();
-        let total = palette.pages.len() + palette.settings.len() + palette.keys.len();
-        let mut first = true;
-        let mut take_first = || std::mem::replace(&mut first, false);
-
-        let row_button = |content: Element<'static, Message>, selected: bool, on_press: Message| {
-            iced::widget::button(content)
-                .width(Length::Fill)
-                .padding([spacing::SM - 2.0, spacing::SM + 2.0])
-                .style(move |t: &Theme, status| selectable_row_style(t, status, selected))
-                .on_press(on_press)
-        };
-
-        let mut body = column![row![
-            section_label("Search", scale),
-            Space::new().width(Length::Fill),
-            config_line(
-                match total {
-                    1 => "1 match".to_string(),
-                    n => format!("{n} matches"),
-                },
-                scale
-            ),
-        ]
-        .align_y(iced::Alignment::Center)]
-        .spacing(2.0);
-
-        if !palette.pages.is_empty() {
-            body = body.push(container(section_label("Pages", scale)).padding([spacing::SM, 0.0]));
-            for page in palette.pages {
-                let selected = take_first();
-                let mark = if selected { text() } else { text_dim() };
-                let line = row![
-                    sign_view(page.sign(), scale.apply(NAV_MARK_BASE), mark),
-                    scaled_text(page.title(), density::ROW_TEXT_BASE * 0.9, scale).color(text()),
-                ]
-                .spacing(spacing::SM + 2.0)
-                .align_y(iced::Alignment::Center);
-                body = body.push(row_button(line.into(), selected, Message::Go(Place::Page(page))));
-            }
-        }
-        if !palette.settings.is_empty() {
-            body = body.push(container(section_label("Settings", scale)).padding([spacing::SM, 0.0]));
-            for (page, entry) in palette.settings {
-                let selected = take_first();
-                // The page name in the text colour on the selected row,
-                // where dim text on the accent fill could not be read.
-                let crumb = hint_text(page.title(), scale);
-                let crumb = if selected { crumb.color(text()) } else { crumb };
-                let line = row![
-                    scaled_text(entry.label, density::ROW_TEXT_BASE * 0.9, scale).color(text()),
-                    Space::new().width(Length::Fill),
-                    crumb,
-                ]
-                .spacing(spacing::SM)
-                .align_y(iced::Alignment::Center);
-                body = body.push(row_button(line.into(), selected, Message::Reveal(page, entry.reveal)));
-            }
-        }
-        if !palette.keys.is_empty() {
-            body = body.push(container(section_label("Config keys", scale)).padding([spacing::SM, 0.0]));
-            for (page, entry) in palette.keys {
-                let selected = take_first();
-                // The stored value in the plain text colour, not the
-                // mockup's green-for-true and red-for-false: a setting
-                // being off is not an error, and red is reserved for one.
-                let mut line = row![
-                    config_line(entry.key, scale).color(text()),
-                    Space::new().width(Length::Fill),
-                ]
-                .spacing(spacing::SM)
-                .align_y(iced::Alignment::Center);
-                let value = match entry.value {
-                    Some(v) => config_line(v, scale),
-                    None => hint_text("not set here", scale),
-                };
-                line = line.push(if selected { value.color(text()) } else { value });
-                body = body.push(row_button(line.into(), selected, Message::Reveal(page, entry.reveal)));
-            }
-        }
-        if total == 0 {
-            body = body.push(
-                container(
-                    scaled_text(
-                        format!("Nothing matches \u{201c}{}\u{201d}.", self.search_query.trim()),
-                        density::META_TEXT_BASE,
-                        scale,
-                    )
-                    .color(text_dim()),
-                )
-                .padding([spacing::SM, 0.0]),
+    /// The results, as link rows: pages first, then settings, then (with
+    /// config names shown) the settings found by their key. Each names
+    /// where it lives as a breadcrumb that is only text, says what it is
+    /// now on the right, and opens on a click or Enter.
+    fn results_view(&self, scale: FontScale) -> Element<'_, Message> {
+        let results = self.results();
+        let names = self.prefs.show_config_names;
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for page in results.pages {
+            rows.push(
+                LinkRow::new(page.title(), Message::Go(Place::Page(page)), scale)
+                    .hint(breadcrumb_trail(plain_crumbs(result_places(page, false)), scale))
+                    .into(),
             );
         }
-        body = body.push(
-            container(config_line("⏎ go to the first result   esc dismiss", scale))
-                .padding(iced::Padding { top: spacing::SM, ..iced::Padding::default() }),
-        );
+        for (page, entry) in results.settings.into_iter().chain(results.keys) {
+            let mut hint: Element<'_, Message> = breadcrumb_trail(plain_crumbs(result_places(page, true)), scale);
+            if names {
+                // The stored literal is config: said only while config
+                // names are shown, as the mono line it is everywhere.
+                let line = match &entry.value {
+                    Some(v) => format!("{} = {v}", entry.key),
+                    None => format!("{} (not set here)", entry.key),
+                };
+                hint = column![hint, config_line(line, scale)].into();
+            }
+            let mut row = LinkRow::new(entry.label, Message::Reveal(page, entry.reveal), scale).hint(hint);
+            if let Some(shown) = entry.shown {
+                row = row.value(shown);
+            }
+            rows.push(row.into());
+        }
+        if rows.is_empty() {
+            return setting_list([SettingRow::new(nothing_matches(&self.search_query), scale).into()]).into();
+        }
+        setting_list(rows).into()
+    }
 
-        let card = container(body)
-            .padding(spacing::MD)
-            .max_width(PALETTE_WIDTH)
-            .width(Length::Fill)
-            .style(|_t: &Theme| container::Style {
-                background: Some(Background::Color(surface::card())),
-                border: iced::Border {
-                    radius: density::outer_radius().into(),
-                    width: 1.0,
-                    color: surface::card_border(),
-                },
-                shadow: iced::Shadow {
-                    color: iced::Color { a: 0.45, ..iced::Color::BLACK },
-                    offset: iced::Vector::new(0.0, 8.0),
-                    blur_radius: 28.0,
-                },
-                ..container::Style::default()
-            });
-        container(card)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
-            .padding([spacing::SM, spacing::LG])
-            .into()
+    /// Which sidebar row is selected: the one holding what is on screen,
+    /// and none at all while results are.
+    fn sidebar_selection(&self) -> Option<SidebarRow> {
+        (!self.searching()).then(|| self.place.sidebar_selection())
     }
 
     /// The main window: a sidebar of Home and seven groups, and a pane
@@ -1558,24 +1523,32 @@ impl App {
         let pending = self.pending();
         let sidebar = self.sidebar(scale);
 
+        // Results replace the place while the search field has text: the
+        // place is untouched underneath, so Escape puts it back.
+        let searching = self.searching();
         // The crumb line is there on every place, empty on Home and on a
-        // group's page, so a title sits at the same height on all of them.
-        let crumbs: Vec<Crumb<Message>> = self
-            .place
-            .crumbs()
-            .into_iter()
-            .map(|above| Crumb { label: above.title().to_string(), on_press: Some(Message::Go(above)) })
-            .collect();
-        let mut title_row = row![page_heading(crumbs, self.place.title(), scale)].align_y(iced::Alignment::End);
+        // group's page (and on results), so a title sits at the same
+        // height on all of them.
+        let crumbs: Vec<Crumb<Message>> = if searching {
+            Vec::new()
+        } else {
+            self.place
+                .crumbs()
+                .into_iter()
+                .map(|above| Crumb { label: above.title().to_string(), on_press: Some(Message::Go(above)) })
+                .collect()
+        };
+        let title = if searching { results_title(&self.search_query) } else { self.place.title().to_string() };
+        let mut title_row = row![page_heading(crumbs, title, scale)].align_y(iced::Alignment::End);
         // Whatever acts on the whole page — Refresh, Scan — ends on the
         // column's right edge, level with the title.
-        if let Some(actions) = self.header_actions(scale) {
+        if let Some(actions) = self.header_actions(scale).filter(|_| !searching) {
             title_row = title_row.push(Space::new().width(Length::Fill)).push(actions);
         }
         let mut top = column![title_row].spacing(spacing::XS).width(Length::Fill);
         // The program a page talks to is for someone who asked to see
         // config names, as one dim mono line under the title.
-        if let Some(names) = self.program_line() {
+        if let Some(names) = self.program_line().filter(|_| !searching) {
             top = top.push(container(config_line(names, scale)).padding(iced::Padding {
                 left: density::row_gutter(scale),
                 ..iced::Padding::ZERO
@@ -1583,6 +1556,7 @@ impl App {
         }
 
         let content: Element<'_, Message> = match self.place {
+            _ if searching => self.results_view(scale),
             Place::Home => self.home_view(scale),
             Place::Group(group) => self.group_view(group, scale),
             Place::Page(page) => self.page_view(page, scale),
@@ -1611,13 +1585,6 @@ impl App {
         if let Some(p) = pending {
             page = page.push(pending_bar(p.summary, p.preview, p.discard, p.apply, scale));
         }
-
-        // The palette floats over the page while there is a query, so the
-        // page it would take you away from stays visible behind it.
-        let page: Element<'_, Message> = match self.search_query.trim().is_empty() {
-            true => page.into(),
-            false => iced::widget::stack![page, self.palette_view(scale)].into(),
-        };
 
         container(row![sidebar, page].height(Length::Fill))
             .style(|_theme: &Theme| container::Style {
@@ -1663,7 +1630,7 @@ impl App {
     /// link row for each sub-page.
     fn page_view(&self, page: Page, scale: FontScale) -> Element<'_, Message> {
         let Some(screen) = App::screen_of(Place::Page(page)) else { return Space::new().into() };
-        let body = self.screen_body(screen, scale);
+        let body = flush(self.screen_body(screen, scale), scale);
         let children = page.children();
         if children.is_empty() {
             return body;
@@ -1739,17 +1706,17 @@ impl App {
     /// The sidebar: the toggle and the search field on one line, then Home,
     /// a gap, and the seven groups — never page names.
     ///
-    /// Not filtered by the search field: the palette answers searches, and
+    /// Not filtered by the search field: the results answer searches, and
     /// a sidebar that emptied itself while you typed would take away the
     /// one map of the app that stays put.
     fn sidebar(&self, scale: FontScale) -> Element<'_, Message> {
-        let selected = self.place.sidebar_selection();
+        let selected = self.sidebar_selection();
         let item = |row: SidebarRow| {
             let (label, sign) = match row {
                 SidebarRow::Home => ("Home", Sign::Mark(hyprforge_ui::glyph::Mark::Home)),
                 SidebarRow::Group(group) => (group.title(), group.sign()),
             };
-            let on = row == selected;
+            let on = selected == Some(row);
             // The text colour on the current row, dim elsewhere. Not the
             // accent: the row's own fill already says "selected" in it,
             // and an accent mark on an accent fill disappeared into it.
@@ -1817,23 +1784,30 @@ impl App {
     /// - `Escape` — clear the search box if it has text, else cancel
     ///   whatever draft/dialog is open in the active module
     fn subscription(&self) -> Subscription<Message> {
-        // While the Shortcuts module is recording a chord, every key on the
-        // keyboard belongs to it — including Ctrl+F and Escape. Binding
-        // Ctrl+F would otherwise navigate to the search box instead of being
-        // recorded, and there'd be no way to bind it at all.
-        if self.shortcuts.is_capturing() || self.app_keys.is_capturing() {
-            return Subscription::batch([
-                self.displays.subscription().map(Message::Displays),
-                self.shortcuts.subscription().map(Message::Shortcuts),
-                self.app_keys.subscription().map(Message::AppKeys),
-                self.network.subscription().map(Message::Network),
-                self.bluetooth.subscription().map(Message::Bluetooth),
-                self.power.subscription().map(Message::Power),
-                window::close_events().map(Message::WindowClosed),
-                Subscription::run(ipc_stream),
-            ]);
-        }
+        let mut subscriptions = vec![
+            self.displays.subscription().map(Message::Displays),
+            self.shortcuts.subscription().map(Message::Shortcuts),
+            self.app_keys.subscription().map(Message::AppKeys),
+            self.network.subscription().map(Message::Network),
+            self.bluetooth.subscription().map(Message::Bluetooth),
+            self.power.subscription().map(Message::Power),
+            window::close_events().map(Message::WindowClosed),
+            Subscription::run(ipc_stream),
+        ];
+        subscriptions.extend(self.key_subscriptions());
+        Subscription::batch(subscriptions)
+    }
 
+    /// The shell's own keys and mouse buttons — none while a chord is being
+    /// recorded. Then every key on the keyboard belongs to the recorder,
+    /// Ctrl+F and Escape included: binding Ctrl+F would otherwise navigate
+    /// to the search box instead of being recorded, and there would be no
+    /// way to bind it at all. Escape there cancels the recording, as it
+    /// always has, and never reaches the search.
+    fn key_subscriptions(&self) -> Option<Subscription<Message>> {
+        if self.shortcuts.is_capturing() || self.app_keys.is_capturing() {
+            return None;
+        }
         // `listen`, not `listen_with`: it delivers only the key presses no
         // widget took. A Backspace in a focused field is the field's — it
         // deletes a character — so it never arrives here and never goes
@@ -1844,20 +1818,11 @@ impl App {
             };
             key_message(&key, modifiers)
         });
-        // The mouse's back button, wherever the pointer is.
-        let back = iced::event::listen_with(mouse_message);
-
-        Subscription::batch([
-            self.displays.subscription().map(Message::Displays),
-            self.shortcuts.subscription().map(Message::Shortcuts),
-            self.network.subscription().map(Message::Network),
-            self.bluetooth.subscription().map(Message::Bluetooth),
-            self.power.subscription().map(Message::Power),
-            shortcuts,
-            back,
-            window::close_events().map(Message::WindowClosed),
-            Subscription::run(ipc_stream),
-        ])
+        // What has to be seen whether or not a widget took it, or whichever
+        // window it came from: the mouse's back button, an Escape the
+        // search field took, and a letter typed at nothing.
+        let events = iced::event::listen_with(window_event);
+        Some(Subscription::batch([shortcuts, events]))
     }
 }
 
@@ -1892,13 +1857,78 @@ fn key_message(key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> {
     }
 }
 
-/// The mouse's back button goes back, as it does in every browser and file
-/// manager. Any window, whatever else saw the press.
-fn mouse_message(event: iced::Event, _status: iced::event::Status, _window: window::Id) -> Option<Message> {
+/// What an event means to the shell whether or not a widget took it, with
+/// the window it came from.
+///
+/// - **The mouse's back button** goes back, as in every browser and file
+///   manager, whatever else saw the press.
+/// - **Escape, when a widget took it** clears a search. A focused text
+///   input captures Escape (it unfocuses itself), so `keyboard::listen`,
+///   which delivers only what nothing took, never sees it — and with
+///   type-anywhere search the field is always focused while results show.
+///   Only a *captured* Escape: an uncaptured one already reaches
+///   `ClearOrCancel` through `listen`, which clears the query itself, and
+///   the two answering one press could cancel a draft as well. `ClearSearch`
+///   does nothing without a query, so Escape in any other field behaves as
+///   before.
+/// - **A letter nothing took** starts a search with that letter in it:
+///   read from the press's `text` (`key` would turn Shift+j into `j`),
+///   never with Alt or the logo key held (those are chords), and only a
+///   single letter or digit — Enter, Tab and Space produce text of their
+///   own. The letter is handed on and never logged: not its value, not its
+///   count.
+fn window_event(event: iced::Event, status: iced::event::Status, window: window::Id) -> Option<Message> {
+    use iced::event::Status;
     match event {
         iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => Some(Message::Back),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, text, .. }) => match (&key, status) {
+            (Key::Named(key::Named::Escape), Status::Captured) => Some(Message::ClearSearch),
+            (_, Status::Ignored) if !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
+                let mut chars = text.as_deref()?.chars();
+                let letter = chars.next().filter(|c| c.is_alphanumeric())?;
+                chars.next().is_none().then(|| Message::SearchLetter(window, letter.to_string()))
+            }
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// What every module's view pads itself by: `spacing::LG` on all four
+/// sides, from before the shell drew the title. A body hosted under a
+/// title should start where the title does and end on the column's right
+/// edge, so the shell takes that padding back once, here, rather than
+/// each of the modules dropping its own.
+///
+/// The title and the hairlines start one row gutter in from the box's
+/// left, and the box's right edge is the column's. A negative padding
+/// moves the child out by that much and widens what it is given by it,
+/// so the module's own padding lands the body exactly on those edges.
+///
+/// That is safe because iced 0.14's `layout::padded` shrinks the limits
+/// with `Limits::shrink(padding)` and fits the padding with
+/// `Padding::fit`, and neither clamps a negative padding to zero: the
+/// content is laid out in the wider limits and placed at
+/// `(padding.left, padding.top)`, negative included. If a later iced
+/// clamped it, the test below would fail (it measures the layout, and the
+/// body would start at 24 and end 24 short), rather than the pages
+/// drifting. A module's own scrollable (Displays' and Window rules' lists)
+/// sits inside the padded content, so its scrollbar is still inside the
+/// column.
+/// `a_modules_own_padding_is_taken_back_so_its_body_meets_the_titles_edges`
+/// measures it.
+const MODULE_PADDING: f32 = spacing::LG;
+
+fn flush(body: Element<'_, Message>, scale: FontScale) -> Element<'_, Message> {
+    container(body)
+        .width(Length::Fill)
+        .padding(iced::Padding {
+            top: -MODULE_PADDING,
+            right: -MODULE_PADDING,
+            bottom: -MODULE_PADDING,
+            left: density::row_gutter(scale) - MODULE_PADDING,
+        })
+        .into()
 }
 
 /// Where a sidebar row goes: Home, or the group's *page* — never the page
@@ -1960,6 +1990,15 @@ fn ipc_stream() -> impl iced::futures::Stream<Item = Message> {
 mod cli_tests {
     use super::*;
     use crate::places::Parent;
+
+    /// The layout of `element` at `width`.
+    fn layout_of(element: &mut Element<'_, Message>, width: f32) -> iced::advanced::layout::Node {
+        use iced::advanced::layout::Limits;
+        use iced::advanced::widget::Tree;
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let mut tree = Tree::new(element.as_widget());
+        element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, iced::Size::new(width, 4000.0)))
+    }
 
     fn page(name: &str) -> Option<Page> {
         match place_from_cli(name) {
@@ -2239,9 +2278,104 @@ mod cli_tests {
         let id = window::Id::unique();
         let status = iced::event::Status::Ignored;
         let button = |b| iced::Event::Mouse(iced::mouse::Event::ButtonPressed(b));
-        assert!(matches!(mouse_message(button(iced::mouse::Button::Back), status, id), Some(Message::Back)));
-        assert!(mouse_message(button(iced::mouse::Button::Left), status, id).is_none());
-        assert!(mouse_message(button(iced::mouse::Button::Forward), status, id).is_none());
+        assert!(matches!(window_event(button(iced::mouse::Button::Back), status, id), Some(Message::Back)));
+        assert!(window_event(button(iced::mouse::Button::Left), status, id).is_none());
+        assert!(window_event(button(iced::mouse::Button::Forward), status, id).is_none());
+    }
+
+    /// The shell hosts a module's view, which pads itself by 24, and takes
+    /// that padding back: whatever the module draws inside it starts at the
+    /// title's x (one row gutter in) and ends on the column's right edge.
+    #[test]
+    fn a_modules_own_padding_is_taken_back_so_its_body_meets_the_titles_edges() {
+        use iced::advanced::layout::Limits;
+        use iced::advanced::widget::Tree;
+        let scale = FontScale::default();
+        // What a module returns: a body inside `padding(LG)`.
+        let module: Element<'_, Message> = container(Space::new().width(Length::Fill).height(Length::Fixed(10.0)))
+            .padding(spacing::LG)
+            .width(Length::Fill)
+            .into();
+        let mut hosted = flush(module, scale);
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let mut tree = Tree::new(hosted.as_widget());
+        let width = 774.0;
+        let node = hosted.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)));
+        // host -> the module's container -> its body, in absolute x.
+        let module_node = &node.children()[0];
+        let body = &module_node.children()[0];
+        let left = module_node.bounds().x + body.bounds().x;
+        let right = left + body.bounds().width;
+        let gutter = density::row_gutter(scale);
+        assert!((left - gutter).abs() < 0.01, "the body starts at {left}, the title at {gutter}");
+        assert!((right - width).abs() < 0.01, "the body ends at {right}, the column at {width}");
+        assert!(module_node.bounds().y + body.bounds().y < 0.01, "and at the top of its box");
+    }
+
+    /// What `flush` is for, on the modules' real views and not only a
+    /// stand-in: every page, in the state it opens in, starts at the
+    /// title's x and ends no further right than the column's edge.
+    ///
+    /// The states covered are the ones a module is in before anything has
+    /// arrived — which is where the early returns live: Default apps'
+    /// "Reading" (and, with no MIME database, "Nothing to show"), App
+    /// shortcuts' "Asking the apps", Displays with no service running,
+    /// Network and Bluetooth with no service, Set up before its check. A
+    /// state that needs a person's input first (an import review, a rule
+    /// draft, a delete confirmation) cannot be reached without driving
+    /// each module by hand, so those are not covered here: they are the
+    /// same `container(..).padding(LG)` in each module, and the render
+    /// shows them.
+    #[test]
+    fn every_page_in_the_state_it_opens_in_starts_at_the_titles_edge() {
+        let scale = FontScale::default();
+        let width = 774.0;
+        // Where the body's own content starts and how wide it is: down
+        // through the layout wrappers that add no offset, to the first
+        // node that is placed somewhere.
+        let edges = |screen: Screen, app: &App| {
+            let mut hosted = flush(app.screen_body(screen, scale), scale);
+            let node = layout_of(&mut hosted, width);
+            let mut at = &node.children()[0];
+            let mut x = at.bounds().x;
+            while let Some(child) = at.children().first() {
+                at = child;
+                if child.bounds().x.abs() > 0.01 {
+                    x += child.bounds().x;
+                    break;
+                }
+            }
+            (x, x + at.bounds().width)
+        };
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            // After `App::new`, which is where Settings chooses Comfortable:
+            // Compact has no gutter and the check would measure nothing.
+            let gutter = density::row_gutter(scale);
+            assert!(gutter > 0.0);
+            let mut states: Vec<(String, Screen)> = Page::ALL
+                .iter()
+                .map(|p| {
+                    let Body::Old(screen) = body(*p);
+                    (format!("{p:?}"), screen)
+                })
+                .collect();
+            states.push(("DefaultApps with no database".into(), Screen::DefaultApps));
+            for (name, screen) in states {
+                if name.ends_with("no database") {
+                    app.default_apps.render_fixture_no_database();
+                }
+                // Each page is hosted under its own place, so a module
+                // that draws a tab draws the right one.
+                if let Some(page) = Page::ALL.iter().find(|p| body(**p) == Body::Old(screen)) {
+                    app.place = Place::Page(*page);
+                    app.open_tabs();
+                }
+                let (left, right) = edges(screen, &app);
+                assert!((left - gutter).abs() < 0.01, "{name}: the body starts at {left}, the title at {gutter}");
+                assert!(right <= width + 0.01, "{name}: the body ends at {right}, past the column's edge {width}");
+            }
+        });
     }
 
     /// Home and a group's page are link rows and nothing else.
@@ -2259,28 +2393,53 @@ mod cli_tests {
 }
 
 #[cfg(test)]
-mod palette_tests {
+mod search_tests {
     use super::*;
 
     fn entry(label: &'static str, key: &'static str) -> SearchEntry<Message> {
-        SearchEntry { label, key, value: None, reveal: vec![Message::Noop] }
+        SearchEntry { label, key, value: None, shown: None, reveal: vec![Message::Noop] }
     }
 
-    /// Enter takes the row drawn highlighted, and that is the first page,
-    /// then the first setting, then the first key — the order the palette
-    /// draws its groups in. If the two orders ever disagreed, Enter would
-    /// go somewhere other than where the highlight said.
+    fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            f(&mut app)
+        })
+    }
+
+    /// A regression pin of the palette's behaviour, not a new rule: pages
+    /// first, then settings, was how the palette listed them and what
+    /// Enter took; the results keep it.
+    #[test]
+    fn pages_match_before_settings() {
+        app_in(|app| {
+            let _ = app.update(Message::SearchChanged("keyboard".into()));
+            let results = app.results();
+            assert!(!results.pages.is_empty());
+            assert!(!results.settings.is_empty(), "the catalogue has keyboard settings too");
+            // Enter takes a page while one matches, never a setting first.
+            assert!(matches!(results.first(), Some(Message::Go(Place::Page(_)))));
+        });
+    }
+
+    #[test]
+    fn an_everyday_word_finds_its_page_through_the_shell() {
+        app_in(|app| {
+            let _ = app.update(Message::SearchChanged("lid".into()));
+            assert_eq!(app.results().pages.first(), Some(&Page::SleepAndHibernate));
+        });
+    }
+
     /// Someone pasting a config name from a guide lands on the setting,
     /// shown by its name, with config names hidden; with them shown it is
     /// listed as the key it is.
     #[test]
     fn a_config_name_finds_its_setting_by_name_unless_names_are_shown() {
-        crate::modules::with_temp_env(|_dir| {
-            let (mut app, _) = App::new();
-            app.search_query = "gaps_in".into();
+        app_in(|app| {
+            let _ = app.update(Message::SearchChanged("gaps_in".into()));
 
-            prefs::set_show_config_names(false);
-            let hidden = app.palette();
+            app.prefs.show_config_names = false;
+            let hidden = app.results();
             assert!(hidden.keys.is_empty(), "no key = value lines with names hidden");
             assert!(
                 hidden.settings.iter().any(|(_, e)| e.key == "general:gaps_in"),
@@ -2288,51 +2447,305 @@ mod palette_tests {
                 hidden.settings.iter().map(|(_, e)| e.key).collect::<Vec<_>>()
             );
 
-            prefs::set_show_config_names(true);
-            assert!(app.palette().keys.iter().any(|(_, e)| e.key == "general:gaps_in"));
-            prefs::set_show_config_names(false);
+            app.prefs.show_config_names = true;
+            assert!(app.results().keys.iter().any(|(_, e)| e.key == "general:gaps_in"));
+            // And one found by its label is a row once, not again as a key.
+            let _ = app.update(Message::SearchChanged("gaps".into()));
+            let shown = app.results();
+            assert!(shown.keys.iter().all(|(_, k)| !shown.settings.iter().any(|(_, e)| e.key == k.key)));
         });
     }
 
-    /// `App::new` is where Settings chooses Comfortable, so a window and
-    /// the offscreen render, which both build their `App` there, draw at
-    /// the same sizes. A Compact `App` would draw the old sizes without
-    /// any test noticing: the render also asserts it, and any other test
-    /// that draws must build its `App` the same way.
     #[test]
-    fn settings_draws_comfortable_from_its_first_frame() {
+    fn a_result_names_its_place_as_a_breadcrumb() {
+        let titles = |places: Vec<Place>| plain_crumbs(places).into_iter().map(|c| c.label).collect::<Vec<_>>();
+        // A setting on a sub-page: the group, the page above, then the page.
+        assert_eq!(
+            titles(result_places(Page::NightLight, true)),
+            ["Devices", "Displays", "Night light"]
+        );
+        // A page is named by what it sits under.
+        assert_eq!(titles(result_places(Page::SleepAndHibernate, false)), ["Power"]);
+        // And none of it is a link: the row is what opens.
+        assert!(plain_crumbs(result_places(Page::NightLight, true)).iter().all(|c| c.on_press.is_none()));
+    }
+
+    #[test]
+    fn while_results_show_no_sidebar_row_is_selected() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Displays)));
+            assert_eq!(app.sidebar_selection(), Some(SidebarRow::Group(Group::Devices)));
+            let _ = app.update(Message::SearchChanged("x".into()));
+            assert_eq!(app.sidebar_selection(), None);
+        });
+    }
+
+    /// The first half is the new behaviour (Enter opens the page and
+    /// closes the search). The ordering half, page then setting then key,
+    /// is a regression pin of what the palette's Enter took.
+    #[test]
+    fn enter_opens_the_first_result() {
+        app_in(|app| {
+            let _ = app.update(Message::SearchChanged("lid".into()));
+            let _ = app.update(Message::SearchSubmit);
+            assert_eq!(app.place, Place::Page(Page::SleepAndHibernate));
+            assert!(!app.searching(), "opening a result closes the search");
+        });
+        // The order Enter takes: a page, then a setting, then a key.
+        let setting = (Page::KeyboardAndMouse, entry("Natural scroll", "input:natural_scroll"));
+        let key = (Page::Advanced, entry("Other", "misc:other"));
+        let page_first = Results { pages: vec![Page::Network], settings: vec![setting.clone()], keys: vec![] };
+        assert!(matches!(page_first.first(), Some(Message::Go(Place::Page(Page::Network)))));
+        let setting_first = Results { pages: vec![], settings: vec![setting], keys: vec![key.clone()] };
+        assert!(matches!(setting_first.first(), Some(Message::Reveal(Page::KeyboardAndMouse, _))));
+        let key_only = Results { pages: vec![], settings: vec![], keys: vec![key] };
+        assert!(matches!(key_only.first(), Some(Message::Reveal(Page::Advanced, _))));
+    }
+
+    /// An IPC hand-off to a place closes an open search, as `Go` does —
+    /// or its results would hide the place just asked for.
+    #[test]
+    fn a_hand_off_from_another_launch_clears_an_open_search() {
+        app_in(|app| {
+            let _ = app.update(Message::SearchChanged("lid".into()));
+            let _ = app.update(Message::ExternalRequest(ipc::Signal::ShowScreen("network".into())));
+            assert_eq!(app.place, Place::Page(Page::Network));
+            assert!(!app.searching());
+        });
+    }
+
+    /// Shift+j is `J`: the letter comes from the press's text, which the
+    /// shifted key produced, and not from `key`, which is the unmodified
+    /// `j`. Only a bare letter or digit starts a search.
+    #[test]
+    fn a_letter_typed_with_no_field_focused_starts_a_search_with_that_letter_as_typed() {
+        let id = window::Id::unique();
+        let ignored = iced::event::Status::Ignored;
+        let j = || Key::Character("j".into());
+        let letter = |key: Key, modifiers, text: Option<&str>, status| match window_event(key_event(key, modifiers, text), status, id) {
+            Some(Message::SearchLetter(_, l)) => Some(l),
+            _ => None,
+        };
+        assert_eq!(letter(j(), keyboard::Modifiers::SHIFT, Some("J"), ignored).as_deref(), Some("J"));
+        assert_eq!(letter(j(), keyboard::Modifiers::empty(), Some("j"), ignored).as_deref(), Some("j"));
+        // Chords, named keys, text of their own, and a press a field took
+        // are not a search.
+        assert!(letter(j(), keyboard::Modifiers::ALT, Some("j"), ignored).is_none());
+        assert!(letter(j(), keyboard::Modifiers::CTRL, Some("j"), ignored).is_none());
+        assert!(letter(Key::Named(key::Named::Enter), keyboard::Modifiers::empty(), Some("\r"), ignored).is_none());
+        assert!(letter(Key::Named(key::Named::Space), keyboard::Modifiers::empty(), Some(" "), ignored).is_none());
+        assert!(letter(j(), keyboard::Modifiers::empty(), None, ignored).is_none());
+        assert!(letter(j(), keyboard::Modifiers::empty(), Some("jk"), ignored).is_none());
+        assert!(letter(j(), keyboard::Modifiers::empty(), Some("j"), iced::event::Status::Captured).is_none());
+        // The letter lands in the field, after what is there — and only
+        // when it came from the main window: the revert countdown's keys
+        // are not a search.
+        app_in(|app| {
+            let main = window::Id::unique();
+            app.main_window = Some(main);
+            let _ = app.update(Message::SearchLetter(window::Id::unique(), "x".into()));
+            assert_eq!(app.search_query, "", "another window's key");
+            let _ = app.update(Message::SearchLetter(main, "J".into()));
+            assert_eq!(app.search_query, "J");
+        });
+    }
+
+    fn key_event(key: Key, modifiers: keyboard::Modifiers, text: Option<&str>) -> iced::Event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat: false,
+        })
+    }
+
+    /// A built window the test can press things in: the whole of
+    /// `settings_view` at the size of the approved pictures.
+    struct Window<'a> {
+        ui: iced_runtime::user_interface::UserInterface<'a, Message, iced::Theme, iced::Renderer>,
+        renderer: iced::Renderer,
+    }
+
+    /// The statuses iced gave each event, and the messages the view sent.
+    fn drive(
+        window: &mut Window<'_>,
+        events: &[iced::Event],
+        at: iced::Point,
+    ) -> (Vec<iced::event::Status>, Vec<Message>) {
+        let mut sent = Vec::new();
+        let (_, statuses) = window.ui.update(
+            events,
+            iced::mouse::Cursor::Available(at),
+            &mut window.renderer,
+            &mut iced_runtime::core::clipboard::Null,
+            &mut sent,
+        );
+        (statuses, sent)
+    }
+
+    /// Builds `app`'s window. It borrows the app, so it is dropped before
+    /// the app is changed.
+    fn window_of(app: &App) -> Window<'_> {
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let ui = iced_runtime::user_interface::UserInterface::build(
+            app.settings_view(),
+            iced::Size::new(1100.0, 760.0),
+            iced_runtime::user_interface::Cache::default(),
+            &mut renderer,
+        );
+        Window { ui, renderer }
+    }
+
+    fn left_press() -> [iced::Event; 2] {
+        [
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)),
+        ]
+    }
+
+    /// Whether pressing along the title row reaches the page's own
+    /// controls: Network's header buttons send `Message::Network`, and
+    /// results never do.
+    fn page_is_drawn(app: &App) -> bool {
+        let mut window = window_of(app);
+        let mut reached = false;
+        for y in (40..120).step_by(6) {
+            for x in (700..1090).step_by(10) {
+                let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(x as f32, y as f32));
+                reached |= sent.iter().any(|m| matches!(m, Message::Network(_)));
+            }
+        }
+        reached
+    }
+
+    /// The field is at the top of the sidebar: pressing it focuses it, so
+    /// it will capture the next Escape, as it does when someone has typed.
+    fn focus_the_search_field(window: &mut Window<'_>) {
+        let _ = drive(window, &left_press(), iced::Point::new(150.0, 34.0));
+    }
+
+    /// Text in the field puts results where the page was, and Escape —
+    /// through the field that is focused and captures it, as it is when
+    /// results show — clears the field and puts the page back. The place
+    /// is never touched underneath.
+    #[test]
+    fn text_in_the_field_replaces_the_page_with_results_and_escape_puts_the_page_back() {
         crate::modules::with_temp_env(|_dir| {
-            let (_app, _) = App::new();
-            assert_eq!(density::active(), density::Density::Comfortable);
+            let (mut app, _) = App::new();
+            app.main_window = Some(window::Id::unique());
+            let _ = app.update(Message::Go(Place::Page(Page::Network)));
+            assert!(page_is_drawn(&app), "the page is drawn before anyone searches");
+
+            let _ = app.update(Message::SearchChanged("lid".into()));
+            assert!(app.searching());
+            assert_eq!(results_title(&app.search_query), "Results for \"lid\"");
+            assert!(!page_is_drawn(&app), "the page's own controls are gone while results show");
+            // And what is there instead is the results: pressing the first
+            // row opens the page "lid" found.
+            let mut window = window_of(&app);
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(500.0, 144.0));
+            drop(window);
+            assert!(
+                sent.iter().any(|m| matches!(m, Message::Go(Place::Page(Page::SleepAndHibernate)))),
+                "the first row of the results is drawn where the page's first row would be"
+            );
+
+            // Escape, the real way: the focused field takes it, so the
+            // status is Captured, and that is what reaches the shell.
+            let mut window = window_of(&app);
+            focus_the_search_field(&mut window);
+            let escape = key_event(Key::Named(key::Named::Escape), keyboard::Modifiers::empty(), None);
+            let (statuses, _) = drive(&mut window, std::slice::from_ref(&escape), iced::Point::new(150.0, 34.0));
+            assert_eq!(statuses, [iced::event::Status::Captured], "a focused field captures Escape");
+            let message = window_event(escape.clone(), statuses[0], window::Id::unique()).expect("a captured Escape reaches the shell");
+            drop(window);
+            let _ = app.update(message);
+            assert!(!app.searching());
+            assert_eq!(app.place, Place::Page(Page::Network), "the place that was on screen is back");
+            assert!(page_is_drawn(&app), "and so is its page");
         });
     }
 
+    /// The same press with nothing in the field changes nothing — it is not
+    /// `ClearOrCancel`, so a draft waiting on the page stays — and a press
+    /// nothing took is left to `keyboard::listen`.
     #[test]
-    fn enter_takes_the_row_the_palette_highlights() {
-        let with_page = Palette {
-            pages: vec![Page::Network],
-            settings: vec![(Page::KeyboardAndMouse, entry("Natural scroll", "input:natural_scroll"))],
-            keys: vec![],
-        };
-        assert!(matches!(with_page.first(), Some(Message::Go(Place::Page(Page::Network)))));
+    fn escape_in_a_field_with_no_query_changes_nothing() {
+        crate::modules::with_temp_env(|_dir| {
+            use modules::session::{Field, Tab};
+            let (mut app, _) = App::new();
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            assert!(app.pending().is_some());
 
-        let settings_first = Palette {
-            pages: vec![],
-            settings: vec![(Page::KeyboardAndMouse, entry("Natural scroll", "input:natural_scroll"))],
-            keys: vec![(Page::Advanced, entry("Other", "misc:other"))],
-        };
-        assert!(matches!(settings_first.first(), Some(Message::Reveal(Page::KeyboardAndMouse, _))));
-
-        let keys_only = Palette {
-            pages: vec![],
-            settings: vec![],
-            keys: vec![(Page::Advanced, entry("Other", "misc:other"))],
-        };
-        assert!(matches!(keys_only.first(), Some(Message::Reveal(Page::Advanced, _))));
-
-        let empty = Palette { pages: vec![], settings: vec![], keys: vec![] };
-        assert!(empty.first().is_none());
+            let mut window = window_of(&app);
+            focus_the_search_field(&mut window);
+            let escape = key_event(Key::Named(key::Named::Escape), keyboard::Modifiers::empty(), None);
+            let (statuses, _) = drive(&mut window, std::slice::from_ref(&escape), iced::Point::new(150.0, 34.0));
+            let message = window_event(escape.clone(), statuses[0], window::Id::unique());
+            drop(window);
+            if let Some(message) = message {
+                let _ = app.update(message);
+            }
+            assert_eq!(app.place, Place::Page(Page::Startup));
+            assert!(!app.searching());
+            assert!(app.pending().is_some(), "the draft is still waiting: Escape here was not ClearOrCancel");
+            // An Escape no widget took is `ClearOrCancel`'s, through
+            // `keyboard::listen`; the event listener leaves it alone.
+            assert!(window_event(escape, iced::event::Status::Ignored, window::Id::unique()).is_none());
+        });
     }
+
+    /// While a chord is being recorded every key is the recorder's, Escape
+    /// included — it cancels the recording, as it always has — so none of
+    /// the shell's own listeners run.
+    #[test]
+    fn no_key_listener_runs_while_a_key_recorder_is_capturing() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            assert!(app.key_subscriptions().is_some(), "the shell listens for its keys normally");
+            app.shortcuts.render_fixture(true);
+            assert!(app.shortcuts.is_capturing());
+            assert!(app.key_subscriptions().is_none(), "no listener while a chord is recorded");
+        });
+    }
+
+    /// The layout of `element` at `width`.
+    fn layout_of(element: &mut Element<'_, Message>, width: f32) -> iced::advanced::layout::Node {
+        use iced::advanced::layout::Limits;
+        use iced::advanced::widget::Tree;
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let mut tree = Tree::new(element.as_widget());
+        element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, iced::Size::new(width, 4000.0)))
+    }
+
+    /// The one row a query that finds nothing gets is drawn: one child of
+    /// the list, a row tall — where a result list has rows and rules.
+    #[test]
+    fn nothing_found_is_one_plain_row_that_is_drawn() {
+        app_in(|app| {
+            let _ = app.update(Message::SearchChanged("zzzzqq".into()));
+            let results = app.results();
+            assert!(results.pages.is_empty() && results.settings.is_empty() && results.keys.is_empty());
+            assert_eq!(nothing_matches(&app.search_query), "Nothing matches \"zzzzqq\"");
+            assert!(results.first().is_none(), "Enter has nothing to take");
+            {
+                let mut nothing = app.results_view(FontScale::default());
+                let node = layout_of(&mut nothing, 760.0);
+                assert_eq!(node.children().len(), 1, "one row and no rule");
+                assert!(node.bounds().height >= 64.0, "a row's height, not an empty list: {}", node.bounds().height);
+            }
+
+            let _ = app.update(Message::SearchChanged("gaps".into()));
+            let mut found = app.results_view(FontScale::default());
+            assert!(layout_of(&mut found, 760.0).children().len() > 1, "results are several rows");
+        });
+    }
+
 }
 
 #[cfg(test)]
@@ -2507,6 +2920,21 @@ mod render {
             app.prefs.sidebar_collapsed = false;
             app.place = Place::Home;
 
+            // Results in place of a page: a word with page and setting
+            // matches, one with nothing, and with config names shown.
+            for (name, query, names) in
+                [("search-lid", "lid", false), ("search-gaps", "gaps", false), ("search-gaps-names", "gaps", true), ("search-nothing", "xyz", false)]
+            {
+                app.place = Place::Page(Page::Network);
+                app.search_query = query.into();
+                app.prefs.show_config_names = names;
+                draw(&app, &shots, name, 1280.0, 800.0, 1.6);
+                draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+            }
+            app.search_query.clear();
+            app.prefs.show_config_names = false;
+            app.place = Place::Home;
+
             // The editors and forms the places above do not open, filled
             // with invented data (voldemort, Home-5G, a Dell U2723QE) fed
             // through each module's own `update`, never a service: the
@@ -2540,6 +2968,10 @@ mod render {
             editor(Page::Network, "network-list", normal, &|a| a.network.render_fixture());
             editor(Page::Network, "network-join", normal, &|a| a.network.render_fixture_join());
             editor(Page::DefaultApps, "defaultapps-rows", normal, &|a| a.default_apps.render_fixture());
+            // The two states before there are rows, which every opening of
+            // the page passes through: reading, and no database to read.
+            editor(Page::DefaultApps, "defaultapps-reading", (1100.0, 400.0), &|_| {});
+            editor(Page::DefaultApps, "defaultapps-no-database", (1100.0, 400.0), &|a| a.default_apps.render_fixture_no_database());
             editor(Page::Animations, "animations-rows", normal, &|a| {
                 use hyprforge_appearance::animations::{Animation, Curve, LiveAnimation};
                 let leaf = |name: &str, speed: f64, bezier: &str, overridden: bool| LiveAnimation {

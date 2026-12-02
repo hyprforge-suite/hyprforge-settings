@@ -235,6 +235,48 @@ impl Page {
         built.iter().copied().filter(|p| p.parent() == Parent::Page(self)).collect()
     }
 
+    /// The words a person might type for this page besides its title: every
+    /// name `--screen` has ever accepted for it (so a person who knew the
+    /// old "Keybinds", "Idle & lock" or "Monitors" still finds it), and the
+    /// everyday words for what is on it. Lower case; matched the way a
+    /// title is. Never a word for something the page does not do — a word
+    /// that finds a page which cannot do the thing is a promise broken.
+    pub fn words(self) -> &'static [&'static str] {
+        match self {
+            Page::Network => &["wifi", "wi-fi", "wireless", "internet", "ethernet"],
+            Page::Bluetooth => &["bt"],
+            Page::Sharing => &["screen-sharing", "screensharing", "screen sharing", "screencast"],
+            Page::Displays => &["monitors", "monitor", "screens", "resolution", "scaling", "refresh rate"],
+            Page::NightLight => &["nightlight", "night-light", "blue light", "warmer"],
+            Page::KeyboardAndMouse => &[
+                "keyboard-mouse", "input", "keyboard", "mouse", "touchpad", "pointer", "scroll", "layout",
+            ],
+            Page::TouchpadGestures => &["gestures", "swipe", "touchpad"],
+            Page::BatteryAndPower => &["power", "battery", "charging", "power mode", "power saver", "performance"],
+            Page::SleepAndHibernate => &[
+                "idle", "keep-awake", "keep awake", "idle-lock", "idle & lock", "sleep", "lid", "screensaver",
+                "suspend", "lock", "screen off", "timeout",
+            ],
+            Page::Appearance => &["theme", "dark", "light", "dark mode", "cursor", "font", "icons", "gtk"],
+            Page::Animations => &["motion", "transitions", "speed"],
+            Page::Wallpaper => &["desktop", "background", "picture"],
+            Page::WindowsAndTiling => &[
+                "windows", "workspaces", "windows-workspaces", "windows & workspaces", "tiling", "layout", "gaps",
+                "borders",
+            ],
+            Page::WindowRules => &["window-rules", "windowrules", "rules", "float"],
+            Page::KeyboardShortcuts => &["keybinds", "shortcuts", "binds", "hotkeys"],
+            Page::AppShortcuts => &["app-shortcuts", "app-keys", "app keys"],
+            Page::Tray => &["tray", "status icons"],
+            Page::DefaultApps => &["default-apps", "defaults", "applications", "apps", "browser", "open with"],
+            Page::Startup => &["session", "autostart", "startup", "login", "run at login"],
+            Page::EnvironmentVariables => &["environment", "env", "variables"],
+            Page::Privacy => &["privacy", "permissions", "screen capture", "ask first"],
+            Page::SetUp => &["setup", "set-up", "get-started", "get started", "finish", "install"],
+            Page::Advanced => &["advanced", "system", "config names"],
+        }
+    }
+
     /// The mark beside this page on a group page and in Home.
     pub fn sign(self) -> Sign {
         match self {
@@ -353,6 +395,27 @@ pub fn home_rows(steps_left: bool) -> Vec<HomeRow> {
         row("Wallpaper and look", Page::Wallpaper.sign(), Page::Appearance),
     ]);
     rows
+}
+
+/// The pages among `built` that `query` finds, best first: by title, then
+/// by [`Page::words`]. A title that starts with the query beats one that
+/// merely contains it, and a title beats a word at the same tier, so
+/// Enter's first result is the obvious one. Within a tier the pages keep
+/// their order.
+pub fn find(query: &str, built: &[Page]) -> Vec<Page> {
+    use crate::search::score;
+    let mut hits: Vec<((u8, u8, usize), Page)> = built
+        .iter()
+        .enumerate()
+        .filter_map(|(at, page)| {
+            let by_title = score(query, page.title()).map(|s| (s, 0));
+            let by_word = page.words().iter().filter_map(|w| score(query, w)).min().map(|s| (s, 1));
+            let best = [by_title, by_word].into_iter().flatten().min()?;
+            Some(((best.0, best.1, at), *page))
+        })
+        .collect();
+    hits.sort_by_key(|(rank, _)| *rank);
+    hits.into_iter().map(|(_, page)| page).collect()
 }
 
 /// What `--screen` and the control socket's `show-screen` accept: every
@@ -574,6 +637,47 @@ mod tests {
         for page in Page::ALL {
             assert!(table.iter().any(|(_, p)| p == page), "{page:?} has no --screen name");
         }
+    }
+
+    /// A person who launched a page by a name finds it by the same name in
+    /// search, so no old name stops working when its page is renamed or
+    /// moves. The table is `place_from_cli`'s own, walked name by name.
+    #[test]
+    fn every_alias_a_page_can_be_launched_by_also_finds_it_in_search() {
+        let mut names: Vec<&str> = vec![
+            "network", "wifi", "wi-fi", "bluetooth", "bt", "screen-sharing", "screensharing", "sharing",
+            "displays", "monitors", "night-light", "nightlight", "keyboard-mouse", "input", "keyboard",
+            "mouse", "gestures", "power", "battery", "idle", "keep-awake", "idle-lock", "sleep",
+            "appearance", "theme", "animations", "wallpaper", "desktop", "windows", "workspaces",
+            "windows-workspaces", "window-rules", "windowrules", "rules", "keybinds", "shortcuts",
+            "app-shortcuts", "app-keys", "tray", "default-apps", "defaults", "applications", "session",
+            "autostart", "startup", "environment", "privacy", "permissions", "setup", "set-up",
+            "get-started", "advanced", "system",
+        ];
+        names.sort_unstable();
+        for name in names {
+            let Some(Place::Page(page)) = place_from_cli(name) else { panic!("{name} opens no page") };
+            assert!(find(name, Page::ALL).contains(&page), "searching {name:?} does not find {page:?}");
+        }
+    }
+
+    #[test]
+    fn an_everyday_word_finds_its_page() {
+        assert_eq!(find("lid", Page::ALL).first(), Some(&Page::SleepAndHibernate));
+        assert_eq!(find("screensaver", Page::ALL).first(), Some(&Page::SleepAndHibernate));
+        assert_eq!(find("dark mode", Page::ALL).first(), Some(&Page::Appearance));
+    }
+
+    #[test]
+    fn a_title_that_starts_with_the_query_comes_before_a_word_that_does() {
+        // "keyboard" starts both Keyboard and mouse's title and Keyboard
+        // shortcuts'; "wifi" is only a word of Network's.
+        let found = find("keyboard", Page::ALL);
+        assert_eq!(found[0], Page::KeyboardAndMouse);
+        assert!(found.contains(&Page::KeyboardShortcuts));
+        assert_eq!(find("wifi", Page::ALL), vec![Page::Network]);
+        assert!(find("", Page::ALL).is_empty(), "an empty query finds nothing");
+        assert!(find("zzzz", Page::ALL).is_empty());
     }
 
     #[test]

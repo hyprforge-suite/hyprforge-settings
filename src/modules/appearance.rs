@@ -431,6 +431,7 @@ impl SettingsModule for AppearanceModule {
                 label: setting.label,
                 key: setting.key,
                 value: self.stored.settings.get(setting.key).map(crate::module::value_text),
+                shown: self.stored.settings.get(setting.key).and_then(|v| setting_rows::shown_value(setting, v)),
                 // The shell opens the Windows & workspaces page, which
                 // selects the tab; this only narrows the filter.
                 reveal: vec![Message::FilterChanged(setting.key.to_string())],

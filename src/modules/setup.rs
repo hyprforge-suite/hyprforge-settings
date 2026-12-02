@@ -472,7 +472,13 @@ impl SettingsModule for SetupModule {
         };
         ITEMS
             .iter()
-            .map(|item| SearchEntry { label: item.label, key: item.id, value: state(item.id), reveal: Vec::new() })
+            .map(|item| SearchEntry {
+                label: item.label,
+                key: item.id,
+                value: state(item.id),
+                shown: state(item.id),
+                reveal: Vec::new(),
+            })
             .collect()
     }
 }

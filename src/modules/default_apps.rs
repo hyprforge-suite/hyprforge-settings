@@ -302,6 +302,15 @@ pub enum Message {
 }
 
 impl DefaultAppsModule {
+    /// The state of a machine with no shared MIME database: the module has
+    /// finished reading and found nothing that says what kinds of file
+    /// exist. (`new` starts with an empty database.) For the shell's
+    /// alignment test and the render.
+    #[cfg(test)]
+    pub(crate) fn render_fixture_no_database(&mut self) {
+        self.loaded = true;
+    }
+
     /// What the offscreen render shows: a miniature desktop written to a
     /// scratch directory — two browsers, a mail client, a picture viewer —
     /// read through the same `MimeDb` the real screen uses, with a default
@@ -571,7 +580,18 @@ impl SettingsModule for DefaultAppsModule {
         }
     }
 
+    /// Every state this page can be in — still reading, nothing to show, the
+    /// rows — is padded the same, once, here: the shell takes that padding
+    /// back (`flush`) so the body meets the title's edges, and a state that
+    /// went without it would sit off them.
     fn view(&self, scale: FontScale) -> Element<'_, Message> {
+        iced::widget::container(self.content(scale)).padding(spacing::LG).width(iced::Length::Fill).into()
+    }
+}
+
+impl DefaultAppsModule {
+    /// The page's content, unpadded.
+    fn content(&self, scale: FontScale) -> Element<'_, Message> {
         let mut content = column![].spacing(spacing::LG);
 
         if let Some(error) = &self.error {
@@ -638,7 +658,7 @@ impl SettingsModule for DefaultAppsModule {
         ));
         // Padded like every other page, so its first section sits a
         // gap below the title the shell draws, not flush against it.
-        iced::widget::container(content).padding(spacing::LG).width(iced::Length::Fill).into()
+        content.into()
     }
 }
 

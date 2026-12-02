@@ -46,7 +46,7 @@ pub fn set_show_config_names(on: bool) {
     SHOW_CONFIG_NAMES.with(|c| c.set(on));
 }
 
-fn path() -> PathBuf {
+pub(crate) fn path() -> PathBuf {
     hyprforge_paths::hyprforge_config_dir().join("settings-app.toml")
 }
 

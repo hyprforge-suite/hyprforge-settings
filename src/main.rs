@@ -196,6 +196,22 @@ fn plain_crumbs(places: Vec<Place>, title: impl Fn(Place) -> String) -> Vec<Crum
     places.into_iter().map(|p| Crumb { label: title(p), on_press: None }).collect()
 }
 
+/// What is said when the sidebar's choice cannot be saved: what failed, and
+/// why, with no file path in it.
+const SIDEBAR_NOT_SAVED: &str = "Couldn't save your sidebar choice. Your Settings preferences file can't be changed.";
+
+/// Where the "sidebar choice not saved" line stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    /// Nothing to say: the last save worked, or none has failed.
+    None,
+    /// Drawn in the band at the foot of the pane.
+    Shown,
+    /// Dismissed for this run. Still remembered as told, so the next
+    /// failing toggle does not bring it back; a save that works forgets.
+    Dismissed,
+}
+
 /// The collapsed rail's squares at 100%: its toggle, its magnifier and its
 /// marks (s11).
 const RAIL_SQUARE: f32 = 40.0;
@@ -254,6 +270,50 @@ fn inset_bar(bar: Element<'_, Message>, scale: FontScale) -> Element<'_, Message
         .width(Length::Fill)
         .into()
 }
+
+/// The band at the foot of the pane that says the sidebar choice was not
+/// saved: the sentence on the left and "Dismiss" on the right, on the same
+/// card surface and under the same top line as the Apply bar, and held to
+/// the same column. No warning dot: that 6px dot means changes are waiting,
+/// and nothing else.
+///
+/// At least [`NOTICE_BAND_HEIGHT`] tall and no more than the sentence needs:
+/// in a narrow window or at a large font scale the sentence wraps beside the
+/// button and the band grows to hold it, rather than cutting it.
+fn notice_band(scale: FontScale) -> Element<'static, Message> {
+    let vertical = scale.apply(NOTICE_BAND_PADDING);
+    // The floor, as `SettingRow` makes one: a strut the least height less
+    // the padding, which a taller sentence outgrows. One pixel wide: a
+    // zero-width strut is not laid out.
+    let strut = Space::new()
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(scale.apply(NOTICE_BAND_HEIGHT) - 2.0 * vertical));
+    // The strut shares a row with the sentence and no gap: it is part of
+    // where the sentence starts.
+    let sentence = row![
+        strut,
+        scaled_text(SIDEBAR_NOT_SAVED, density::ROW_TEXT_BASE, scale).color(text()).width(Length::Fill),
+    ]
+    .align_y(iced::Alignment::Center);
+    let content = row![sentence.width(Length::Fill), secondary_button("Dismiss").on_press(Message::DismissSidebarNotice)]
+    .spacing(spacing::MS)
+    .align_y(iced::Alignment::Center);
+    let held = container(content)
+        .padding(iced::Padding {
+            top: vertical,
+            bottom: vertical,
+            left: scale.apply(4.0),
+            right: scale.apply(4.0),
+        })
+        .width(Length::Fill)
+        .max_width(density::content_column_max(scale));
+    inset_bar(container(held).width(Length::Fill).center_x(Length::Fill).into(), scale)
+}
+
+/// The band's least height at 100%: the Apply bar's, so the two read as one kind.
+const NOTICE_BAND_HEIGHT: f32 = 64.0;
+/// Above and below the sentence, at 100%.
+const NOTICE_BAND_PADDING: f32 = 12.0;
 
 /// This window's application id (X11 `WM_CLASS` / Wayland `app_id`).
 /// Without setting `platform_specific.application_id` explicitly, iced's
@@ -894,6 +954,8 @@ enum Message {
     /// The rail's magnifier: bring the sidebar back, with the cursor in its
     /// search field.
     SearchFromRail,
+    /// "Dismiss" on the line saying the sidebar choice was not saved.
+    DismissSidebarNotice,
     /// A press beside the overlaid sidebar: it goes away, and nothing else
     /// happens.
     CloseSidebar,
@@ -930,6 +992,9 @@ struct App {
     /// Why the last change to `prefs` could not be saved, under the
     /// switch that made it.
     prefs_error: Option<String>,
+    /// Whether the sidebar choice could not be saved, and whether that has
+    /// been said and dismissed. Drawn at the foot of every place.
+    sidebar_notice: Notice,
     main_window: Option<window::Id>,
     /// The main window's width, from `window::resize_events()`: what
     /// decides the sidebar's shape.
@@ -1019,6 +1084,7 @@ impl App {
                 font_scale: FontScale(hyprforge_ui::theme::active().font_scale),
                 prefs: prefs::load(),
                 prefs_error: None,
+                sidebar_notice: Notice::None,
                 main_window: None,
                 window_width: main_window_settings().size.width,
                 sidebar_overlay: false,
@@ -1300,6 +1366,12 @@ impl App {
                 self.prefs_error = prefs::save(&self.prefs).err().map(|e| format!("Couldn't save this: {e}"));
                 Task::none()
             }
+            Message::DismissSidebarNotice => {
+                if self.sidebar_notice == Notice::Shown {
+                    self.sidebar_notice = Notice::Dismissed;
+                }
+                Task::none()
+            }
             Message::SearchFromRail => {
                 self.expand_sidebar();
                 operation::focus(self.search_id.clone())
@@ -1328,12 +1400,8 @@ impl App {
             }
             Message::ToggleSidebar => {
                 self.prefs.sidebar_collapsed = !self.prefs.sidebar_collapsed;
-                // Collapsed for this session even if it can't be kept;
-                // a sidebar button is no place for an error, so it is
-                // logged rather than shown.
-                if let Err(e) = prefs::save(&self.prefs) {
-                    tracing::warn!(error = %e, "couldn't save whether the sidebar is collapsed");
-                }
+                // Collapsed for this session even if it can't be kept.
+                self.save_sidebar_choice();
                 Task::none()
             }
             Message::Noop => Task::none(),
@@ -1709,8 +1777,27 @@ impl App {
             self.sidebar_overlay = true;
         } else if self.prefs.sidebar_collapsed {
             self.prefs.sidebar_collapsed = false;
-            if let Err(e) = prefs::save(&self.prefs) {
+            self.save_sidebar_choice();
+        }
+    }
+
+    /// Saves the preferences after the sidebar was collapsed or expanded.
+    /// The choice has already taken effect for this session either way.
+    ///
+    /// A save that fails is told to the person in a band at the foot of the
+    /// pane, on every place, with a plain sentence that names no file path
+    /// (`SIDEBAR_NOT_SAVED`): the person toggling the sidebar is not on the
+    /// Advanced page, where the other switch's error sits beside its
+    /// control. Once, not on every click: a failure while it is shown or
+    /// dismissed changes nothing, and a save that works forgets both.
+    fn save_sidebar_choice(&mut self) {
+        match prefs::save(&self.prefs) {
+            Ok(()) => self.sidebar_notice = Notice::None,
+            Err(e) => {
                 tracing::warn!(error = %e, "couldn't save whether the sidebar is collapsed");
+                if self.sidebar_notice == Notice::None {
+                    self.sidebar_notice = Notice::Shown;
+                }
             }
         }
     }
@@ -1798,6 +1885,11 @@ impl App {
         // Pinned under the scroll area rather than inside it: changes
         // waiting to be written are the one thing on a page that must
         // never be scrolled out of sight.
+        // The sidebar choice that could not be kept, directly above the
+        // Apply bar when there is one: two bands, neither hiding the other.
+        if self.sidebar_notice == Notice::Shown {
+            page = page.push(notice_band(scale));
+        }
         if let Some(p) = pending {
             page = page.push(inset_bar(pending_bar(p.summary, p.preview, p.discard, p.apply, scale), scale));
         }
@@ -3079,6 +3171,79 @@ mod cli_tests {
         });
     }
 
+    /// A preferences file that will not load is not written over, so the
+    /// sidebar's choice cannot be kept: it still takes effect for this
+    /// session, and the person is told once, in plain words, until a save
+    /// works again.
+    #[test]
+    fn a_sidebar_choice_that_cannot_be_saved_still_applies_and_is_told_once() {
+        app_in(|app| {
+            std::fs::create_dir_all(prefs::path().parent().unwrap()).unwrap();
+            std::fs::write(prefs::path(), "show_config_names = \"perhaps\"").unwrap();
+            assert_eq!(app.sidebar_notice, Notice::None);
+            let _ = app.update(Message::ToggleSidebar);
+            assert!(app.prefs.sidebar_collapsed, "it still collapses for this session");
+            assert_eq!(app.sidebar_notice, Notice::Shown);
+            assert_eq!(app.prefs_error, None, "the Advanced page's own error is its own");
+            assert_eq!(SIDEBAR_NOT_SAVED, "Couldn't save your sidebar choice. Your Settings preferences file can't be changed.");
+            assert!(!SIDEBAR_NOT_SAVED.contains('/') && !SIDEBAR_NOT_SAVED.contains(".toml"), "no file path");
+            // Dismissed: gone, and a further failing toggle does not bring it back.
+            let _ = app.update(Message::DismissSidebarNotice);
+            assert_eq!(app.sidebar_notice, Notice::Dismissed);
+            let _ = app.update(Message::ToggleSidebar);
+            assert!(!app.prefs.sidebar_collapsed, "it still works");
+            assert_eq!(app.sidebar_notice, Notice::Dismissed, "told once");
+            // The magnifier expands through the other path, same rules.
+            app.prefs.sidebar_collapsed = true;
+            let _ = app.update(Message::SearchFromRail);
+            assert!(!app.prefs.sidebar_collapsed);
+            assert_eq!(app.sidebar_notice, Notice::Dismissed);
+            // The file is readable again: the next save works, and forgets
+            // both the line and that it was dismissed.
+            std::fs::remove_file(prefs::path()).unwrap();
+            let _ = app.update(Message::ToggleSidebar);
+            assert_eq!(app.sidebar_notice, Notice::None);
+            assert!(prefs::path().is_file(), "and it was written");
+            // So the next failure is told again.
+            std::fs::write(prefs::path(), "show_config_names = \"perhaps\"").unwrap();
+            let _ = app.update(Message::ToggleSidebar);
+            assert_eq!(app.sidebar_notice, Notice::Shown);
+        });
+    }
+
+    /// The band is a least height and not a fixed one: in a narrow window
+    /// and at a large font scale the sentence wraps beside the button and the
+    /// band grows to hold it, with every part of it inside the band.
+    #[test]
+    fn the_sidebar_notice_grows_to_hold_its_sentence_when_it_wraps() {
+        fn inside(node: &iced::advanced::layout::Node) -> bool {
+            let (w, h) = (node.bounds().width, node.bounds().height);
+            node.children().iter().all(|c| {
+                let b = c.bounds();
+                b.x >= -0.01 && b.y >= -0.01 && b.x + b.width <= w + 0.01 && b.y + b.height <= h + 0.01 && inside(c)
+            })
+        }
+        app_in(|_app| {
+            // Room to spare at 100%: the least height, the Apply bar's.
+            let scale = FontScale(1.0);
+            let mut roomy = notice_band(scale);
+            let node = layout_of(&mut roomy, 1100.0);
+            assert!((node.bounds().height - 64.0).abs() < 0.01, "{}", node.bounds().height);
+            assert!(inside(&node));
+            // Narrow and large: taller than the least, nothing outside it.
+            let scale = FontScale(1.6);
+            let mut cramped = notice_band(scale);
+            let node = layout_of(&mut cramped, 500.0);
+            assert!(node.bounds().height > 64.0 * 1.6 + 1.0, "{} is not taller than the least", node.bounds().height);
+            assert!(inside(&node), "something is laid out past the band");
+            // And the same narrow width at 100% wraps too.
+            let mut narrow = notice_band(FontScale(1.0));
+            let node = layout_of(&mut narrow, 500.0);
+            assert!(node.bounds().height > 64.0 + 1.0, "{}", node.bounds().height);
+            assert!(inside(&node));
+        });
+    }
+
     /// The power module is told when Battery and power is the open page, by
     /// every way the place changes: its day of history is read for no other.
     #[test]
@@ -3475,6 +3640,79 @@ mod search_tests {
                 let limit = width - (32.0 + gutter) - 4.0 + 1.0;
                 assert!(last as f32 <= limit, "{width} ({pane} pane): the button ends at {last}, past {limit}");
             }
+        });
+    }
+
+    /// The first message a press at any of `points` sends that `is`, if one does.
+    fn press_finds(
+        app: &App,
+        size: iced::Size,
+        points: impl Iterator<Item = iced::Point>,
+        is: impl Fn(&Message) -> bool,
+    ) -> Option<iced::Point> {
+        let mut window = window_sized(app, size);
+        points.into_iter().find(|at| drive(&mut window, &left_press(), *at).1.iter().any(&is))
+    }
+
+    fn foot(size: iced::Size, from: f32, to: f32) -> impl Iterator<Item = iced::Point> {
+        let (w, h) = (size.width, size.height);
+        ((h - to) as u32..(h - from) as u32)
+            .step_by(6)
+            .flat_map(move |y| ((w / 3.0) as u32..w as u32).step_by(8).map(move |x| iced::Point::new(x as f32, y as f32)))
+    }
+
+    /// The failed save is a band at the foot of every place, in every shape
+    /// of the sidebar, until it is dismissed or a save works; with an Apply
+    /// bar the two are both drawn, the line above, and Apply still works.
+    #[test]
+    fn the_sidebar_notice_is_a_band_at_the_foot_of_every_place_in_every_shape() {
+        let is_dismiss = |m: &Message| matches!(m, Message::DismissSidebarNotice);
+        app_in(|app| {
+            let main = window::Id::unique();
+            for (width, shape) in [(1100.0, Shape::Full), (800.0, Shape::Rail), (500.0, Shape::Hidden)] {
+                let size = iced::Size::new(width, 760.0);
+                let _ = app.update(Message::WindowResized(main, Size::new(width, 760.0)));
+                assert_eq!(app.shape(), shape);
+                app.sidebar_notice = Notice::None;
+                for place in [Place::Home, Place::Group(Group::Power), Place::Page(Page::Network)] {
+                    app.place = place;
+                    assert!(press_finds(app, size, foot(size, 0.0, 64.0), is_dismiss).is_none(), "{width}: none yet");
+                    app.sidebar_notice = Notice::Shown;
+                    assert!(
+                        press_finds(app, size, foot(size, 0.0, 64.0), is_dismiss).is_some(),
+                        "{width} {place:?}: a Dismiss in the band at the foot"
+                    );
+                    app.sidebar_notice = Notice::Dismissed;
+                    assert!(press_finds(app, size, foot(size, 0.0, 64.0), is_dismiss).is_none(), "{width}: dismissed is gone");
+                    app.sidebar_notice = Notice::None;
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn with_changes_waiting_the_sidebar_notice_sits_above_the_apply_bar_and_both_work() {
+        let is_dismiss = |m: &Message| matches!(m, Message::DismissSidebarNotice);
+        let is_apply = |m: &Message| matches!(m, Message::Session(_));
+        app_in(|app| {
+            use modules::session::{Field, Tab};
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            app.place = Place::Page(Page::Startup);
+            app.open_tabs();
+            app.sidebar_notice = Notice::Shown;
+            let main = window::Id::unique();
+            let size = iced::Size::new(1100.0, 760.0);
+            let _ = app.update(Message::WindowResized(main, Size::new(1100.0, 760.0)));
+            // The lowest 64 is the Apply bar, the 64 above it the notice.
+            assert!(press_finds(app, size, foot(size, 0.0, 64.0), is_apply).is_some(), "Apply in the lowest band");
+            assert!(press_finds(app, size, foot(size, 0.0, 64.0), is_dismiss).is_none(), "and no Dismiss there");
+            assert!(press_finds(app, size, foot(size, 66.0, 128.0), is_dismiss).is_some(), "Dismiss in the band above");
+            assert!(press_finds(app, size, foot(size, 66.0, 128.0), is_apply).is_none(), "and no Apply there");
+            // Dismissed, the Apply bar keeps its place.
+            app.sidebar_notice = Notice::Dismissed;
+            assert!(press_finds(app, size, foot(size, 0.0, 64.0), is_apply).is_some());
+            assert!(press_finds(app, size, foot(size, 66.0, 128.0), is_apply).is_none());
         });
     }
 
@@ -4071,6 +4309,17 @@ mod render {
             }
             app.sidebar_overlay = false;
             app.window_width = 1000.0;
+            // The line that says the sidebar choice was not kept: alone at
+            // the foot of Home, and above the Apply bar of a page with a
+            // change waiting.
+            app.sidebar_notice = Notice::Shown;
+            for (place, name) in [(Place::Home, "home"), (Place::Page(Page::Startup), "startup-draft")] {
+                app.place = place;
+                app.open_tabs();
+                draw(&app, &shots, &format!("notice-{name}"), 1280.0, 800.0, 1.6);
+                draw(&app, &shots, &format!("notice-{name}-mock"), 1100.0, 760.0, 1.0);
+            }
+            app.sidebar_notice = Notice::None;
             app.place = Place::Home;
             {
                 let (fresh, _) = App::new();

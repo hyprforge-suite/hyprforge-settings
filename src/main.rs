@@ -85,7 +85,9 @@ const SCREEN_NAMES: &[&str] = &[
     "keybinds",
     "animations",
     "window-rules",
+    "sleep",
     "idle",
+    "more-sleep-settings",
     "session",
     "startup",
     "environment",
@@ -714,41 +716,69 @@ enum Host {
 }
 
 /// What draws a page's body. A page keeps its body until it is redesigned;
-/// a redesigned page that the shell assembles from a module's pieces gets
-/// a second kind then.
+/// a redesigned page that the shell assembles from a module's pieces has a
+/// second kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Body {
     Old(Screen),
+    /// Drawn by the shell from a module's own rows, in one list with the
+    /// links under them, instead of the module's whole view.
+    Composed(Composed),
+}
+
+/// A page the shell assembles. Each says which module its rows come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Composed {
+    SleepAndHibernate,
+}
+
+impl Body {
+    /// The old screen drawing this body, if it is one.
+    fn screen(self) -> Option<Screen> {
+        match self {
+            Body::Old(screen) => Some(screen),
+            Body::Composed(_) => None,
+        }
+    }
+
+    /// The module whose state this body draws and refreshes.
+    fn host(self) -> Host {
+        match self {
+            Body::Old(screen) => screen.host(),
+            Body::Composed(Composed::SleepAndHibernate) => Host::Power,
+        }
+    }
 }
 
 /// What draws `page`. Every old screen is drawn by exactly one page —
 /// nothing from before the regroup is lost, and nothing is drawn twice.
 fn body(page: Page) -> Body {
-    Body::Old(match page {
-        Page::Network => Screen::Network,
-        Page::Bluetooth => Screen::Bluetooth,
-        Page::Sharing => Screen::Sharing,
-        Page::Displays => Screen::Monitors,
-        Page::NightLight => Screen::NightLight,
-        Page::KeyboardAndMouse => Screen::Input,
-        Page::TouchpadGestures => Screen::Gestures,
-        Page::BatteryAndPower => Screen::Power,
-        Page::SleepAndHibernate => Screen::Idle,
-        Page::Appearance => Screen::Appearance,
-        Page::Animations => Screen::Animations,
-        Page::Wallpaper => Screen::Wallpaper,
-        Page::WindowsAndTiling => Screen::WindowsWorkspaces,
-        Page::WindowRules => Screen::WindowRules,
-        Page::KeyboardShortcuts => Screen::Shortcuts,
-        Page::AppShortcuts => Screen::AppShortcuts,
-        Page::Tray => Screen::Tray,
-        Page::DefaultApps => Screen::DefaultApps,
-        Page::Startup => Screen::Startup,
-        Page::EnvironmentVariables => Screen::Environment,
-        Page::Privacy => Screen::Permissions,
-        Page::SetUp => Screen::Setup,
-        Page::Advanced => Screen::System,
-    })
+    match page {
+        Page::Network => Body::Old(Screen::Network),
+        Page::Bluetooth => Body::Old(Screen::Bluetooth),
+        Page::Sharing => Body::Old(Screen::Sharing),
+        Page::Displays => Body::Old(Screen::Monitors),
+        Page::NightLight => Body::Old(Screen::NightLight),
+        Page::KeyboardAndMouse => Body::Old(Screen::Input),
+        Page::TouchpadGestures => Body::Old(Screen::Gestures),
+        Page::BatteryAndPower => Body::Old(Screen::Power),
+        Page::SleepAndHibernate => Body::Composed(Composed::SleepAndHibernate),
+        Page::MoreSleepSettings => Body::Old(Screen::Idle),
+        Page::Appearance => Body::Old(Screen::Appearance),
+        Page::Animations => Body::Old(Screen::Animations),
+        Page::Wallpaper => Body::Old(Screen::Wallpaper),
+        Page::WindowsAndTiling => Body::Old(Screen::WindowsWorkspaces),
+        Page::WindowRules => Body::Old(Screen::WindowRules),
+        Page::KeyboardShortcuts => Body::Old(Screen::Shortcuts),
+        Page::AppShortcuts => Body::Old(Screen::AppShortcuts),
+        Page::Tray => Body::Old(Screen::Tray),
+        Page::DefaultApps => Body::Old(Screen::DefaultApps),
+        Page::Startup => Body::Old(Screen::Startup),
+        Page::EnvironmentVariables => Body::Old(Screen::Environment),
+        Page::Privacy => Body::Old(Screen::Permissions),
+        Page::SetUp => Body::Old(Screen::Setup),
+        Page::Advanced => Body::Old(Screen::System),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1283,9 +1313,15 @@ impl App {
     /// group's page are the shell's own and have no module behind them.
     fn screen_of(place: Place) -> Option<Screen> {
         match place {
-            Place::Page(page) => match body(page) {
-                Body::Old(screen) => Some(screen),
-            },
+            Place::Page(page) => body(page).screen(),
+            Place::Home | Place::Group(_) => None,
+        }
+    }
+
+    /// The page's body, if the place is a page.
+    fn body_of(place: Place) -> Option<Body> {
+        match place {
+            Place::Page(page) => Some(body(page)),
             Place::Home | Place::Group(_) => None,
         }
     }
@@ -1295,7 +1331,7 @@ impl App {
     }
 
     fn host(&self) -> Option<Host> {
-        self.screen().map(Screen::host)
+        App::body_of(self.place).map(Body::host)
     }
 
     /// This page's mono subtitle, from its module.
@@ -1321,6 +1357,11 @@ impl App {
 
     /// The active page's whole-page buttons, mapped into the app's messages.
     fn header_actions(&self, scale: FontScale) -> Option<Element<'_, Message>> {
+        // A composed page has no module buttons: its rows are the page, and
+        // the module still refreshes itself on a timer.
+        if matches!(App::body_of(self.place), Some(Body::Composed(_))) {
+            return None;
+        }
         match self.host()? {
             Host::Displays => self.displays.header_actions(scale).map(|e| e.map(Message::Displays)),
             Host::WindowRules => {
@@ -1447,6 +1488,13 @@ impl App {
                 .map(tag(Page::WindowsAndTiling)),
         );
         all.extend(
+            self.power
+                .search_entries()
+                .into_iter()
+                .map(|e| e.map(Message::Power))
+                .map(tag(Page::SleepAndHibernate)),
+        );
+        all.extend(
             self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Page::Advanced)),
         );
         all.extend(
@@ -1503,7 +1551,9 @@ impl App {
         }
         for (page, entry) in results.settings.into_iter().chain(results.keys) {
             let mut hint: Element<'_, Message> = breadcrumb_trail(plain_crumbs(result_places(page, true)), scale);
-            if names {
+            // A setting with no config key (Keep awake is logind's, not
+            // Hyprland's) has no line to show.
+            if names && !entry.key.is_empty() {
                 // The stored literal is config: said only while config
                 // names are shown, as the mono line it is everywhere.
                 let line = match &entry.value {
@@ -1615,7 +1665,7 @@ impl App {
     /// config names** is on. Plain words are the rule otherwise: a page
     /// is not headed by the name of a daemon.
     fn program_line(&self) -> Option<String> {
-        if !self.prefs.show_config_names {
+        if !self.prefs.show_config_names || matches!(App::body_of(self.place), Some(Body::Composed(_))) {
             return None;
         }
         self.subtitle_for(self.host()?)
@@ -1626,7 +1676,10 @@ impl App {
     /// lists, the four Desktop pages, the Hyprland settings on Windows and
     /// tiling), and the module's own say otherwise.
     fn has_pending(&self, page: Page) -> bool {
-        let Body::Old(screen) = body(page);
+        let screen = match body(page) {
+            Body::Old(screen) => screen,
+            Body::Composed(composed) => return self.pending_of(Body::Composed(composed).host()).is_some(),
+        };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
         }
@@ -1653,7 +1706,8 @@ impl App {
 
     /// Whether the settings file behind `page` exists and would not parse.
     fn page_unreadable(&self, page: Page) -> bool {
-        let Body::Old(screen) = body(page);
+        // A composed page reads no settings file of its own.
+        let Some(screen) = body(page).screen() else { return false };
         if let Some(tab) = screen.desktop_tab() {
             return self.desktop.unreadable_in(tab);
         }
@@ -1739,19 +1793,47 @@ impl App {
         page.children().into_iter().map(|child| (child, states::waiting_under(&facts, child))).collect()
     }
 
-    /// A page: its module's body as it has always been, and under it one
-    /// link row for each sub-page.
+    /// A page: its body, and under it one link row for each sub-page.
     fn page_view(&self, page: Page, scale: FontScale) -> Element<'_, Message> {
-        let Some(screen) = App::screen_of(Place::Page(page)) else { return Space::new().into() };
-        let body = flush(self.screen_body(screen, scale), scale);
         let children = self.foot_links(page);
+        let links = |children: Vec<(Page, bool)>| -> Vec<Element<'_, Message>> {
+            children
+                .into_iter()
+                .map(|(child, waiting)| {
+                    LinkRow::new(child.title(), Message::Go(Place::Page(child)), scale).waiting(waiting).into()
+                })
+                .collect()
+        };
+        let body = match body(page) {
+            // The module's rows and the links are one list, the way the
+            // approved picture draws them: no gap, one hairline between.
+            Body::Composed(Composed::SleepAndHibernate) => {
+                let mut rows: Vec<Element<'_, Message>> = self
+                    .power
+                    .sleep_rows(scale, std::time::Instant::now())
+                    .into_iter()
+                    .map(|row| row.map(Message::Power))
+                    .collect();
+                rows.extend(links(children));
+                return setting_list(rows).into();
+            }
+            Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
+        };
+        // The one section label this page's old body has: the design's name
+        // for hand-written idle steps.
+        let body = if page == Page::MoreSleepSettings {
+            // At the body's own edge, not indented like `section_heading`,
+            // and a gap clear of the first of the body's labels under it.
+            let label = container(section_label(YOUR_OWN_STEPS, scale))
+                .padding(iced::Padding { left: density::row_gutter(scale), ..iced::Padding::ZERO });
+            column![label, body].spacing(spacing::LG).into()
+        } else {
+            body
+        };
         if children.is_empty() {
             return body;
         }
-        let links = setting_list(children.into_iter().map(|(child, waiting)| {
-            LinkRow::new(child.title(), Message::Go(Place::Page(child)), scale).waiting(waiting).into()
-        }));
-        column![body, container(links).padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO })]
+        column![body, container(setting_list(links(children))).padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO })]
             .width(Length::Fill)
             .into()
     }
@@ -2044,6 +2126,10 @@ fn window_event(event: iced::Event, status: iced::event::Status, window: window:
 /// measures it.
 const MODULE_PADDING: f32 = spacing::LG;
 
+/// The label over More sleep settings' one body: Desktop's idle steps, as
+/// they have always been.
+const YOUR_OWN_STEPS: &str = "Your own steps";
+
 fn flush(body: Element<'_, Message>, scale: FontScale) -> Element<'_, Message> {
     container(body)
         .width(Length::Fill)
@@ -2143,7 +2229,6 @@ mod cli_tests {
             ("network", Page::Network),
             ("bluetooth", Page::Bluetooth),
             ("night-light", Page::NightLight),
-            ("idle", Page::SleepAndHibernate),
             ("keep-awake", Page::SleepAndHibernate),
             ("power", Page::BatteryAndPower),
             ("displays", Page::Displays),
@@ -2195,12 +2280,7 @@ mod cli_tests {
     /// before the regroup is lost, and none is drawn in two places.
     #[test]
     fn every_old_screen_is_drawn_by_exactly_one_page() {
-        let drawn: Vec<Screen> = Page::ALL
-            .iter()
-            .map(|p| match body(*p) {
-                Body::Old(screen) => screen,
-            })
-            .collect();
+        let drawn: Vec<Screen> = Page::ALL.iter().filter_map(|p| body(*p).screen()).collect();
         for screen in Screen::ALL {
             // Compile-time: a new `Screen` variant has to be added to
             // `ALL` and to this match before the suite builds.
@@ -2241,7 +2321,7 @@ mod cli_tests {
     #[test]
     fn every_page_over_a_shared_module_names_its_tab() {
         for page in Page::ALL {
-            let Body::Old(screen) = body(*page);
+            let Some(screen) = body(*page).screen() else { continue };
             match screen.host() {
                 Host::Appearance => assert!(screen.appearance_tab().is_some(), "{screen:?}"),
                 Host::Desktop => assert!(screen.desktop_tab().is_some(), "{screen:?}"),
@@ -2478,12 +2558,11 @@ mod cli_tests {
             // Compact has no gutter and the check would measure nothing.
             let gutter = density::row_gutter(scale);
             assert!(gutter > 0.0);
+            // A composed page is drawn by the shell and not hosted whole;
+            // `the_sleep_page_starts_at_the_titles_edge` measures it.
             let mut states: Vec<(String, Screen)> = Page::ALL
                 .iter()
-                .map(|p| {
-                    let Body::Old(screen) = body(*p);
-                    (format!("{p:?}"), screen)
-                })
+                .filter_map(|p| body(*p).screen().map(|screen| (format!("{p:?}"), screen)))
                 .collect();
             states.push(("DefaultApps with no database".into(), Screen::DefaultApps));
             for (name, screen) in states {
@@ -2500,6 +2579,86 @@ mod cli_tests {
                 assert!((left - gutter).abs() < 0.01, "{name}: the body starts at {left}, the title at {gutter}");
                 assert!(right <= width + 0.01, "{name}: the body ends at {right}, past the column's edge {width}");
             }
+        });
+    }
+
+    fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            f(&mut app)
+        })
+    }
+
+    /// The Sleep page is drawn by the shell from the power module's rows:
+    /// no module button over it, nothing to apply, and no program named
+    /// under its title, because it talks to logind and not to what that
+    /// module's subtitle names.
+    #[test]
+    fn the_sleep_page_is_the_shells_own_and_hosts_no_module_body() {
+        app_in(|app| {
+            assert_eq!(body(Page::SleepAndHibernate), Body::Composed(Composed::SleepAndHibernate));
+            app.place = Place::Page(Page::SleepAndHibernate);
+            assert_eq!(app.host(), Some(Host::Power), "Ctrl+R still refreshes what it shows");
+            assert!(app.header_actions(FontScale::default()).is_none());
+            assert!(app.pending().is_none());
+            app.prefs.show_config_names = true;
+            assert_eq!(app.program_line(), None);
+            // Drawn before anything is read, then with keep awake held.
+            let _ = app.settings_view();
+            app.power.render_fixture_kept_awake(true, &["Steam", "mpv", "Firefox", "Zoom"]);
+            let _ = app.settings_view();
+            assert!(!app.has_pending(Page::SleepAndHibernate));
+            assert!(!app.page_unreadable(Page::SleepAndHibernate));
+        });
+    }
+
+    /// The old Idle & lock body is More sleep settings, unchanged, under the
+    /// one label the design has for it — and opening the page points Desktop
+    /// at its Idle tab, or it would draw whichever tab it showed last.
+    #[test]
+    fn more_sleep_settings_holds_todays_idle_steps_under_your_own_steps() {
+        assert_eq!(body(Page::MoreSleepSettings), Body::Old(Screen::Idle));
+        assert_eq!(Screen::Idle.desktop_tab(), Some(modules::desktop::Tab::Idle));
+        assert_eq!(YOUR_OWN_STEPS, "Your own steps");
+        assert_eq!(Page::MoreSleepSettings.parent(), crate::places::Parent::Page(Page::SleepAndHibernate));
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Wallpaper)));
+            let _ = app.update(Message::Go(Place::Page(Page::MoreSleepSettings)));
+            assert_eq!(app.desktop.current_tab(), modules::desktop::Tab::Idle);
+            let _ = app.settings_view();
+        });
+    }
+
+    /// A search for Keep awake finds its row; opening the result goes to
+    /// Sleep and hibernate and outlines that row for a moment.
+    #[test]
+    fn searching_keep_awake_finds_its_row_and_opening_it_outlines_it() {
+        app_in(|app| {
+            app.power.render_fixture_kept_awake(false, &[]);
+            let _ = app.update(Message::SearchChanged("keep awake".into()));
+            let results = app.results();
+            let found: Vec<_> = results.settings.iter().map(|(page, e)| (*page, e.label)).collect();
+            assert!(found.contains(&(Page::SleepAndHibernate, "Keep awake")), "{found:?}");
+            let (_, entry) = results.settings.iter().find(|(_, e)| e.label == "Keep awake").unwrap();
+            let _ = app.update(Message::Reveal(Page::SleepAndHibernate, entry.reveal.clone()));
+            assert_eq!(app.place, Place::Page(Page::SleepAndHibernate));
+            assert!(app.search_query.is_empty(), "the results close");
+            assert!(app.power.is_outlined(modules::power::Row::KeepAwake));
+            assert!(!app.power.is_outlined(modules::power::Row::KeepScreenOn));
+            // With config names shown the row has no key line to show.
+            app.prefs.show_config_names = true;
+            let _ = app.update(Message::SearchChanged("keep awake".into()));
+            let _ = app.settings_view();
+        });
+    }
+
+    /// The Sleep page links its sub-page from the foot of its own list, and
+    /// a draft on the sub-page is followed to by the dot.
+    #[test]
+    fn sleep_and_hibernate_links_more_sleep_settings_from_its_foot() {
+        app_in(|app| {
+            assert_eq!(app.foot_links(Page::SleepAndHibernate), vec![(Page::MoreSleepSettings, false)]);
+            assert_eq!(Place::Page(Page::MoreSleepSettings).up(), Some(Place::Page(Page::SleepAndHibernate)));
         });
     }
 
@@ -3187,7 +3346,12 @@ mod render {
             // as `-mock`, so a render can be laid over `s01`..`s11`.
             // Two with the sidebar collapsed to its icons.
             let places = every_place();
-            let collapsed_too = [Place::Home, Place::Page(Page::WindowRules), Place::Page(Page::Displays)];
+            let collapsed_too = [
+                Place::Home,
+                Place::Page(Page::WindowRules),
+                Place::Page(Page::Displays),
+                Place::Page(Page::SleepAndHibernate),
+            ];
             for place in places {
                 for collapsed in [false, true] {
                     if collapsed && !collapsed_too.contains(&place) {
@@ -3219,6 +3383,24 @@ mod render {
             app.place = Place::Home;
             draw(&app, &shots, "home-kept-awake", 1280.0, 800.0, 1.6);
             draw(&app, &shots, "home-kept-awake-mock", 1100.0, 760.0, 1.0);
+            // Sleep and hibernate with Keep awake on, the screen switch under
+            // it, and Steam also holding the machine up, then the same with
+            // the screen on too and four programs (three named, the rest
+            // behind "Show 2 more"), then with logind not answering.
+            app.place = Place::Page(Page::SleepAndHibernate);
+            for (name, screen, others) in [
+                ("kept-awake", false, &["Steam"][..]),
+                ("kept-awake-screen", true, &["Steam", "Game controller", "mpv", "Firefox", "Zoom"][..]),
+            ] {
+                app.power.render_fixture_kept_awake(screen, others);
+                for collapsed in [false, true] {
+                    app.prefs.sidebar_collapsed = collapsed;
+                    let name = format!("page-sleep-and-hibernate-{name}{}", if collapsed { "-collapsed" } else { "" });
+                    draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                }
+            }
+            app.prefs.sidebar_collapsed = false;
             app.power.render_fixture(false);
             {
                 use modules::session::{Field, Tab};

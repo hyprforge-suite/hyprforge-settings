@@ -344,6 +344,13 @@ impl DesktopModule {
         self.drafts.clear();
     }
 
+    /// Which tab this module draws now. For the shell's tests: nothing else
+    /// asks, because the shell is what tells it.
+    #[cfg(test)]
+    pub(crate) fn current_tab(&self) -> Tab {
+        self.tab
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         // A failure here must never look like "you've configured
         // nothing": that reading is what turns one bad parse into a wiped
@@ -1632,11 +1639,7 @@ impl DesktopModule {
                 0,
                 "Show in tray",
                 Some(
-                    hint_text(
-                        "Adds a tray icon that suspends every timeout below while \
-                         it's switched on.",
-                        scale,
-                    )
+                    hint_text("Puts Keep awake in the tray.", scale)
                     .into(),
                 ),
                 toggle(prefs.keep_awake, scale).on_toggle(Message::KeepAwakeTrayToggled),
@@ -1716,11 +1719,9 @@ impl DesktopModule {
         mut content: iced::widget::Column<'a, Message>,
         scale: FontScale,
     ) -> iced::widget::Column<'a, Message> {
-        // Keeping the screen awake is the inverse of everything else on
-        // this page, and doesn't depend on hypridle itself — the tray icon
-        // is a Hyprforge-side inhibitor, not a setting hypridle reads —
-        // so it's shown first, ahead of the restart notice below.
-        content = content.push(group("Keep awake", vec![self.keep_awake_tray_row(scale)], scale));
+        // Whether Keep awake has an icon in the tray. Not a setting hypridle
+        // reads, so it's shown first, ahead of the restart notice below.
+        content = content.push(group("Tray", vec![self.keep_awake_tray_row(scale)], scale));
 
         // The honest bit. hypridle has no IPC, so a save here genuinely
         // does nothing until it restarts.

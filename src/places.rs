@@ -116,6 +116,7 @@ pub enum Page {
     TouchpadGestures,
     BatteryAndPower,
     SleepAndHibernate,
+    MoreSleepSettings,
     Appearance,
     Animations,
     Wallpaper,
@@ -151,6 +152,7 @@ impl Page {
         Page::TouchpadGestures,
         Page::BatteryAndPower,
         Page::SleepAndHibernate,
+        Page::MoreSleepSettings,
         Page::Appearance,
         Page::Animations,
         Page::Wallpaper,
@@ -179,6 +181,7 @@ impl Page {
             Page::TouchpadGestures => "Touchpad gestures",
             Page::BatteryAndPower => "Battery and power",
             Page::SleepAndHibernate => "Sleep and hibernate",
+            Page::MoreSleepSettings => "More sleep settings",
             Page::Appearance => "Appearance",
             Page::Animations => "Animations",
             Page::Wallpaper => "Wallpaper",
@@ -201,6 +204,7 @@ impl Page {
             Page::Network | Page::Bluetooth | Page::Sharing => Parent::Group(Group::Connections),
             Page::Displays | Page::KeyboardAndMouse => Parent::Group(Group::Devices),
             Page::NightLight => Parent::Page(Page::Displays),
+            Page::MoreSleepSettings => Parent::Page(Page::SleepAndHibernate),
             Page::TouchpadGestures => Parent::Page(Page::KeyboardAndMouse),
             Page::BatteryAndPower | Page::SleepAndHibernate => Parent::Group(Group::Power),
             Page::Appearance
@@ -253,8 +257,11 @@ impl Page {
             ],
             Page::TouchpadGestures => &["gestures", "swipe", "touchpad"],
             Page::BatteryAndPower => &["power", "battery", "charging", "power mode", "power saver", "performance"],
-            Page::SleepAndHibernate => &[
-                "idle", "keep-awake", "keep awake", "idle-lock", "idle & lock", "sleep", "lid", "screensaver",
+            Page::SleepAndHibernate => &["keep-awake", "keep awake", "sleep", "lid"],
+            // What the old Idle & lock page did, and does here: the idle
+            // steps that lock, dim, turn the screen off or suspend.
+            Page::MoreSleepSettings => &[
+                "idle", "idle-lock", "idle & lock", "your own steps", "idle steps", "hypridle", "screensaver",
                 "suspend", "lock", "screen off", "timeout",
             ],
             Page::Appearance => &["theme", "dark", "light", "dark mode", "cursor", "font", "icons", "gtk"],
@@ -287,7 +294,7 @@ impl Page {
             Page::NightLight => Sign::Page(PageMark::NightLight),
             Page::KeyboardAndMouse | Page::TouchpadGestures => Sign::Page(PageMark::Keyboard),
             Page::BatteryAndPower => Sign::Battery,
-            Page::SleepAndHibernate => Sign::Mark(Mark::Moon),
+            Page::SleepAndHibernate | Page::MoreSleepSettings => Sign::Mark(Mark::Moon),
             Page::Appearance => Sign::Page(PageMark::Appearance),
             Page::Animations => Sign::Page(PageMark::Animation),
             Page::Wallpaper => Sign::Page(PageMark::Wallpaper),
@@ -410,7 +417,12 @@ pub fn place_from_cli(name: &str) -> Option<Place> {
         "power" | "battery" => Page::BatteryAndPower,
         // `keep-awake` is the tray's name for it, and has been since
         // before idle was a page of its own.
-        "idle" | "keep-awake" | "idle-lock" | "sleep" => Page::SleepAndHibernate,
+        "keep-awake" | "sleep" => Page::SleepAndHibernate,
+        // Not §3.3's table, which sent every Idle name to Sleep and
+        // hibernate: `idle` and `idle-lock` named the Idle page, and its
+        // body now lives on More sleep settings, so they follow it. The
+        // tray sends `keep-awake`, which stays.
+        "idle" | "idle-lock" | "more-sleep-settings" => Page::MoreSleepSettings,
         "appearance" | "theme" => Page::Appearance,
         "animations" => Page::Animations,
         // `desktop` was the screen the wallpaper, night light, idle and
@@ -465,8 +477,8 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_three_pages_and_each_is_listed_once() {
-        assert_eq!(Page::ALL.len(), 23);
+    fn there_are_twenty_four_pages_and_each_is_listed_once() {
+        assert_eq!(Page::ALL.len(), 24);
         for (i, page) in Page::ALL.iter().enumerate() {
             assert!(!Page::ALL[i + 1..].contains(page), "{page:?} is listed twice");
         }
@@ -578,7 +590,9 @@ mod tests {
             (&["keyboard-mouse", "input", "keyboard", "mouse"], Page::KeyboardAndMouse),
             (&["gestures"], Page::TouchpadGestures),
             (&["power", "battery"], Page::BatteryAndPower),
-            (&["idle", "keep-awake", "idle-lock", "sleep"], Page::SleepAndHibernate),
+            (&["keep-awake", "sleep"], Page::SleepAndHibernate),
+            // Not §3.3's table: the Idle page's names go where its body went.
+            (&["idle", "idle-lock", "more-sleep-settings"], Page::MoreSleepSettings),
             (&["appearance", "theme"], Page::Appearance),
             (&["animations"], Page::Animations),
             (&["wallpaper", "desktop"], Page::Wallpaper),
@@ -632,7 +646,10 @@ mod tests {
     #[test]
     fn an_everyday_word_finds_its_page() {
         assert_eq!(find("lid", Page::ALL).first(), Some(&Page::SleepAndHibernate));
-        assert_eq!(find("screensaver", Page::ALL).first(), Some(&Page::SleepAndHibernate));
+        // The idle steps are on More sleep settings, so the words for what
+        // they do find it, and not the page above it.
+        assert_eq!(find("screensaver", Page::ALL).first(), Some(&Page::MoreSleepSettings));
+        assert!(!find("timeout", Page::ALL).contains(&Page::SleepAndHibernate));
         assert_eq!(find("dark mode", Page::ALL).first(), Some(&Page::Appearance));
     }
 

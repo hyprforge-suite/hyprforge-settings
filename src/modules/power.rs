@@ -22,10 +22,9 @@ use hyprforge_power::{
     BatteryError, BatteryInfo, BatteryState, InhibitError, InhibitorInfo, PowerProfile,
     ProfileError, WhatSet,
 };
-use hyprforge_ui::theme::{self, spacing, FontScale, BASE_TEXT_SIZE};
+use hyprforge_ui::theme::{self, spacing, FontScale};
 use hyprforge_ui::widgets::{
-    config_line, hero_card, hint_text, meta_text, scaled_text, secondary_button, section_label,
-    toggle, SettingRow, Tint,
+    hint_text, scaled_text, secondary_button, segmented_choice, setting_list, state_line, toggle, SettingRow, Tint,
 };
 use iced::widget::{column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task};
@@ -126,6 +125,7 @@ pub(crate) enum Row {
     KeepAwake,
     KeepScreenOn,
     KeptAwakeBy,
+    PowerMode,
 }
 
 /// How long a revealed row stays outlined.
@@ -243,6 +243,10 @@ enum ProfileDisplayState {
 pub enum Message {
     Refresh,
     Loaded(Loaded),
+    /// A poll's answer, with the generation it was asked in. One asked
+    /// before the last successful mode change is dropped: it describes the
+    /// mode before it.
+    Polled(u64, Loaded),
     /// The keep-awake checkbox. `true` turns keep awake on *plain*,
     /// `false` turns it off. A repeated `true` while the screen is on too
     /// re-asserts plain mode (on is always plain); a repeated `false` is a
@@ -281,11 +285,19 @@ where
     inhibit: InhibitDisplayState,
     battery: BatteryDisplayState,
     profiles: ProfileDisplayState,
-    /// Anything else that went wrong: a toggle that failed, a profile
-    /// switch that was refused. Cleared on the next attempted action, not
-    /// on every refresh, so it doesn't flash away before it's been read —
-    /// same reasoning as `bluetooth::BluetoothModule::error`.
-    error: Option<String>,
+    /// The last power mode change was refused. Cleared on the next attempt,
+    /// not on every refresh, so it doesn't flash away before it's been
+    /// read. The daemon's own words go to the log: the page says one fixed
+    /// sentence, and a failed *read* says nothing at all (it is not a
+    /// refusal, and its row is simply not drawn).
+    mode_refused: bool,
+    /// A power mode change is running; a second press is ignored until it
+    /// answers, as Keep awake's is.
+    mode_busy: bool,
+    /// Bumped by every mode change that worked. A poll carries the number
+    /// it was asked under, so one asked earlier cannot put the old mode
+    /// back for ten seconds (as Displays does for its layout reads).
+    generation: u64,
     /// The same for keep awake, kept apart because it is shown on another
     /// page: a refused power mode must not appear under Keep awake, nor the
     /// other way round.
@@ -332,7 +344,9 @@ where
             inhibit: InhibitDisplayState::Unknown,
             battery: BatteryDisplayState::Unknown,
             profiles: ProfileDisplayState::Unknown,
-            error: None,
+            mode_refused: false,
+            mode_busy: false,
+            generation: 0,
             keep_awake_error: None,
             holders_expanded: false,
             highlight: None,
@@ -363,6 +377,33 @@ where
             held: keep_awake.then(|| hyprforge_power::WhatSet::new([hyprforge_power::What::Sleep])),
             others: Vec::new(),
         };
+    }
+
+    /// Battery and power in one of the states the picture set shows,
+    /// invented: set directly, nothing read.
+    #[cfg(test)]
+    pub(crate) fn render_fixture_battery(&mut self, state: BatteryFixture) {
+        let info = |state, percentage, to_empty: Option<u64>, to_full: Option<u64>| {
+            BatteryDisplayState::Present(BatteryInfo {
+                percentage,
+                state,
+                time_to_empty: to_empty.map(|m| std::time::Duration::from_secs(m * 60)),
+                time_to_full: to_full.map(|m| std::time::Duration::from_secs(m * 60)),
+            })
+        };
+        self.battery = match state {
+            BatteryFixture::OnBattery => info(BatteryState::Discharging, 62, Some(180), None),
+            BatteryFixture::Charging => info(BatteryState::Charging, 40, None, Some(80)),
+            BatteryFixture::HeldAtALimit => info(BatteryState::PendingCharge, 80, None, None),
+            BatteryFixture::NoBattery => BatteryDisplayState::NoBattery,
+            BatteryFixture::ServiceNotRunning => BatteryDisplayState::Unavailable("not running".into()),
+        };
+        self.battery_silent = false;
+        self.profiles = ProfileDisplayState::Ready {
+            available: vec![PowerProfile::PowerSaver, PowerProfile::Balanced, PowerProfile::Performance],
+            active: PowerProfile::Balanced,
+        };
+        self.profiles_silent = false;
     }
 
     /// Keep awake held, as the Sleep and hibernate picture shows it: with
@@ -426,13 +467,14 @@ where
     }
 
     fn refresh_task(&self) -> Task<Message> {
+        let generation = self.generation;
         Task::perform(
             load(
                 Arc::clone(&self.inhibit_backend),
                 Arc::clone(&self.battery_backend),
                 Arc::clone(&self.profiles_backend),
             ),
-            Message::Loaded,
+            move |loaded| Message::Polled(generation, loaded),
         )
     }
 }
@@ -485,13 +527,21 @@ where
         entries
     }
 
+    /// None: the page polls itself, and Ctrl+R still refreshes it. Neither
+    /// of the approved pictures has a button there.
     fn header_actions(&self, _scale: FontScale) -> Option<Element<'_, Message>> {
-        Some(secondary_button("Refresh").on_press(Message::Refresh).into())
+        None
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Refresh => self.refresh_task(),
+            Message::Polled(generation, loaded) => {
+                if generation != self.generation {
+                    return Task::none();
+                }
+                self.update(Message::Loaded(loaded))
+            }
             Message::Loaded(loaded) => {
                 // Each of the three results updates only its own section.
                 // A daemon that failed with something other than
@@ -503,6 +553,9 @@ where
                 // own single daemon.
                 match loaded.inhibit {
                     Ok(i) => {
+                        if self.inhibit_silent {
+                            tracing::debug!("logind answers again");
+                        }
                         self.inhibit_silent = false;
                         // Reads have recovered: a one-off failure must not
                         // stay under the switch it no longer describes.
@@ -514,16 +567,27 @@ where
                         self.inhibit = InhibitDisplayState::Unavailable(e.message)
                     }
                     Err(e) => {
+                        // Said when it stops answering, not on every poll
+                        // that finds it still not answering.
+                        if !self.inhibit_silent {
+                            tracing::warn!(error = %e.message, "logind did not answer");
+                        }
                         self.inhibit_silent = true;
                         self.keep_awake_error = Some(e.message);
                     }
                 }
                 match loaded.battery {
                     Ok(Some(info)) => {
+                        if self.battery_silent {
+                            tracing::debug!("UPower answers again");
+                        }
                         self.battery_silent = false;
                         self.battery = BatteryDisplayState::Present(info)
                     }
                     Ok(None) => {
+                        if self.battery_silent {
+                            tracing::debug!("UPower answers again");
+                        }
                         self.battery_silent = false;
                         self.battery = BatteryDisplayState::NoBattery
                     }
@@ -532,23 +596,33 @@ where
                         self.battery = BatteryDisplayState::Unavailable(e.message)
                     }
                     Err(e) => {
+                        if !self.battery_silent {
+                            tracing::warn!(error = %e.message, "UPower did not answer");
+                        }
                         self.battery_silent = true;
-                        self.error = Some(e.message);
                     }
                 }
                 match loaded.profiles {
                     Ok(p) => {
+                        if self.profiles_silent {
+                            tracing::debug!("power-profiles-daemon answers again");
+                        }
                         self.profiles_silent = false;
                         self.profiles =
                             ProfileDisplayState::Ready { available: p.available, active: p.active }
                     }
                     Err(e) if e.unavailable => {
+                        if !matches!(self.profiles, ProfileDisplayState::Unavailable(_)) {
+                            tracing::debug!(error = %e.message, "power-profiles-daemon is not running");
+                        }
                         self.profiles_silent = false;
                         self.profiles = ProfileDisplayState::Unavailable(e.message)
                     }
                     Err(e) => {
+                        if !self.profiles_silent {
+                            tracing::warn!(error = %e.message, "power-profiles-daemon did not answer");
+                        }
                         self.profiles_silent = true;
-                        self.error = Some(e.message);
                     }
                 }
                 Task::none()
@@ -633,10 +707,14 @@ where
                 let ProfileDisplayState::Ready { available, active } = &self.profiles else {
                     return Task::none();
                 };
-                if !available.contains(&profile) || *active == profile {
+                // While the read failed nothing is selected, and what was
+                // read before is not a reason to refuse a press.
+                let already = !self.profiles_silent && *active == profile;
+                if !available.contains(&profile) || already || self.mode_busy {
                     return Task::none();
                 }
-                self.error = None;
+                self.mode_busy = true;
+                self.mode_refused = false;
                 let backend = Arc::clone(&self.profiles_backend);
                 Task::perform(
                     async move { backend.set_active_profile(profile).await.map_err(LoadError::from) },
@@ -646,33 +724,33 @@ where
             Message::ProfileSet(profile, Ok(())) => {
                 // Reflected immediately rather than waiting on the next
                 // poll — same reasoning as `bluetooth::Message::Connected`.
+                // A poll asked before this is now stale, and is dropped.
+                self.mode_busy = false;
+                self.generation += 1;
+                self.mode_refused = false;
                 if let ProfileDisplayState::Ready { active, .. } = &mut self.profiles {
                     *active = profile;
                 }
                 self.refresh_task()
             }
+            // Nothing changed on the daemon's side, and nothing here moved
+            // either: the control stays where it was.
             Message::ProfileSet(_, Err(e)) => {
-                self.error = Some(e.message);
+                tracing::warn!(error = %e.message, "the power mode change was refused");
+                self.mode_busy = false;
+                self.mode_refused = true;
                 Task::none()
             }
         }
     }
 
     fn view(&self, scale: FontScale) -> Element<'_, Message> {
-        let mut content = column![].spacing(spacing::LG);
-
-        if let Some(msg) = &self.error {
-            content = content.push(scaled_text(msg.clone(), 13.0, scale).color(theme::warning()));
-        }
-
-        // The battery leads, as in the mockup: it is the thing this page
-        // is about for most people who open it.
-        content = content.push(self.battery_section(scale));
-        content = content.push(self.profile_section(scale));
-
-        // Padded like every other page, so its first section sits a
-        // gap below the title the shell draws, not flush against it.
-        iced::widget::container(content).padding(spacing::LG).width(iced::Length::Fill).into()
+        // Padded like every other old-style body, which the shell takes
+        // back with `flush`, so the rows meet the title's edges.
+        iced::widget::container(self.battery_page(scale, std::time::Instant::now()))
+            .padding(spacing::LG)
+            .width(iced::Length::Fill)
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -766,95 +844,150 @@ where
         }
     }
 
-    /// The battery, leading the page — the mockup's hero card.
+    /// Battery and power: how the battery stands as one line, then Power
+    /// mode. Without a battery there is no line; if UPower is not running
+    /// there is one row saying so; a read that failed draws nothing for the
+    /// battery, never what it said before.
     ///
-    /// Tinted by what the battery is doing: the success colour while it
-    /// charges or is full, the warning colour once it is low, and no
-    /// state colour otherwise, because a battery discharging normally is
-    /// not a state worth a colour.
-    fn battery_section(&self, scale: FontScale) -> Element<'_, Message> {
-        match &self.battery {
-            BatteryDisplayState::Unknown => meta_text("Loading…", BASE_TEXT_SIZE, scale).into(),
-            BatteryDisplayState::Unavailable(msg) => {
-                scaled_text(msg.clone(), BASE_TEXT_SIZE, scale).color(theme::warning()).into()
-            }
-            BatteryDisplayState::NoBattery => {
-                meta_text("This machine has no battery.", BASE_TEXT_SIZE, scale).into()
-            }
-            BatteryDisplayState::Present(info) => {
+    /// Power mode acts at once, as it always has: the daemon takes the
+    /// change in a call, there is nothing to stage, and a refusal leaves
+    /// the choice where it was with a hint.
+    ///
+    /// Not drawn, because nothing can fill them yet: the 24-hour chart,
+    /// "Used the most battery", the low-battery switch, the charge limit,
+    /// battery health, game mode.
+    pub(crate) fn battery_page(&self, scale: FontScale, now: std::time::Instant) -> Element<'_, Message> {
+        let mut page = column![].spacing(spacing::LG).width(Length::Fill);
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        match self.battery_head() {
+            BatteryHead::Nothing => {}
+            BatteryHead::NoService => rows.push(SettingRow::new(NO_BATTERY_SERVICE, scale).into()),
+            BatteryHead::Line(info) => {
                 let tint = battery_tint(info.state, info.is_low());
-                let mut detail = battery_state_label(info.state).to_string();
-                if let Some(words) = info.time_remaining_words() {
-                    detail = format!("{detail} \u{b7} {words}");
-                }
+                let fill = match tint {
+                    Tint::Dim => theme::text(),
+                    other => other.iced(),
+                };
                 let mark = hyprforge_ui::glyph::battery(
                     info.percentage as f32 / 100.0,
-                    scale.apply(28.0),
-                    tint.iced(),
-                    tint.iced(),
+                    scale.apply(10.0),
+                    theme::text(),
+                    fill,
                 );
-                hero_card(
-                    tint,
-                    row![
-                        mark,
-                        column![
-                            scaled_text(format!("{}%", info.percentage), 22.0, scale)
-                                .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
-                                .color(theme::text()),
-                            config_line(detail, scale),
-                        ]
-                        .spacing(2.0),
-                    ]
-                    .spacing(spacing::LG)
-                    .align_y(Alignment::Center),
-                )
-                .into()
+                page = page.push(state_line(Some(mark), crate::states::battery_phrase(&info), None, scale));
             }
+        }
+        if let Some(mode) = self.power_mode_row(scale, now) {
+            rows.push(mode);
+        }
+        if !rows.is_empty() {
+            page = page.push(setting_list(rows));
+        }
+        page.into()
+    }
+
+    /// What leads the page, from what UPower last said. A failed read is
+    /// `Nothing`, never what it said before; no battery is `Nothing` too,
+    /// because a desktop's page is its Power mode alone.
+    fn battery_head(&self) -> BatteryHead {
+        match (&self.battery, self.battery_silent) {
+            (_, true) => BatteryHead::Nothing,
+            (BatteryDisplayState::Unavailable(_), _) => BatteryHead::NoService,
+            (BatteryDisplayState::Present(info), _) => BatteryHead::Line(*info),
+            (BatteryDisplayState::Unknown | BatteryDisplayState::NoBattery, _) => BatteryHead::Nothing,
         }
     }
 
-    /// The one section on this screen that writes: picking a profile
-    /// calls `set_active_profile` immediately, so this offers no
-    /// confirmation step of its own — the same one-click convention
-    /// Network's radio toggle and Bluetooth's adapter toggle already use
-    /// for a setting the daemon itself lets you flip straight back.
-    ///
-    /// Three cards side by side, the mockup's profile picker: the active
-    /// one outlined in the accent, because it is the selection.
-    fn profile_section(&self, scale: FontScale) -> Element<'_, Message> {
-        let body: Element<'_, Message> = match &self.profiles {
-            ProfileDisplayState::Unknown => meta_text("Loading…", BASE_TEXT_SIZE, scale).into(),
-            ProfileDisplayState::Unavailable(msg) => {
-                scaled_text(msg.clone(), BASE_TEXT_SIZE, scale).color(theme::warning()).into()
+    /// The power modes the control offers, in the daemon's own order of
+    /// least to most power; none when there is not a choice to make.
+    fn power_modes(&self) -> Vec<PowerProfile> {
+        match &self.profiles {
+            ProfileDisplayState::Ready { available, .. } if available.len() >= 2 => {
+                let mut modes = available.clone();
+                modes.sort();
+                modes
             }
-            ProfileDisplayState::Ready { available, active } => {
-                let mut cards = row![].spacing(spacing::SM);
-                for profile in available {
-                    let selected = profile == active;
-                    cards = cards.push(
-                        iced::widget::button(
-                            column![
-                                scaled_text(profile_label(*profile), 14.0, scale)
-                                    .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
-                                    .color(theme::text()),
-                                hint_text(profile_hint(*profile), scale),
-                            ]
-                            .spacing(2.0),
-                        )
-                        .width(Length::Fill)
-                        .padding(spacing::MD)
-                        .on_press(Message::ProfileSelected(*profile))
-                        .style(move |t: &iced::Theme, status| profile_card_style(t, status, selected)),
-                    );
+            _ => Vec::new(),
+        }
+    }
+
+    /// The power modes on offer, as one three-way choice. Only the modes the
+    /// service has, and not at all when there is one to choose from.
+    fn power_mode_row(&self, scale: FontScale, now: std::time::Instant) -> Option<Element<'_, Message>> {
+        let row = match (&self.profiles, self.profiles_silent) {
+            // Plain words and the plain colour, as the battery row's: a
+            // service that is not running is a state, not a fault.
+            (ProfileDisplayState::Unavailable(_), _) => SettingRow::new(NO_MODE_SERVICE, scale),
+            (ProfileDisplayState::Unknown, _) => return None,
+            (ProfileDisplayState::Ready { active, .. }, silent) => {
+                let options = self.power_modes();
+                if options.is_empty() {
+                    return None;
                 }
-                cards.into()
+                // A choice whose read failed has no selection: showing the
+                // last one would be a value nobody just read.
+                let selected = (!silent).then_some(active);
+                let mut row = SettingRow::new("Power mode", scale).control(segmented_choice(
+                    &options,
+                    selected,
+                    |p| crate::states::profile_name(*p).to_string(),
+                    Message::ProfileSelected,
+                    scale,
+                ));
+                if self.mode_refused {
+                    row = row.hint(hint_text(MODE_REFUSED, scale).color(theme::warning()));
+                }
+                row
             }
         };
-        column![section_label("Power profile", scale), body].spacing(spacing::SM).into()
+        Some(self.outline(Row::PowerMode, row.into(), now))
+    }
+
+    /// Power mode, as the search offers it: while it is drawn, bringing its
+    /// row into view.
+    pub(crate) fn battery_search_entries(&self) -> Vec<SearchEntry<Message>> {
+        let ProfileDisplayState::Ready { active, .. } = &self.profiles else { return Vec::new() };
+        if self.power_modes().is_empty() || self.profiles_silent {
+            return Vec::new();
+        }
+        vec![SearchEntry {
+            label: "Power mode",
+            key: "",
+            value: None,
+            shown: Some(crate::states::profile_name(*active).to_string()),
+            reveal: vec![Message::Highlight(Row::PowerMode)],
+        }]
     }
 }
 
-/// The battery card's colour — see `battery_section`.
+/// The battery states the offscreen render draws.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BatteryFixture {
+    OnBattery,
+    Charging,
+    HeldAtALimit,
+    NoBattery,
+    ServiceNotRunning,
+}
+
+/// What leads Battery and power.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BatteryHead {
+    Nothing,
+    /// UPower is not running: one row, no button to start it — nothing in
+    /// the suite starts a system service from Settings.
+    NoService,
+    Line(BatteryInfo),
+}
+
+const NO_BATTERY_SERVICE: &str = "Battery information isn't available because the power service isn't running";
+const NO_MODE_SERVICE: &str = "Power mode isn't available because its service isn't running";
+const MODE_REFUSED: &str = "Couldn't change the power mode";
+
+/// The mark's fill: the success colour while it charges or is held full,
+/// the warning colour once it is low, and the text colour otherwise — a
+/// battery discharging normally is not a state worth a colour.
 fn battery_tint(state: BatteryState, low: bool) -> Tint {
     match (state, low) {
         (_, true) => Tint::Warning,
@@ -862,59 +995,6 @@ fn battery_tint(state: BatteryState, low: bool) -> Tint {
             Tint::Success
         }
         _ => Tint::Dim,
-    }
-}
-
-/// What each profile does, in a line — what power-profiles-daemon itself
-/// changes, not a promise about refresh rates or blur it does not make.
-fn profile_hint(profile: PowerProfile) -> &'static str {
-    match profile {
-        PowerProfile::PowerSaver => "Slower, for longer on battery",
-        PowerProfile::Balanced => "The usual default",
-        PowerProfile::Performance => "Faster, uses more power",
-    }
-}
-
-/// A profile card: the stripe fill when idle, the accent outline and a
-/// faint accent fill when it is the active profile, and the row step on
-/// hover — never the accent on hover, which would look selected.
-fn profile_card_style(t: &iced::Theme, status: iced::widget::button::Status, selected: bool) -> iced::widget::button::Style {
-    let accent = t.extended_palette().primary.base.color;
-    let hovered = matches!(status, iced::widget::button::Status::Hovered);
-    let background = match (selected, hovered) {
-        (true, _) => iced::Color { a: 0.14, ..accent },
-        (false, true) => hyprforge_ui::theme::surface::row(),
-        (false, false) => hyprforge_ui::theme::row_tint(),
-    };
-    iced::widget::button::Style {
-        background: Some(iced::Background::Color(background)),
-        text_color: theme::text(),
-        border: iced::Border {
-            radius: hyprforge_ui::density::card_radius().into(),
-            width: if selected { 1.5 } else { 0.0 },
-            color: if selected { accent } else { iced::Color::TRANSPARENT },
-        },
-        ..iced::widget::button::Style::default()
-    }
-}
-
-fn profile_label(profile: PowerProfile) -> &'static str {
-    match profile {
-        PowerProfile::PowerSaver => "Power saver",
-        PowerProfile::Balanced => "Balanced",
-        PowerProfile::Performance => "Performance",
-    }
-}
-
-fn battery_state_label(state: BatteryState) -> &'static str {
-    match state {
-        BatteryState::Charging => "Charging",
-        BatteryState::Discharging => "Discharging",
-        BatteryState::Empty => "Empty",
-        BatteryState::FullyCharged => "Fully charged",
-        BatteryState::PendingCharge => "Plugged in, preparing to charge",
-        BatteryState::PendingDischarge => "On battery, finishing up",
-        BatteryState::Unknown => "Unknown",
     }
 }
 
@@ -1273,7 +1353,7 @@ mod tests {
         let err = LoadError::from(InhibitError::Refused("still on".to_string()));
         let task = m.update(Message::KeepAwakeSet(Err(err)));
         assert_eq!(m.keep_awake_error.as_deref(), Some("still on"));
-        assert_eq!(m.error, None, "Battery and power does not show keep awake's trouble");
+        assert!(!m.mode_refused, "Battery and power does not show keep awake's trouble");
         assert_eq!(task.units(), m.refresh_task().units());
         assert!(task.units() > 0, "a refresh is requested");
     }
@@ -1577,6 +1657,204 @@ mod tests {
         assert!(m.highlight.is_none());
     }
 
+    // --- Battery and power ---------------------------------------------------
+
+    fn with_battery(m: &mut TestModule, battery: Result<Option<BatteryInfo>, LoadError>, modes: &[PowerProfile]) {
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Ok(InhibitLoaded { held: None, others: Vec::new() }),
+            battery,
+            profiles: Ok(ProfilesLoaded { available: modes.to_vec(), active: PowerProfile::Balanced }),
+        }));
+    }
+
+    const THREE: [PowerProfile; 3] = [PowerProfile::Performance, PowerProfile::PowerSaver, PowerProfile::Balanced];
+
+    #[test]
+    fn power_mode_is_one_three_way_control_offering_only_the_modes_the_service_has() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(None), &THREE);
+        assert_eq!(
+            m.power_modes(),
+            [PowerProfile::PowerSaver, PowerProfile::Balanced, PowerProfile::Performance],
+            "in order, whatever order the service listed them"
+        );
+        assert!(m.power_mode_row(FontScale::default(), std::time::Instant::now()).is_some());
+        with_battery(&mut m, Ok(None), &[PowerProfile::Balanced, PowerProfile::PowerSaver]);
+        assert_eq!(m.power_modes(), [PowerProfile::PowerSaver, PowerProfile::Balanced], "two offered, two shown");
+        with_battery(&mut m, Ok(None), &[PowerProfile::Balanced]);
+        assert!(m.power_modes().is_empty(), "one mode is not a choice");
+        assert!(m.power_mode_row(FontScale::default(), std::time::Instant::now()).is_none());
+        // A mode the service never offered cannot be sent either.
+        assert_eq!(m.update(Message::ProfileSelected(PowerProfile::Performance)).units(), 0);
+    }
+
+    #[test]
+    fn choosing_a_power_mode_acts_at_once_and_never_raises_the_apply_bar() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(None), &THREE);
+        assert_eq!(m.update(Message::ProfileSelected(PowerProfile::Performance)).units(), 1, "straight to the daemon");
+        assert!(m.pending().is_none());
+    }
+
+    #[test]
+    fn a_refused_power_mode_snaps_back_and_says_so_in_the_warning_colour() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(None), &THREE);
+        let _ = m.update(Message::ProfileSet(
+            PowerProfile::Performance,
+            Err(LoadError::from(ProfileError::Refused("policy denied".to_string()))),
+        ));
+        assert!(m.mode_refused);
+        assert!(matches!(m.profiles, ProfileDisplayState::Ready { active: PowerProfile::Balanced, .. }), "snapped back");
+        assert_eq!(MODE_REFUSED, "Couldn't change the power mode");
+        // The next attempt clears it, and so does one that works.
+        let _ = m.update(Message::ProfileSelected(PowerProfile::Performance));
+        assert!(!m.mode_refused);
+        m.mode_refused = true;
+        let _ = m.update(Message::ProfileSet(PowerProfile::Performance, Ok(())));
+        assert!(!m.mode_refused);
+        // And a battery that would not answer is not a refusal.
+        let slow = std::time::Duration::from_secs(5);
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Ok(InhibitLoaded { held: None, others: Vec::new() }),
+            battery: Err(LoadError::from(BatteryError::TimedOut(slow))),
+            profiles: Ok(ProfilesLoaded { available: THREE.to_vec(), active: PowerProfile::Balanced }),
+        }));
+        assert!(!m.mode_refused, "no hint about changing a mode for a failed read");
+    }
+
+    #[test]
+    fn upower_not_running_leaves_one_row_and_no_start_button() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Err(LoadError::from(BatteryError::Unavailable)), &THREE);
+        assert_eq!(m.battery_head(), BatteryHead::NoService);
+        assert_eq!(
+            NO_BATTERY_SERVICE,
+            "Battery information isn't available because the power service isn't running"
+        );
+        let source = include_str!("power.rs");
+        assert!(!source.contains(concat!("Start the ", "service")), "nothing here starts a system service");
+        let _ = m.view(FontScale::default());
+    }
+
+    #[test]
+    fn a_battery_that_did_not_answer_is_drawn_as_nothing_never_as_what_it_last_said() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(Some(battery_info(BatteryState::Discharging, 62))), &THREE);
+        assert!(matches!(m.battery_head(), BatteryHead::Line(_)));
+        let slow = std::time::Duration::from_secs(5);
+        with_battery(&mut m, Err(LoadError::from(BatteryError::TimedOut(slow))), &THREE);
+        assert_eq!(m.battery_head(), BatteryHead::Nothing, "the old 62% is not said again");
+        // Nor is a power mode: its read failed too, so none is selected.
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Ok(InhibitLoaded { held: None, others: Vec::new() }),
+            battery: Ok(None),
+            profiles: Err(LoadError::from(ProfileError::TimedOut(slow))),
+        }));
+        assert!(m.battery_search_entries().is_empty(), "nothing to find for a mode that was not read");
+        assert!(m.power_mode_row(FontScale::default(), std::time::Instant::now()).is_some(), "the choice stays");
+        // A desktop has no line at all.
+        with_battery(&mut m, Ok(None), &THREE);
+        assert_eq!(m.battery_head(), BatteryHead::Nothing);
+    }
+
+    #[test]
+    fn power_mode_not_running_says_one_plain_phrase_and_nothing_about_a_daemon() {
+        let (mut m, _i, _b, _p) = module();
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Ok(InhibitLoaded { held: None, others: Vec::new() }),
+            battery: Ok(None),
+            profiles: Err(LoadError::from(ProfileError::Unavailable)),
+        }));
+        assert!(matches!(m.profiles, ProfileDisplayState::Unavailable(_)));
+        assert!(m.power_mode_row(FontScale::default(), std::time::Instant::now()).is_some(), "one row");
+        assert_eq!(NO_MODE_SERVICE, "Power mode isn't available because its service isn't running");
+        assert!(!NO_MODE_SERVICE.contains("power-profiles-daemon") && !NO_MODE_SERVICE.contains('`'));
+        assert!(m.battery_search_entries().is_empty(), "nothing to find in a row with no control");
+        // The library's own text, with its command, is not what is drawn.
+        let source = include_str!("power.rs");
+        assert!(!source.contains(concat!("hint_text(msg", ".clone(), scale).color(theme::warning())")));
+    }
+
+    #[test]
+    fn a_second_mode_press_while_one_is_running_sends_nothing() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(None), &THREE);
+        assert_eq!(m.update(Message::ProfileSelected(PowerProfile::Performance)).units(), 1);
+        assert_eq!(m.update(Message::ProfileSelected(PowerProfile::PowerSaver)).units(), 0, "still in flight");
+        let _ = m.update(Message::ProfileSet(PowerProfile::Performance, Ok(())));
+        assert_eq!(m.update(Message::ProfileSelected(PowerProfile::PowerSaver)).units(), 1, "free again");
+        // A refusal frees it too.
+        let _ = m.update(Message::ProfileSet(
+            PowerProfile::PowerSaver,
+            Err(LoadError::from(ProfileError::Refused("no".to_string()))),
+        ));
+        assert_eq!(m.update(Message::ProfileSelected(PowerProfile::Balanced)).units(), 1);
+    }
+
+    #[test]
+    fn a_poll_asked_before_the_last_mode_change_cannot_put_the_old_mode_back() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(None), &THREE);
+        let asked = m.generation;
+        let _ = m.update(Message::ProfileSelected(PowerProfile::Performance));
+        let _ = m.update(Message::ProfileSet(PowerProfile::Performance, Ok(())));
+        // The poll that was already running answers late, with Balanced.
+        let old = Loaded {
+            inhibit: Ok(InhibitLoaded { held: None, others: Vec::new() }),
+            battery: Ok(None),
+            profiles: Ok(ProfilesLoaded { available: THREE.to_vec(), active: PowerProfile::Balanced }),
+        };
+        let _ = m.update(Message::Polled(asked, old.clone()));
+        assert!(matches!(m.profiles, ProfileDisplayState::Ready { active: PowerProfile::Performance, .. }));
+        // One asked after it is believed.
+        let _ = m.update(Message::Polled(m.generation, old));
+        assert!(matches!(m.profiles, ProfileDisplayState::Ready { active: PowerProfile::Balanced, .. }));
+    }
+
+    #[test]
+    fn a_press_goes_through_while_the_read_failed_even_on_the_mode_last_read() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(None), &THREE);
+        let slow = std::time::Duration::from_secs(5);
+        let _ = m.update(Message::Loaded(Loaded {
+            inhibit: Ok(InhibitLoaded { held: None, others: Vec::new() }),
+            battery: Ok(None),
+            profiles: Err(LoadError::from(ProfileError::TimedOut(slow))),
+        }));
+        // Balanced was the last read, and nothing is selected now.
+        assert_eq!(m.update(Message::ProfileSelected(PowerProfile::Balanced)).units(), 1);
+    }
+
+    #[test]
+    fn battery_health_is_absent_until_the_battery_reports_its_capacity() {
+        // `BatteryInfo` carries a percentage and times, no capacity or
+        // cycle count: there is nothing to say, so no row says it.
+        let source = include_str!("power.rs");
+        for word in ["Battery health", "Last 24 hours", "Used the most battery"] {
+            let drawn = format!("SettingRow::new(\"{}{}", &word[..4], &word[4..]);
+            assert!(!source.contains(&drawn), "{word} is drawn before anything can fill it");
+        }
+    }
+
+    #[test]
+    fn the_search_offers_power_mode_while_it_is_drawn_and_reveal_outlines_it() {
+        let (mut m, _i, _b, _p) = module();
+        assert!(m.battery_search_entries().is_empty());
+        with_battery(&mut m, Ok(None), &THREE);
+        let entries = m.battery_search_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "Power mode");
+        assert_eq!(entries[0].shown.as_deref(), Some("Balanced"));
+        for message in entries[0].reveal.clone() {
+            let _ = m.update(message);
+        }
+        assert!(m.is_outlined(Row::PowerMode));
+        assert!(!m.is_outlined(Row::KeepAwake));
+        with_battery(&mut m, Ok(None), &[PowerProfile::Balanced]);
+        assert!(m.battery_search_entries().is_empty(), "no choice, no row to find");
+    }
+
     // --- power profile selection (mock only — never the real daemon) -----
 
     /// Selecting a profile reaches the backend and is reflected
@@ -1658,7 +1936,7 @@ mod tests {
             PowerProfile::Performance,
             Err(LoadError::from(ProfileError::Refused("policy denied".to_string()))),
         ));
-        assert!(m.error.as_ref().is_some_and(|e| e.contains("policy denied")));
+        assert!(m.mode_refused, "the page says so");
         assert!(matches!(
             m.profiles,
             ProfileDisplayState::Ready { active: PowerProfile::Balanced, .. }

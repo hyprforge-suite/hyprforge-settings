@@ -162,8 +162,8 @@ fn result_places(page: Page, is_setting: bool) -> Vec<Place> {
 
 /// Places as a breadcrumb that is only text: a result is opened by its
 /// row, so no crumb in it is a link of its own.
-fn plain_crumbs(places: Vec<Place>) -> Vec<Crumb<Message>> {
-    places.into_iter().map(|p| Crumb { label: p.title().to_string(), on_press: None }).collect()
+fn plain_crumbs(places: Vec<Place>, title: impl Fn(Place) -> String) -> Vec<Crumb<Message>> {
+    places.into_iter().map(|p| Crumb { label: title(p), on_press: None }).collect()
 }
 
 /// A row's mark's box at 100%, in the sidebar.
@@ -579,7 +579,6 @@ async fn focus_self() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Monitors,
-    Power,
     Input,
     DefaultApps,
     Network,
@@ -607,9 +606,8 @@ impl Screen {
     /// Every screen, for tests that walk them. Kept honest by an
     /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
     #[cfg(test)]
-    const ALL: [Screen; 23] = [
+    const ALL: [Screen; 22] = [
         Screen::Monitors,
-        Screen::Power,
         Screen::Input,
         Screen::DefaultApps,
         Screen::Network,
@@ -637,7 +635,6 @@ impl Screen {
     fn host(self) -> Host {
         match self {
             Screen::Monitors => Host::Displays,
-            Screen::Power => Host::Power,
             Screen::Input => Host::Input,
             Screen::DefaultApps => Host::DefaultApps,
             Screen::Network => Host::Network,
@@ -730,6 +727,7 @@ enum Body {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Composed {
     SleepAndHibernate,
+    BatteryAndPower,
 }
 
 impl Body {
@@ -745,7 +743,7 @@ impl Body {
     fn host(self) -> Host {
         match self {
             Body::Old(screen) => screen.host(),
-            Body::Composed(Composed::SleepAndHibernate) => Host::Power,
+            Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => Host::Power,
         }
     }
 }
@@ -761,7 +759,7 @@ fn body(page: Page) -> Body {
         Page::NightLight => Body::Old(Screen::NightLight),
         Page::KeyboardAndMouse => Body::Old(Screen::Input),
         Page::TouchpadGestures => Body::Old(Screen::Gestures),
-        Page::BatteryAndPower => Body::Old(Screen::Power),
+        Page::BatteryAndPower => Body::Composed(Composed::BatteryAndPower),
         Page::SleepAndHibernate => Body::Composed(Composed::SleepAndHibernate),
         Page::MoreSleepSettings => Body::Old(Screen::Idle),
         Page::Appearance => Body::Old(Screen::Appearance),
@@ -1495,6 +1493,13 @@ impl App {
                 .map(tag(Page::SleepAndHibernate)),
         );
         all.extend(
+            self.power
+                .battery_search_entries()
+                .into_iter()
+                .map(|e| e.map(Message::Power))
+                .map(tag(Page::BatteryAndPower)),
+        );
+        all.extend(
             self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Page::Advanced)),
         );
         all.extend(
@@ -1544,13 +1549,13 @@ impl App {
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         for page in results.pages {
             rows.push(
-                LinkRow::new(page.title(), Message::Go(Place::Page(page)), scale)
-                    .hint(breadcrumb_trail(plain_crumbs(result_places(page, false)), scale))
+                LinkRow::new(self.place_title_of(Place::Page(page)), Message::Go(Place::Page(page)), scale)
+                    .hint(breadcrumb_trail(plain_crumbs(result_places(page, false), |p| self.place_title_of(p)), scale))
                     .into(),
             );
         }
         for (page, entry) in results.settings.into_iter().chain(results.keys) {
-            let mut hint: Element<'_, Message> = breadcrumb_trail(plain_crumbs(result_places(page, true)), scale);
+            let mut hint: Element<'_, Message> = breadcrumb_trail(plain_crumbs(result_places(page, true), |p| self.place_title_of(p)), scale);
             // A setting with no config key (Keep awake is logind's, not
             // Hyprland's) has no line to show.
             if names && !entry.key.is_empty() {
@@ -1580,6 +1585,20 @@ impl App {
         (!self.searching()).then(|| self.place.sidebar_selection())
     }
 
+    /// What `place` is called: its own title, except that Battery and power
+    /// is "Power mode" on a machine with no battery — as its row is on Home
+    /// and on the group's page. Every place that names a page goes through
+    /// this: the heading, the crumbs, search results and a result's trail.
+    fn place_title_of(&self, place: Place) -> String {
+        use crate::states::Reading;
+        match place {
+            Place::Page(Page::BatteryAndPower) if matches!(self.power.battery_reading(), Reading::Ready(None)) => {
+                "Power mode".to_string()
+            }
+            place => place.title().to_string(),
+        }
+    }
+
     /// The main window: a sidebar of Home and seven groups, and a pane
     /// holding one place — Home, a group's page, or a page — under its
     /// breadcrumb and title. The pane is one scroll area; the Apply bar is
@@ -1602,10 +1621,10 @@ impl App {
             self.place
                 .crumbs()
                 .into_iter()
-                .map(|above| Crumb { label: above.title().to_string(), on_press: Some(Message::Go(above)) })
+                .map(|above| Crumb { label: self.place_title_of(above), on_press: Some(Message::Go(above)) })
                 .collect()
         };
-        let title = if searching { results_title(&self.search_query) } else { self.place.title().to_string() };
+        let title = if searching { results_title(&self.search_query) } else { self.place_title_of(self.place) };
         let mut title_row = row![page_heading(crumbs, title, scale)].align_y(iced::Alignment::End);
         // Whatever acts on the whole page — Refresh, Scan — ends on the
         // column's right edge, level with the title.
@@ -1816,6 +1835,11 @@ impl App {
                     .collect();
                 rows.extend(links(children));
                 return setting_list(rows).into();
+            }
+            // The state line and Power mode, drawn from the module's own
+            // pieces: no padding of its own to take back.
+            Body::Composed(Composed::BatteryAndPower) => {
+                return self.power.battery_page(scale, std::time::Instant::now()).map(Message::Power);
             }
             Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
         };
@@ -2285,7 +2309,7 @@ mod cli_tests {
             // Compile-time: a new `Screen` variant has to be added to
             // `ALL` and to this match before the suite builds.
             match screen {
-                Screen::Monitors | Screen::Power | Screen::Input | Screen::DefaultApps | Screen::Network
+                Screen::Monitors | Screen::Input | Screen::DefaultApps | Screen::Network
                 | Screen::Bluetooth | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
                 | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
                 | Screen::Gestures | Screen::Permissions | Screen::System | Screen::Appearance
@@ -2295,7 +2319,7 @@ mod cli_tests {
             let times = drawn.iter().filter(|d| **d == screen).count();
             assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
         }
-        assert_eq!(Screen::ALL.len(), 23);
+        assert_eq!(Screen::ALL.len(), 22);
     }
 
     /// Every old screen can be reached from the sidebar in two clicks: a
@@ -2652,6 +2676,66 @@ mod cli_tests {
         });
     }
 
+    /// Battery and power is "Power mode" on a machine with no battery: the
+    /// title, as its row is on Home and the group's page.
+    #[test]
+    fn battery_and_power_is_called_power_mode_without_a_battery() {
+        app_in(|app| {
+            app.place = Place::Page(Page::BatteryAndPower);
+            app.power.render_fixture_battery(modules::power::BatteryFixture::OnBattery);
+            assert_eq!(app.place_title_of(app.place), "Battery and power");
+            app.power.render_fixture_battery(modules::power::BatteryFixture::NoBattery);
+            assert_eq!(app.place_title_of(app.place), "Power mode");
+            app.power.render_fixture_battery(modules::power::BatteryFixture::ServiceNotRunning);
+            assert_eq!(app.place_title_of(app.place), "Battery and power", "not running is not 'no battery'");
+            app.place = Place::Page(Page::Network);
+            assert_eq!(app.place_title_of(app.place), "Network");
+            for state in [
+                modules::power::BatteryFixture::OnBattery,
+                modules::power::BatteryFixture::Charging,
+                modules::power::BatteryFixture::HeldAtALimit,
+                modules::power::BatteryFixture::NoBattery,
+                modules::power::BatteryFixture::ServiceNotRunning,
+            ] {
+                app.power.render_fixture_battery(state);
+                app.place = Place::Page(Page::BatteryAndPower);
+                assert!(app.header_actions(FontScale::default()).is_none(), "no button over the page");
+                let _ = app.settings_view();
+            }
+        });
+    }
+
+    /// A page that is called something else on this machine is called that
+    /// everywhere it is named: the results and their trails too, not just
+    /// the heading, Home and the group's page.
+    #[test]
+    fn power_mode_is_the_name_in_search_results_and_their_trails_too() {
+        app_in(|app| {
+            let trail = |app: &App, setting: bool| {
+                plain_crumbs(result_places(Page::BatteryAndPower, setting), |p| app.place_title_of(p))
+                    .into_iter()
+                    .map(|c| c.label)
+                    .collect::<Vec<_>>()
+            };
+            app.power.render_fixture_battery(modules::power::BatteryFixture::OnBattery);
+            assert_eq!(trail(app, true), ["Power", "Battery and power"]);
+            app.power.render_fixture_battery(modules::power::BatteryFixture::NoBattery);
+            assert_eq!(trail(app, true), ["Power", "Power mode"], "a setting's trail");
+            assert_eq!(trail(app, false), ["Power"]);
+            assert_eq!(app.place_title_of(Place::Page(Page::BatteryAndPower)), "Power mode", "a result's own row");
+            let _ = app.update(Message::SearchChanged("power mode".into()));
+            let _ = app.results_view(FontScale::default());
+        });
+    }
+
+    /// Nothing links from Battery and power until three rows would be on
+    /// it; a link to a page of two is a detour.
+    #[test]
+    fn there_is_no_more_power_settings_row_while_fewer_than_three_rows_would_be_on_it() {
+        assert!(Page::BatteryAndPower.children().is_empty());
+        app_in(|app| assert!(app.foot_links(Page::BatteryAndPower).is_empty()));
+    }
+
     /// The Sleep page links its sub-page from the foot of its own list, and
     /// a draft on the sub-page is followed to by the dot.
     #[test]
@@ -2742,7 +2826,7 @@ mod search_tests {
 
     #[test]
     fn a_result_names_its_place_as_a_breadcrumb() {
-        let titles = |places: Vec<Place>| plain_crumbs(places).into_iter().map(|c| c.label).collect::<Vec<_>>();
+        let titles = |places: Vec<Place>| plain_crumbs(places, |p| p.title().to_string()).into_iter().map(|c| c.label).collect::<Vec<_>>();
         // A setting on a sub-page: the group, the page above, then the page.
         assert_eq!(
             titles(result_places(Page::NightLight, true)),
@@ -2751,7 +2835,7 @@ mod search_tests {
         // A page is named by what it sits under.
         assert_eq!(titles(result_places(Page::SleepAndHibernate, false)), ["Power"]);
         // And none of it is a link: the row is what opens.
-        assert!(plain_crumbs(result_places(Page::NightLight, true)).iter().all(|c| c.on_press.is_none()));
+        assert!(plain_crumbs(result_places(Page::NightLight, true), |p| p.title().to_string()).iter().all(|c| c.on_press.is_none()));
     }
 
     #[test]
@@ -3383,6 +3467,25 @@ mod render {
             app.place = Place::Home;
             draw(&app, &shots, "home-kept-awake", 1280.0, 800.0, 1.6);
             draw(&app, &shots, "home-kept-awake-mock", 1100.0, 760.0, 1.0);
+            // Battery and power in each state the pictures cover: charging,
+            // held at a charge limit, no battery (titled Power mode), and
+            // UPower not running. On battery is the page's own render.
+            {
+                use modules::power::BatteryFixture::*;
+                app.place = Place::Page(Page::BatteryAndPower);
+                for (name, state) in [
+                    ("on-battery", OnBattery),
+                    ("charging", Charging),
+                    ("held-at-a-limit", HeldAtALimit),
+                    ("no-battery", NoBattery),
+                    ("service-not-running", ServiceNotRunning),
+                ] {
+                    app.power.render_fixture_battery(state);
+                    draw(&app, &shots, &format!("page-battery-and-power-{name}"), 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("page-battery-and-power-{name}-mock"), 1100.0, 760.0, 1.0);
+                }
+                app.power.render_fixture(false);
+            }
             // Sleep and hibernate with Keep awake on, the screen switch under
             // it, and Steam also holding the machine up, then the same with
             // the screen on too and four programs (three named, the rest

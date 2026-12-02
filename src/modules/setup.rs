@@ -156,7 +156,7 @@ pub struct Reloads {
     pub window_rules: bool,
     /// `mimeapps.list` — the Default apps page re-reads the database.
     pub default_apps: bool,
-    /// `idle.toml` — the idle lock's `lock_cmd`.
+    /// `idle.toml` — every `idle-` item.
     pub idle: bool,
     /// `system.toml` — lock restore's `misc:allow_session_lock_restore`.
     pub system: bool,
@@ -178,7 +178,11 @@ impl Reloads {
                 id if id.starts_with("bind-") => r.shortcuts = true,
                 "notif-blur" | "polkit-blur" => r.window_rules = true,
                 id if id.starts_with("default-") => r.default_apps = true,
-                "idle-lock" | "idle-dispatch" => r.idle = true,
+                // By prefix: every `idle-` item rewrites `idle.toml`, which
+                // the Idle page holds a copy of — a list here would let a
+                // new one be missed and the open page save its stale copy
+                // back over it.
+                id if id.starts_with("idle-") => r.idle = true,
                 "lock-restore" => r.system = true,
                 "gtk-portal" => r.session = true,
                 _ => {}
@@ -209,7 +213,8 @@ fn group(item: &Item) -> &'static str {
         "wiring" => "Hyprland wiring",
         id if id.starts_with("service-") => "Background services",
         id if id.starts_with("bind-") => "Shortcuts",
-        "idle-lock" | "idle-dispatch" | "lock-restore" | "notif-blur" | "polkit-blur" => "Lock & notifications",
+        id if id.starts_with("idle-") => "Lock & notifications",
+        "lock-restore" | "notif-blur" | "polkit-blur" => "Lock & notifications",
         _ => "Default apps & dialogs",
     }
 }
@@ -795,6 +800,19 @@ mod tests {
             seen,
             ["Hyprland wiring", "Background services", "Shortcuts", "Lock & notifications", "Default apps & dialogs", "Optional"]
         );
+    }
+
+    /// Every Set up item that rewrites the idle settings reloads the Idle
+    /// page and sits with the other idle steps. Iterates the library's own
+    /// items, so a new `idle-` one cannot be missed.
+    #[test]
+    fn every_idle_item_reloads_the_idle_page_and_is_grouped_with_the_idle_steps() {
+        let idle: Vec<&Item> = ITEMS.iter().filter(|i| i.id.starts_with("idle-")).collect();
+        assert!(idle.len() >= 4, "{:?}", idle.iter().map(|i| i.id).collect::<Vec<_>>());
+        for item in idle {
+            assert!(Reloads::after(&[item.id]).idle, "{} does not reload the Idle page", item.id);
+            assert_eq!(group(item), "Lock & notifications", "{}", item.id);
+        }
     }
 
     /// Each file a page keeps a copy of is named by the items that write

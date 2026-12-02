@@ -371,10 +371,10 @@ impl DesktopModule {
     /// every save on this page — the same rule `new` applies, never a
     /// silent "nothing configured".
     pub fn reload_idle(&mut self) {
+        let before = std::mem::take(&mut self.idle);
         match hyprforge_ecosystem::storage::load(&idle_toml()) {
             Ok(idle) => self.idle = idle,
             Err(e) => {
-                self.idle = idle::Settings::default();
                 let note = e.to_string();
                 self.store_unreadable = Some(match self.store_unreadable.take() {
                     Some(others) => format!("{others}; {note}"),
@@ -382,6 +382,21 @@ impl DesktopModule {
                 });
             }
         }
+        // Drafts are keyed by row, and a Set up step can remove or restore
+        // a row (`idle-absent-light`): a draft typed against one step
+        // would otherwise be shown against, and committed to, whichever
+        // step moved into its row. Kept only where the same step is still
+        // in the same place.
+        let now = &self.idle;
+        self.drafts.retain(|(index, field), _| {
+            field.tab() != Tab::Idle
+                || match (before.listeners.get(*index), now.listeners.get(*index)) {
+                    (Some(a), Some(b)) => {
+                        a.timeout == b.timeout && a.on_timeout == b.on_timeout && a.on_resume == b.on_resume
+                    }
+                    _ => false,
+                }
+        });
     }
 
     fn draft(&self, index: usize, field: Field, current: impl std::fmt::Display) -> String {
@@ -2578,6 +2593,34 @@ listener {
             let _ = m.update(Message::ListenerChanged(0, Field::OnTimeout, command.into()));
             let _ = m.update(Message::Commit);
             assert_eq!(m.idle.listeners[0].on_timeout, command);
+        });
+    }
+
+    /// A Set up step that removes a row moves the rows after it up, so a
+    /// half-typed value must not follow the index onto another step.
+    #[test]
+    fn a_draft_does_not_land_on_the_step_that_moved_into_its_row_when_the_page_reloads() {
+        with_temp_config(|m| {
+            let step = |timeout: u32, command: &str| idle::Listener {
+                timeout,
+                on_timeout: command.into(),
+                ..Default::default()
+            };
+            let all = vec![step(100, "a"), step(150, "b"), step(200, "c"), step(300, "d")];
+            hyprforge_ecosystem::storage::save(&idle_toml(), &idle::Settings { listeners: all.clone(), ..Default::default() })
+                .unwrap();
+            m.reload_idle();
+            // Typed on row 2 ("c") and not applied; row 0 too, which will not move.
+            m.drafts.insert((2, Field::OnTimeout), "typed for c".into());
+            m.drafts.insert((0, Field::OnTimeout), "typed for a".into());
+
+            // Set up removes row 1, so "d" is now row 2.
+            let after = vec![all[0].clone(), all[2].clone(), all[3].clone()];
+            hyprforge_ecosystem::storage::save(&idle_toml(), &idle::Settings { listeners: after, ..Default::default() })
+                .unwrap();
+            m.reload_idle();
+            assert!(!m.drafts.contains_key(&(2, Field::OnTimeout)), "it would be written to \"d\"");
+            assert_eq!(m.drafts.get(&(0, Field::OnTimeout)).map(String::as_str), Some("typed for a"));
         });
     }
 

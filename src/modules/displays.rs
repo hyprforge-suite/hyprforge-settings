@@ -5,7 +5,7 @@ use std::time::Duration;
 use hyprforge_core::lua_setup::{self, HyprConfig, Placement, SetupPlan};
 use hyprforge_ui::theme::{spacing, FontScale, BASE_TEXT_SIZE};
 use hyprforge_ui::widgets::{
-    config_line, confirm_dialog, danger_button, divider, dropdown_menu_style, dropdown_style,
+    config_line, confirm_dialog, danger_button, divider, dropdown, dropdown_saying, text_field,
     meta_text, primary_button, row_field, scaled_text, secondary_button, section,
     segmented_choice, setting_list, setting_row, stepped_slider,
 };
@@ -22,7 +22,8 @@ const MONITORS_PLACEMENT: Placement = Placement::BeforeUserRequires;
 fn monitors_require_line() -> String {
     lua_setup::require_line("monitors")
 }
-use iced::widget::{checkbox, column, container, row, scrollable, text_input};
+use hyprforge_ui::density::ControlWidth;
+use iced::widget::{checkbox, column, container, row, scrollable};
 use iced::{Element, Length, Subscription, Task};
 use serde::Deserialize;
 
@@ -194,6 +195,9 @@ impl PartialEq for ScaleChoice {
 
 impl Eq for ScaleChoice {}
 
+/// The most refresh rates shown side by side before they become a list.
+const MAX_REFRESH_SEGMENTS: usize = 4;
+
 /// The scale dropdown's contents for a `width`x`height` head, and which
 /// entry is selected, given the draft field's percentage.
 ///
@@ -208,13 +212,6 @@ impl Eq for ScaleChoice {}
 /// An achievable off-preset scale is still offered, so an existing 160%
 /// profile stays representable rather than being dropped to the nearest
 /// preset and silently rescaling a working setup.
-/// How wide a Displays dropdown is: wide enough for "2560 × 1600
-/// (recommended)", and one width for all of them so the rows line up.
-const CONTROL_WIDTH: f32 = 280.0;
-
-/// The most refresh rates shown side by side before they become a list.
-const MAX_REFRESH_SEGMENTS: usize = 4;
-
 fn scale_choices(width: i32, height: i32, field_scale: &str) -> (Vec<ScaleChoice>, Option<f64>) {
     let current = field_scale
         .trim()
@@ -786,6 +783,51 @@ impl ImportSummary {
 }
 
 impl DisplaysModule {
+    /// What the offscreen render shows of the layout editor: a desk with
+    /// an external monitor and a built-in panel, the built-in one
+    /// selected, Advanced open. `with_modes` false is the daemon not
+    /// listing the panel's modes, which draws the custom-resolution
+    /// fields. Invented; the messages go straight to `update` and the
+    /// tasks they return are dropped, so nothing asks displayd.
+    #[cfg(test)]
+    pub(crate) fn render_fixture(&mut self, with_modes: bool) {
+        let head = |make: &str, model: &str, hint: &str, x: i32, w: i32, h: i32, mhz: i32, scale: f64| {
+            serde_json::json!({
+                "make": make, "model": model, "serial": "0", "connector_hint": hint,
+                "x": x, "y": 0, "width": w, "height": h, "refresh_mhz": mhz,
+                "scale": scale, "transform": "normal", "enabled": true,
+            })
+        };
+        let detail: ProfileDetail = serde_json::from_value(serde_json::json!({
+            "id": "fixture",
+            "name": "Home desk",
+            "extra_output_policy": "extend_right",
+            "head_swaps": [],
+            "head": [
+                head("Dell Inc.", "Dell U2723QE", "DP-2", 0, 2560, 1440, 59951, 1.0),
+                head("BOE", "Built-in", "eDP-1", 2560, 2560, 1600, 165000, 1.6),
+            ],
+        }))
+        .expect("the fixture is a profile");
+        self.connected = true;
+        self.profiles = vec![ProfileInfo {
+            id: "fixture".into(),
+            name: "Home desk".into(),
+            head_count: 2,
+            last_used: "today".into(),
+        }];
+        self.current_profile_id = Some("fixture".into());
+        let _ = self.update(Message::LayoutLoaded(Ok(detail)));
+        let _ = self.update(Message::SelectHead("eDP-1".into()));
+        if with_modes {
+            let _ = self.update(Message::ModesLoaded(
+                "eDP-1".into(),
+                vec![(2560, 1600, 165000, true), (2560, 1600, 60000, false), (1920, 1200, 60000, false)],
+            ));
+        }
+        self.show_advanced = true;
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         // Through the shared bootstrap, like every other module that
         // owns a require line. This was a hand-copy of it, and the copy
@@ -1796,10 +1838,9 @@ impl SettingsModule for DisplaysModule {
                 let is_current = Some(&p.id) == self.current_profile_id.as_ref();
                 let row_el: Element<'_, Message> = match &self.renaming {
                     Some((id, draft)) if id == &p.id => row![
-                        text_input("Profile name", draft)
+                        text_field("Profile name", draft, ControlWidth::L, scale)
                             .on_input(Message::RenameInput)
-                            .on_submit(Message::RenameSubmit)
-                            .width(Length::Fill),
+                            .on_submit(Message::RenameSubmit),
                         primary_button("Save").on_press(Message::RenameSubmit),
                         secondary_button("Cancel").on_press(Message::RenameCancelled),
                     ]
@@ -1991,7 +2032,6 @@ impl DisplaysModule {
             .into(),
             None => meta_text("No monitor selected.", 13.0, scale).into(),
         };
-        let fixed = |w: f32| Length::Fixed(scale.apply(w));
 
         let properties: Element<'_, Message> = if editor.selected_head().is_some() {
             // The stored mode is always offered, even when the live mode
@@ -2072,13 +2112,9 @@ impl DisplaysModule {
                     rows.len(),
                     "Monitor",
                     None,
-                    iced::widget::pick_list(choices, selected_choice, |c: HeadChoice| {
+                    dropdown_saying(choices, selected_choice, "Select a monitor", |c: HeadChoice| {
                         Message::SelectHead(c.hint)
-                    })
-                    .placeholder("Select a monitor")
-                    .style(dropdown_style)
-                    .menu_style(dropdown_menu_style)
-                    .width(fixed(CONTROL_WIDTH)),
+                    }, ControlWidth::M, scale),
                     scale,
                 ));
             }
@@ -2119,11 +2155,14 @@ impl DisplaysModule {
                 rows.len(),
                 "Resolution",
                 None,
-                iced::widget::pick_list(resolutions, selected_resolution, Message::ResolutionSelected)
-                    .placeholder("Select a resolution")
-                    .style(dropdown_style)
-                    .menu_style(dropdown_menu_style)
-                    .width(fixed(CONTROL_WIDTH)),
+                dropdown_saying(
+                    resolutions,
+                    selected_resolution,
+                    "Select a resolution",
+                    Message::ResolutionSelected,
+                    ControlWidth::M,
+                    scale,
+                ),
                 scale,
             ));
 
@@ -2138,12 +2177,14 @@ impl DisplaysModule {
                     scale,
                 )
             } else {
-                iced::widget::pick_list(refresh_rates, selected_refresh, Message::RefreshSelected)
-                    .placeholder("Select a refresh rate")
-                    .style(dropdown_style)
-                    .menu_style(dropdown_menu_style)
-                    .width(fixed(CONTROL_WIDTH))
-                    .into()
+                dropdown_saying(
+                    refresh_rates,
+                    selected_refresh,
+                    "Select a refresh rate",
+                    Message::RefreshSelected,
+                    ControlWidth::M,
+                    scale,
+                )
             };
             rows.push(setting_row(rows.len(), "Refresh rate", None, refresh, scale));
 
@@ -2151,14 +2192,13 @@ impl DisplaysModule {
                 rows.len(),
                 "Orientation",
                 None,
-                iced::widget::pick_list(
+                dropdown(
                     TRANSFORM_LABELS.to_vec(),
                     Some(editor.field_transform.as_str()),
                     |label: &str| Message::FieldTransform(label.to_string()),
-                )
-                .style(dropdown_style)
-                .menu_style(dropdown_menu_style)
-                .width(fixed(CONTROL_WIDTH)),
+                    ControlWidth::M,
+                    scale,
+                ),
                 scale,
             ));
 
@@ -2176,10 +2216,8 @@ impl DisplaysModule {
             .map(|h| h.connector_hint.clone())
             .collect();
         let swap_row = row![
-            iced::widget::pick_list(swap_hints.clone(), editor.swap_a.clone(), Message::SwapSelectA)
-                .placeholder("Head A"),
-            iced::widget::pick_list(swap_hints, editor.swap_b.clone(), Message::SwapSelectB)
-                .placeholder("Head B"),
+            dropdown_saying(swap_hints.clone(), editor.swap_a.clone(), "Head A", Message::SwapSelectA, ControlWidth::M, scale),
+            dropdown_saying(swap_hints, editor.swap_b.clone(), "Head B", Message::SwapSelectB, ControlWidth::M, scale),
             {
                 let ready = matches!(
                     (&editor.swap_a, &editor.swap_b),
@@ -2249,15 +2287,15 @@ impl DisplaysModule {
                         ),
                         row_field(
                             "Width (px)",
-                            text_input("1920", &editor.field_width).on_input(Message::FieldWidth),
+                            text_field("1920", &editor.field_width, ControlWidth::S, scale).on_input(Message::FieldWidth),
                         ),
                         row_field(
                             "Height (px)",
-                            text_input("1080", &editor.field_height).on_input(Message::FieldHeight),
+                            text_field("1080", &editor.field_height, ControlWidth::S, scale).on_input(Message::FieldHeight),
                         ),
                         row_field(
                             "Refresh rate (Hz)",
-                            text_input("60", &editor.field_refresh).on_input(Message::FieldRefresh),
+                            text_field("60", &editor.field_refresh, ControlWidth::S, scale).on_input(Message::FieldRefresh),
                         ),
                     ]
                     .spacing(spacing::SM),
@@ -2278,8 +2316,8 @@ impl DisplaysModule {
                     scale,
                     column![
                         meta_text(hint, 12.0, scale),
-                        row_field("X", text_input("0", &editor.field_x).on_input(Message::FieldX)),
-                        row_field("Y", text_input("0", &editor.field_y).on_input(Message::FieldY)),
+                        row_field("X", text_field("0", &editor.field_x, ControlWidth::S, scale).on_input(Message::FieldX)),
+                        row_field("Y", text_field("0", &editor.field_y, ControlWidth::S, scale).on_input(Message::FieldY)),
                     ]
                     .spacing(spacing::SM),
                 ));

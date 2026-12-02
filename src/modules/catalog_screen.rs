@@ -21,7 +21,7 @@
 use hyprforge_core::lua_setup;
 use hyprforge_ui::theme::{spacing, FontScale};
 use hyprforge_ui::widgets::{
-    meta_text, primary_button, scaled_text, secondary_button, section,
+    meta_text, primary_button, scaled_text, secondary_button, section, text_field,
 };
 use super::setting_rows::{self, DynChoice, RowContext};
 use crate::modules::setup_notice::setup_notice;
@@ -34,7 +34,8 @@ use std::path::{Path, PathBuf};
 use hyprforge_core::hlconfig::import::{Discovered, Live};
 use hyprforge_core::hlconfig::{Invalid, Settings, Value};
 use hyprforge_core::lua_setup::{HyprConfig, SetupPlan};
-use iced::widget::{checkbox, column, container, row, text_input};
+use hyprforge_ui::density::ControlWidth;
+use iced::widget::{checkbox, column, container, row};
 use iced::{Element, Length, Task};
 use std::collections::BTreeMap;
 
@@ -627,10 +628,8 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
         }
 
         content = content.push(
-            text_input("Filter settings…", &self.filter)
-                .on_input(Message::FilterChanged)
-                .padding(spacing::SM)
-                .style(hyprforge_ui::widgets::inset_input_style),
+            text_field("Filter settings…", &self.filter, ControlWidth::L, scale)
+                .on_input(Message::FilterChanged),
         );
 
         let mut any_row = false;

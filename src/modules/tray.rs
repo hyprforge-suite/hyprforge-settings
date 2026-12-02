@@ -24,11 +24,11 @@ use crate::module::SettingsModule;
 use hyprforge_tray::{MenuMode, Prefs};
 use hyprforge_ui::theme::{self, spacing, FontScale};
 use hyprforge_ui::widgets::{
-    config_line, hint_text, scaled_text, section_label, segmented_choice, setting_list, setting_row,
-    slider_style, toggle,
+    hint_text, scaled_text, section_label, segmented_choice, setting_list, setting_row,
+    toggle, value_slider,
 };
-use iced::widget::{column, slider};
-use iced::{Alignment, Element, Length, Task};
+use iced::widget::column;
+use iced::{Element, Task};
 
 /// The slider's own range for [`Prefs::menu_y_offset`].
 ///
@@ -290,16 +290,15 @@ impl TrayModule {
                     )
                     .into(),
                 ),
-                iced::widget::row![
-                    slider(OFFSET_RANGE, self.offset_draft, Message::OffsetChanged)
-                        .on_release(Message::OffsetReleased)
-                        .style(slider_style)
-                        .width(Length::Fixed(scale.apply(150.0))),
-                    config_line(format!("{} px", self.offset_draft), scale)
-                        .color(theme::text()),
-                ]
-                .spacing(spacing::SM)
-                .align_y(Alignment::Center),
+                value_slider(
+                    *OFFSET_RANGE.start() as f32..=*OFFSET_RANGE.end() as f32,
+                    self.offset_draft as f32,
+                    1.0,
+                    |v| Message::OffsetChanged(v.round() as i32),
+                    Some(Message::OffsetReleased),
+                    format!("{} px", self.offset_draft),
+                    scale,
+                ),
                 scale,
             ),
             Err(_) => unavailable_row(scale),

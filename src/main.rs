@@ -255,6 +255,9 @@ fn main() -> iced::Result {
     // depends on the other — the app they are both part of does the
     // introduction.
     hyprforge_ui::theme::init(hyprforge_appearance::look::resolve());
+    // The density too, before iced builds anything. `App::new` says it
+    // again for the paths that never reach here; the first call wins.
+    density::init(density::Density::Comfortable);
     // And bring the lock screen's and the greeter's copies of it up to date,
     // off the thread that is about to draw: it may scale a wallpaper. See
     // `look::republish_if_stale`.
@@ -840,6 +843,13 @@ struct App {
 
 impl App {
     fn new() -> (Self, Task<Message>) {
+        // Settings draws at the generous sizes. Chosen here, the first
+        // thing `new` does, rather than only in `main`, so a test or the
+        // offscreen render that builds an `App` gets the same density a
+        // window does: there is no other way for them to ask for it.
+        // `init` keeps the first choice, so a second `App::new` is
+        // harmless.
+        density::init(density::Density::Comfortable);
         let (displays, displays_task) = DisplaysModule::new();
         let (window_rules, window_rules_task) = WindowRulesModule::new();
         let (shortcuts, shortcuts_task) = ShortcutsModule::new();
@@ -2069,6 +2079,19 @@ mod palette_tests {
         });
     }
 
+    /// `App::new` is where Settings chooses Comfortable, so a window and
+    /// the offscreen render, which both build their `App` there, draw at
+    /// the same sizes. A Compact `App` would draw the old sizes without
+    /// any test noticing: the render also asserts it, and any other test
+    /// that draws must build its `App` the same way.
+    #[test]
+    fn settings_draws_comfortable_from_its_first_frame() {
+        crate::modules::with_temp_env(|_dir| {
+            let (_app, _) = App::new();
+            assert_eq!(density::active(), density::Density::Comfortable);
+        });
+    }
+
     #[test]
     fn enter_takes_the_row_the_palette_highlights() {
         let with_page = Palette {
@@ -2159,6 +2182,39 @@ mod render {
         }
     }
 
+    /// One screen of `app`, drawn offscreen through the software renderer at
+    /// `size` logical pixels and `scale`, to `$SHOTS/settings-<name>.png`.
+    fn draw(app: &App, shots: &str, name: &str, w: f32, h: f32, scale: f32) {
+        let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
+        let theme = hyprforge_ui::theme::active();
+        let font = iced::Font::with_name(Box::leak(theme.font.clone().into_boxed_str()));
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(font, iced::Pixels(theme.font_size)));
+        let size = Size::new(w, h);
+        let mut ui = UserInterface::build(app.settings_view(), size, Cache::default(), &mut renderer);
+        // One redraw event before drawing, as a window always has:
+        // a button learns its status from that event and draws as
+        // *disabled* until it has seen one, so every button in a
+        // render was faded — enabled or not.
+        let _ = ui.update(
+            &[iced::Event::Window(window::Event::RedrawRequested(std::time::Instant::now()))],
+            iced::mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced_runtime::core::clipboard::Null,
+            &mut Vec::new(),
+        );
+        ui.draw(&mut renderer, &app.theme(window::Id::unique()), &Style { text_color: Color::WHITE }, iced::mouse::Cursor::Unavailable);
+        let iced::Renderer::Secondary(mut skia) = renderer else { unreachable!() };
+        let mut pixmap = tiny_skia::Pixmap::new(pw, ph).unwrap();
+        let mut mask = tiny_skia::Mask::new(pw, ph).unwrap();
+        skia.draw(&mut pixmap.as_mut(), &mut mask, &iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), scale), &[Rectangle::with_size(size)], Color::BLACK);
+        // Drawn text borrows from the tree: only now may it go.
+        drop(ui);
+        for px in pixmap.data_mut().chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        pixmap.save_png(std::path::Path::new(shots).join(format!("settings-{name}.png"))).unwrap();
+    }
+
     #[test]
     #[ignore = "manual: draws every screen to $SHOTS; a tool, never run automatically"]
     fn render_every_screen() {
@@ -2176,6 +2232,9 @@ mod render {
             copy_dir(&home.join(".config/dconf"), &dir.join("dconf"));
             hyprforge_ui::theme::init(hyprforge_appearance::look::resolve());
             let (mut app, _) = App::new();
+            // The render is only of any use if it draws what a window
+            // draws: Compact here would silently show the old sizes.
+            assert_eq!(density::active(), density::Density::Comfortable, "the render drew at Compact");
             // App shortcuts asks the installed apps in a task, which a
             // render does not run; asked here instead, the same way.
             let _ = app.app_keys.update(modules::app_keys::Message::Loaded(modules::app_keys::ask_installed()));
@@ -2204,36 +2263,73 @@ mod render {
                 // they were last told — every one of Desktop's pages
                 // rendered as Wallpaper.
                 app.open_tabs();
-                let (w, h, scale) = (1280.0f32, 800.0f32, 1.6f32);
-                let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
-                let theme = hyprforge_ui::theme::active();
-                let font = iced::Font::with_name(Box::leak(theme.font.clone().into_boxed_str()));
-                let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(font, iced::Pixels(theme.font_size)));
-                let size = Size::new(w, h);
-                let mut ui = UserInterface::build(app.settings_view(), size, Cache::default(), &mut renderer);
-                // One redraw event before drawing, as a window always has:
-                // a button learns its status from that event and draws as
-                // *disabled* until it has seen one, so every button in a
-                // render was faded — enabled or not.
-                let _ = ui.update(
-                    &[iced::Event::Window(window::Event::RedrawRequested(std::time::Instant::now()))],
-                    iced::mouse::Cursor::Unavailable,
-                    &mut renderer,
-                    &mut iced_runtime::core::clipboard::Null,
-                    &mut Vec::new(),
-                );
-                ui.draw(&mut renderer, &app.theme(window::Id::unique()), &Style { text_color: Color::WHITE }, iced::mouse::Cursor::Unavailable);
-                let iced::Renderer::Secondary(mut skia) = renderer else { unreachable!() };
-                let mut pixmap = tiny_skia::Pixmap::new(pw, ph).unwrap();
-                let mut mask = tiny_skia::Mask::new(pw, ph).unwrap();
-                skia.draw(&mut pixmap.as_mut(), &mut mask, &iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), scale), &[Rectangle::with_size(size)], Color::BLACK);
-                // Drawn text borrows from the tree: only now may it go.
-                drop(ui);
-                for px in pixmap.data_mut().chunks_exact_mut(4) {
-                    px.swap(0, 2);
+                // The one screen that shows a path from this machine's
+                // config: its picture is of an invented home instead.
+                if screen == Screen::Wallpaper {
+                    app.desktop.render_fixture_wallpaper();
                 }
                 let name = format!("{screen:?}{}", if collapsed { "-collapsed" } else { "" }).to_lowercase();
-                pixmap.save_png(std::path::Path::new(&shots).join(format!("settings-{name}.png"))).unwrap();
+                draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
+            }
+
+            // The editors and forms the screens above do not open, filled
+            // with invented data (voldemort, Home-5G, a Dell U2723QE) fed
+            // through each module's own `update`, never a service: the
+            // pictures that show whether the controls swept in S1/S2 are one
+            // height and one set of widths. Each is its own `App`, so one
+            // fixture cannot leak into the next.
+            let editor = |screen: Screen, name: &str, size: (f32, f32), set: &dyn Fn(&mut App)| {
+                let (mut app, _) = App::new();
+                app.screen = screen;
+                app.open_tabs();
+                set(&mut app);
+                draw(&app, &shots, name, size.0, size.1, 1.6);
+            };
+            // Tall, so a page that scrolls in a window is in the picture
+            // from top to bottom. The least width the window is allowed
+            // (`main_window_settings`) is the other thing worth drawing.
+            let normal = (1280.0, 1800.0);
+            let tall = (1280.0, 4600.0);
+            let smallest = (760.0, 4600.0);
+            editor(Screen::Monitors, "monitors-editor", normal, &|a| a.displays.render_fixture(true));
+            editor(Screen::Monitors, "monitors-editor-no-modes", normal, &|a| a.displays.render_fixture(false));
+            editor(Screen::WindowRules, "windowrules-editor", tall, &|a| a.window_rules.render_fixture_editor());
+            editor(Screen::WindowRules, "windowrules-editor-smallest", smallest, &|a| a.window_rules.render_fixture_editor());
+            editor(Screen::WindowRules, "windowrules-lists", (1280.0, 1100.0), &|a| a.window_rules.render_fixture_lists());
+            editor(Screen::WindowRules, "windowrules-lists-smallest", (760.0, 1400.0), &|a| a.window_rules.render_fixture_lists());
+            editor(Screen::Shortcuts, "shortcuts-editor", normal, &|a| a.shortcuts.render_fixture(false));
+            editor(Screen::Shortcuts, "shortcuts-editor-capturing", normal, &|a| a.shortcuts.render_fixture(true));
+            editor(Screen::Network, "network-list", normal, &|a| a.network.render_fixture());
+            editor(Screen::Network, "network-join", normal, &|a| a.network.render_fixture_join());
+            editor(Screen::DefaultApps, "defaultapps-rows", normal, &|a| a.default_apps.render_fixture());
+            editor(Screen::Animations, "animations-rows", normal, &|a| {
+                use hyprforge_appearance::animations::{Animation, Curve, LiveAnimation};
+                let leaf = |name: &str, speed: f64, bezier: &str, overridden: bool| LiveAnimation {
+                    leaf: name.into(),
+                    animation: Animation { enabled: true, speed, bezier: bezier.into(), style: String::new() },
+                    overridden,
+                };
+                let _ = a.appearance.update(modules::appearance::Message::AnimationsLoaded(
+                    vec![leaf("windowsIn", 4.0, "easeOut", true), leaf("fade", 3.0, "", false), leaf("workspaces", 5.0, "easeOut", false)],
+                    vec![Curve { name: "easeOut".into(), points: (0.2, 0.0, 0.0, 1.0) }],
+                ));
+            });
+            // One finished entry per Session list, stored (not saved) by
+            // the module's fixture, which also clears what this machine's
+            // config put there.
+            {
+                use modules::session::{Field, Tab};
+                let sessions = [
+                    (Tab::Autostart, "autostart", &[(Field::Command, "waybar"), (Field::Note, "the bar")][..]),
+                    (Tab::Environment, "environment", &[(Field::Name, "GTK_THEME"), (Field::Value, "Adwaita:dark")][..]),
+                    (Tab::Gestures, "gestures", &[(Field::Fingers, "3"), (Field::Mods, "SUPER")][..]),
+                    (Tab::Permissions, "permissions", &[(Field::Binary, "/usr/bin/grim")][..]),
+                ];
+                for (tab, label, fields) in sessions {
+                    editor(Screen::Session, &format!("session-{label}"), normal, &|a| {
+                        a.session.render_fixture(tab, fields)
+                    });
+                }
             }
         });
     }

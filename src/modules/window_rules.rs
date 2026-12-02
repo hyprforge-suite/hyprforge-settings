@@ -1,8 +1,8 @@
 use hyprforge_core::lua_setup;
 use hyprforge_ui::theme::{spacing, FontScale, BASE_TEXT_SIZE};
 use hyprforge_ui::widgets::{
-    config_line, danger_button, meta_text, primary_button, row_field, scaled_text,
-    secondary_button, section, section_label, setting_list, setting_row, toggle, tri_state,
+    config_line, danger_button, dropdown, dropdown_saying, meta_text, primary_button, row_field, scaled_text,
+    secondary_button, section, section_label, setting_list, setting_row, text_field, toggle, tri_state,
 };
 use crate::module::SettingsModule;
 use hyprforge_windowrules::clients::Client;
@@ -12,7 +12,8 @@ use hyprforge_windowrules::model::{
 use hyprforge_windowrules::monitors::Monitor;
 use hyprforge_windowrules::setup::{HyprConfig, SetupPlan};
 use hyprforge_windowrules::Rule;
-use iced::widget::{checkbox, column, container, row, scrollable, text_input};
+use hyprforge_ui::density::ControlWidth;
+use iced::widget::{checkbox, column, container, row, scrollable};
 use iced::{Element, Length, Task};
 
 /// The edit form's state.
@@ -769,6 +770,37 @@ enum PickerState {
 }
 
 impl WindowRulesModule {
+    /// What the offscreen render shows of the rule form: a new rule with
+    /// every advanced section open. Invented, and sets nothing on disk.
+    #[cfg(test)]
+    pub(crate) fn render_fixture_editor(&mut self) {
+        self.draft = Some(RuleDraft::default());
+        self.show_advanced = true;
+    }
+
+    /// The render's other half: a workspace pin and a layer rule on a
+    /// monitor that exists only here. Neither is saved.
+    #[cfg(test)]
+    pub(crate) fn render_fixture_lists(&mut self) {
+        self.draft = None;
+        // Only the two sections below the rules are of interest here, and
+        // the rules are whatever this machine's config held.
+        self.rules.clear();
+        self.monitors = vec![Monitor { name: "DP-2".into(), description: "Dell Inc. Dell U2723QE".into() }];
+        self.workspace_rules = vec![WorkspaceRule {
+            workspace: "3".into(),
+            monitor: self.monitors[0].rule_selector(),
+            default: true,
+            persistent: false,
+        }];
+        self.layer_rules = vec![hyprforge_windowrules::LayerRule {
+            name: "layer-waybar".into(),
+            enabled: true,
+            namespace: "^waybar$".into(),
+            blur: Some(true),
+        }];
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         // A failure here must never look like "you have no rules": that
         // reading is what turns one bad parse into a wiped store on the next
@@ -1858,16 +1890,18 @@ impl WindowRulesModule {
                 };
             let mut entry = column![
                 row![
-                    text_input("workspace, e.g. 3 or name:gaming", &pin.workspace)
+                    text_field("e.g. 3", &pin.workspace, ControlWidth::S, scale)
                         .on_input(move |v| Message::PinWorkspace(i, v)),
-                    iced::widget::pick_list(choices.clone(), selected, move |c| {
+                    dropdown_saying(choices.clone(), selected, "on monitor…", move |c| {
                         Message::PinMonitor(i, c)
-                    })
-                    .placeholder("on monitor…"),
+                    }, ControlWidth::M, scale),
                 ]
-                .extend(pin_actions)
                 .spacing(spacing::SM)
                 .align_y(iced::Alignment::Center),
+                // Under the pair, not beside it: a workspace, a monitor and
+                // "Remove for good" with its Cancel are wider than the
+                // column at the smallest window.
+                row(pin_actions).spacing(spacing::SM).align_y(iced::Alignment::Center),
                 row_field("Default workspace for that monitor", toggle(pin.default, scale).on_toggle(move |v| Message::PinDefault(i, v))),
                 row_field("Keep alive when empty", toggle(pin.persistent, scale).on_toggle(move |v| Message::PinPersistent(i, v))),
             ]
@@ -1940,11 +1974,12 @@ impl WindowRulesModule {
                 vec![danger_button("Remove", Message::DeleteLayerRule(i))]
             };
             let mut entry = column![
-                row![text_input("namespace (regex), e.g. ^waybar$", &rule.namespace)
+                row![text_field("namespace, e.g. ^waybar$", &rule.namespace, ControlWidth::M, scale)
                     .on_input(move |v| Message::LayerNamespace(i, v))]
-                .extend(actions)
                 .spacing(spacing::SM)
                 .align_y(iced::Alignment::Center),
+                // Under the field, as the pin's are, for the smallest window.
+                row(actions).spacing(spacing::SM).align_y(iced::Alignment::Center),
                 row_field("Blur behind it", toggle(rule.blur == Some(true), scale).on_toggle(move |v| Message::LayerBlur(i, v))),
                 row_field("On", toggle(rule.enabled, scale).on_toggle(move |v| Message::LayerEnabled(i, v))),
             ]
@@ -2062,16 +2097,18 @@ impl WindowRulesModule {
             row_field("On", toggle(!draft.disabled, scale).on_toggle(Message::DraftEnabled)),
             row_field(
                 "Class",
-                row![
-                    text_input("Window class (regex)", &draft.class)
-                        .on_input(Message::DraftClass),
-                    secondary_button("Pick a window…").on_press(Message::OpenPicker),
-                ]
-                .spacing(spacing::SM),
+                text_field("Window class (regex)", &draft.class, ControlWidth::M, scale)
+                    .on_input(Message::DraftClass),
+            ),
+            // Beside the field it did not fit: a field and this button
+            // are wider than the widest control a row takes.
+            row_field(
+                "Take the class from an open window",
+                secondary_button("Pick a window…").on_press(Message::OpenPicker),
             ),
             row_field(
                 "Title",
-                text_input("Window title (regex)", &draft.title).on_input(Message::DraftTitle),
+                text_field("Window title (regex)", &draft.title, ControlWidth::M, scale).on_input(Message::DraftTitle),
             ),
             // Workspace assignment sits in the primary form rather than
             // behind "advanced": it's the rule most people are here to
@@ -2079,7 +2116,7 @@ impl WindowRulesModule {
             // one.
             row_field(
                 "Workspace",
-                text_input("e.g. 3, name:coding, special:scratchpad", &draft.workspace)
+                text_field("e.g. 3 or name:coding", &draft.workspace, ControlWidth::M, scale)
                     .on_input(Message::DraftWorkspace),
             ),
             row_field("Open there without switching to it", toggle(draft.workspace_silent, scale).on_toggle(Message::DraftWorkspaceSilent)),
@@ -2087,11 +2124,11 @@ impl WindowRulesModule {
             row_field("Disable blur", toggle(draft.no_blur, scale).on_toggle(Message::DraftNoBlur)),
             row_field(
                 "Rounding (px)",
-                text_input("e.g. 8", &draft.rounding).on_input(Message::DraftRounding),
+                text_field("e.g. 8", &draft.rounding, ControlWidth::S, scale).on_input(Message::DraftRounding),
             ),
             row_field(
                 "Border color",
-                text_input("e.g. rgb(FF0000)", &draft.border_color)
+                text_field("e.g. rgb(FF0000)", &draft.border_color, ControlWidth::M, scale)
                     .on_input(Message::DraftBorderColor),
             ),
         ]
@@ -2133,12 +2170,12 @@ impl WindowRulesModule {
                     // themselves after startup.
                     row_field(
                         "Initial class",
-                        text_input("Class at open time (regex)", &draft.initial_class)
+                        text_field("Class at open time (regex)", &draft.initial_class, ControlWidth::M, scale)
                             .on_input(Message::DraftInitialClass),
                     ),
                     row_field(
                         "Initial title",
-                        text_input("Title at open time (regex)", &draft.initial_title)
+                        text_field("Title at open time (regex)", &draft.initial_title, ControlWidth::M, scale)
                             .on_input(Message::DraftInitialTitle),
                     ),
                     row_field("Fullscreen", tri_state(draft.fullscreen, Message::DraftFullscreen)),
@@ -2146,12 +2183,12 @@ impl WindowRulesModule {
                     row_field("XWayland", tri_state(draft.xwayland, Message::DraftXwayland)),
                     row_field(
                         "Tag",
-                        text_input("e.g. term — also matches term*", &draft.match_tag)
+                        text_field("e.g. term", &draft.match_tag, ControlWidth::M, scale)
                             .on_input(Message::DraftMatchTag),
                     ),
                     row_field(
                         "Content type",
-                        text_input("e.g. game, video", &draft.content)
+                        text_field("e.g. game, video", &draft.content, ControlWidth::M, scale)
                             .on_input(Message::DraftContent),
                     ),
                 ]
@@ -2164,7 +2201,7 @@ impl WindowRulesModule {
                 column![
                     row_field(
                         "Apply tag",
-                        text_input("e.g. +code", &draft.tag).on_input(Message::DraftTag),
+                        text_field("e.g. +code", &draft.tag, ControlWidth::M, scale).on_input(Message::DraftTag),
                     ),
                     meta_text(
                         "Prefix + to add and - to remove; no prefix toggles. Tagged \
@@ -2187,13 +2224,13 @@ impl WindowRulesModule {
                         scale,
                     ),
                     row![
-                        text_input("x", &draft.move_x).on_input(Message::DraftMoveX),
-                        text_input("y", &draft.move_y).on_input(Message::DraftMoveY),
+                        text_field("x", &draft.move_x, ControlWidth::S, scale).on_input(Message::DraftMoveX),
+                        text_field("y", &draft.move_y, ControlWidth::S, scale).on_input(Message::DraftMoveY),
                     ]
                     .spacing(spacing::SM),
                     row![
-                        text_input("width", &draft.size_w).on_input(Message::DraftSizeW),
-                        text_input("height", &draft.size_h).on_input(Message::DraftSizeH),
+                        text_field("width", &draft.size_w, ControlWidth::S, scale).on_input(Message::DraftSizeW),
+                        text_field("height", &draft.size_h, ControlWidth::S, scale).on_input(Message::DraftSizeH),
                     ]
                     .spacing(spacing::SM),
                     meta_text("Both halves of a pair are needed for it to apply.", 12.0, scale),
@@ -2207,17 +2244,17 @@ impl WindowRulesModule {
                 column![
                     row_field(
                         "Active",
-                        text_input("1.0", &draft.opacity_active)
+                        text_field("1.0", &draft.opacity_active, ControlWidth::S, scale)
                             .on_input(Message::DraftOpacityActive),
                     ),
                     row_field(
                         "Inactive",
-                        text_input("1.0", &draft.opacity_inactive)
+                        text_field("1.0", &draft.opacity_inactive, ControlWidth::S, scale)
                             .on_input(Message::DraftOpacityInactive),
                     ),
                     row_field(
                         "Fullscreen",
-                        text_input("1.0", &draft.opacity_fullscreen)
+                        text_field("1.0", &draft.opacity_fullscreen, ControlWidth::S, scale)
                             .on_input(Message::DraftOpacityFullscreen),
                     ),
                     row_field("Absolute (override) rather than multiplied", toggle(draft.opacity_override, scale).on_toggle(Message::DraftOpacityOverride)),
@@ -2234,12 +2271,12 @@ impl WindowRulesModule {
                     row_field("Dim everything around it", toggle(draft.dim_around, scale).on_toggle(Message::DraftDimAround)),
                     row_field(
                         "Border size (px)",
-                        text_input("e.g. 4 — 0 removes the border", &draft.border_size)
+                        text_field("e.g. 4, or 0 for none", &draft.border_size, ControlWidth::M, scale)
                             .on_input(Message::DraftBorderSize),
                     ),
                     row_field(
                         "Animation",
-                        text_input("e.g. popin, or popin 80%", &draft.animation)
+                        text_field("e.g. popin, or popin 80%", &draft.animation, ControlWidth::M, scale)
                             .on_input(Message::DraftAnimation),
                     ),
                 ]
@@ -2255,21 +2292,23 @@ impl WindowRulesModule {
                     row_field("Keep aspect ratio when resizing", toggle(draft.keep_aspect_ratio, scale).on_toggle(Message::DraftKeepAspectRatio)),
                     row_field(
                         "Idle inhibit",
-                        iced::widget::pick_list(
+                        dropdown(
                             IdleInhibitChoice::all(),
                             Some(IdleInhibitChoice { mode: draft.idle_inhibit.clone() }),
                             Message::DraftIdleInhibit,
+                            ControlWidth::M,
+                            scale,
                         ),
                     ),
                     meta_text("Minimum and maximum size, in pixels. Floating windows only.", 12.0, scale),
                     row![
-                        text_input("min width", &draft.min_w).on_input(Message::DraftMinW),
-                        text_input("min height", &draft.min_h).on_input(Message::DraftMinH),
+                        text_field("min width", &draft.min_w, ControlWidth::S, scale).on_input(Message::DraftMinW),
+                        text_field("min height", &draft.min_h, ControlWidth::S, scale).on_input(Message::DraftMinH),
                     ]
                     .spacing(spacing::SM),
                     row![
-                        text_input("max width", &draft.max_w).on_input(Message::DraftMaxW),
-                        text_input("max height", &draft.max_h).on_input(Message::DraftMaxH),
+                        text_field("max width", &draft.max_w, ControlWidth::S, scale).on_input(Message::DraftMaxW),
+                        text_field("max height", &draft.max_h, ControlWidth::S, scale).on_input(Message::DraftMaxH),
                     ]
                     .spacing(spacing::SM),
                 ]
@@ -2306,10 +2345,12 @@ impl WindowRulesModule {
                     row_field("Don't focus it when it opens", toggle(draft.no_initial_focus, scale).on_toggle(Message::DraftNoInitialFocus)),
                     row_field(
                         "Monitor",
-                        iced::widget::pick_list(
+                        dropdown(
                             monitor_choices,
                             Some(selected_monitor),
                             Message::DraftMonitor,
+                            ControlWidth::M,
+                            scale,
                         ),
                     ),
                     meta_text(
@@ -2320,15 +2361,17 @@ impl WindowRulesModule {
                     ),
                     row_field(
                         "Suppress event",
-                        text_input(
-                            "fullscreen, maximize, activate, activatefocus",
+                        text_field(
+                            "e.g. fullscreen, activate",
                             &draft.suppress_event,
+                            ControlWidth::M,
+                            scale,
                         )
                         .on_input(Message::DraftSuppressEvent),
                     ),
                     row_field(
                         "Group",
-                        text_input("new, lock, deny, barred", &draft.group)
+                        text_field("new, lock, deny, barred", &draft.group, ControlWidth::M, scale)
                             .on_input(Message::DraftGroup),
                     ),
                     meta_text(
@@ -2340,7 +2383,7 @@ impl WindowRulesModule {
                     ),
                     row_field(
                         "Refuse close requests for",
-                        text_input("no_close_for, in Hyprland's own units", &draft.no_close_for)
+                        text_field("in Hyprland's own units", &draft.no_close_for, ControlWidth::M, scale)
                             .on_input(Message::DraftNoCloseFor),
                     ),
                 ]

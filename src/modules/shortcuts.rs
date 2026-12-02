@@ -1,8 +1,8 @@
 use hyprforge_core::lua_setup;
-use hyprforge_ui::density;
+use hyprforge_ui::density::{self, ControlWidth};
 use hyprforge_ui::theme::{spacing, FontScale, BASE_TEXT_SIZE};
 use hyprforge_ui::widgets::{
-    config_line, danger_button, dropdown_menu_style, dropdown_style, hint_text, inset_input_style,
+    config_line, danger_button, dropdown_saying, hint_text, inset_input_style, text_field,
     keycap, meta_text, primary_button, scaled_text, secondary_button, section, section_label,
     segment_style, setting_list, setting_row, setting_row_style, toggle, SegmentLook,
     SETTING_ROW_GAP,
@@ -13,7 +13,7 @@ use hyprforge_shortcuts::catalog::{self, Category, Entry, ParamKind};
 use hyprforge_shortcuts::model::{description_for, generate_shortcut_name};
 use hyprforge_shortcuts::setup::{HyprConfig, SetupPlan};
 use hyprforge_shortcuts::{codegen, lua, Action, BindFlags, KeyCombo, Modifier, ParamValue, Shortcut};
-use iced::widget::{checkbox, column, container, row, text_input};
+use iced::widget::{checkbox, column, container, row};
 use iced::{Element, Length, Task};
 use std::collections::BTreeMap;
 
@@ -604,6 +604,23 @@ pub struct ShortcutsModule {
 }
 
 impl ShortcutsModule {
+    /// What the offscreen render shows of the bind editor: a new bind
+    /// with an action that has dropdown settings, and the Key row either
+    /// idle or waiting for a chord. Fed through `update`, as a click
+    /// would be; the tasks it returns are dropped.
+    #[cfg(test)]
+    pub(crate) fn render_fixture(&mut self, capturing: bool) {
+        let _ = self.update(Message::Add);
+        let _ = self.update(Message::DraftEntry(EntryChoice(
+            catalog::by_id("window.fullscreen").expect("catalog entry"),
+        )));
+        if capturing {
+            let _ = self.update(Message::DraftCapture);
+        } else {
+            let _ = self.update(Message::DraftKey("Q".into()));
+        }
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         // A failure here must never look like "you have no shortcuts": that
         // reading is what turns one bad parse into a wiped store on the next
@@ -1504,10 +1521,8 @@ impl SettingsModule for ShortcutsModule {
         // scrollable of its own capped at 420px, so a long list scrolled
         // inside a page that also scrolled.
         content = content.push(
-            text_input("Filter by name, key or action…", &self.filter)
-                .on_input(Message::Filter)
-                .padding(spacing::SM)
-                .style(inset_input_style),
+            text_field("Filter by name, key or action…", &self.filter, ControlWidth::L, scale)
+                .on_input(Message::Filter),
         );
         content = content.push(list);
 
@@ -1519,11 +1534,24 @@ impl SettingsModule for ShortcutsModule {
 /// a row's label and its control read as one row, which a full-width
 /// editor with a 2:3 split did not.
 const EDITOR_WIDTH: f32 = 720.0;
-const EDITOR_CONTROL_WIDTH: f32 = 300.0;
 
-/// The key row's hint slot: two lines of hint text, reserved whether or
-/// not recording is on, so the page below never jumps.
-const KEY_HINT_HEIGHT: f32 = 30.0;
+/// The key row's hint slot: the lines the longest hint wraps to beside a
+/// key field, reserved whether or not recording is on, so the page below
+/// never jumps. Counted in lines of the *current* hint size — it was a
+/// fixed 30, two Compact lines, and Comfortable's 14px hints spilled out
+/// of it.
+const KEY_HINT_LINES: f32 = 3.0;
+
+/// The slot's height at 100%: [`KEY_HINT_LINES`] lines of
+/// `hint_text`, whose size and line box follow the density.
+fn key_hint_height() -> f32 {
+    let size = match density::active() {
+        density::Density::Compact => density::META_TEXT_BASE * 0.9,
+        density::Density::Comfortable => density::VALUE_TEXT_BASE,
+    };
+    // iced's default line height is 1.3 times the size.
+    KEY_HINT_LINES * size * 1.3
+}
 
 /// One of the editor's groups: a label over a stack of striped rows.
 fn editor_group<'a>(label: &str, rows: Vec<Element<'a, Message>>, scale: FontScale) -> Element<'a, Message> {
@@ -1766,7 +1794,7 @@ impl ShortcutsModule {
             "Modifiers",
             None,
             container(chips.wrap().vertical_spacing(spacing::XS))
-                .max_width(scale.apply(EDITOR_CONTROL_WIDTH + 80.0)),
+                .max_width(density::control_width(ControlWidth::L, scale)),
             scale,
         );
 
@@ -1780,12 +1808,13 @@ impl ShortcutsModule {
             secondary_button("Record").on_press(Message::DraftCapture)
         };
         let recording = draft.capturing;
-        let field = text_input(
-            if recording { "press keys…" } else { "e.g. Q, Return, XF86AudioRaiseVolume" },
+        let field = text_field(
+            if recording { "press keys…" } else { "e.g. Q or Return" },
             &draft.key,
+            ControlWidth::M,
+            scale,
         )
         .on_input(Message::DraftKey)
-        .padding(spacing::SM)
         .style(move |t: &iced::Theme, status| {
             let base = inset_input_style(t, status);
             match recording {
@@ -1799,8 +1828,7 @@ impl ShortcutsModule {
                     ..base
                 },
             }
-        })
-        .width(Length::Fixed(scale.apply(EDITOR_CONTROL_WIDTH - 90.0)));
+        });
         let hint = if recording {
             "Press the chord now — Esc cancels. A chord Hyprland already owns never \
              reaches this window; type it instead."
@@ -1812,7 +1840,7 @@ impl ShortcutsModule {
             "Key",
             Some(
                 container(hint_text(hint, scale))
-                    .height(Length::Fixed(scale.apply(KEY_HINT_HEIGHT)))
+                    .height(Length::Fixed(scale.apply(key_hint_height())))
                     .into(),
             ),
             row![field, capture].spacing(spacing::SM).align_y(iced::Alignment::Center),
@@ -1838,17 +1866,19 @@ impl ShortcutsModule {
     /// What the chord does: a catalogued action and its settings, or a raw
     /// dispatcher written by hand.
     fn action_rows(&self, draft: &ShortcutDraft, scale: FontScale) -> Vec<Element<'_, Message>> {
-        let width = Length::Fixed(scale.apply(EDITOR_CONTROL_WIDTH));
         let selected = draft.entry.map(EntryChoice);
         let mut rows: Vec<Element<'_, Message>> = vec![setting_row(
             0,
             "Action",
             None,
-            iced::widget::pick_list(ENTRY_CHOICES.as_slice(), selected, Message::DraftEntry)
-                .placeholder("Choose what this does…")
-                .style(dropdown_style)
-                .menu_style(dropdown_menu_style)
-                .width(width),
+            dropdown_saying(
+                ENTRY_CHOICES.as_slice(),
+                selected,
+                "Choose what this does…",
+                Message::DraftEntry,
+                ControlWidth::L,
+                scale,
+            ),
             scale,
         )];
 
@@ -1864,22 +1894,16 @@ impl ShortcutsModule {
                     )
                     .into(),
                 ),
-                text_input("e.g. window.close", &draft.raw_dispatcher)
-                    .on_input(Message::DraftRawDispatcher)
-                    .padding(spacing::SM)
-                    .style(inset_input_style)
-                    .width(width),
+                text_field("e.g. window.close", &draft.raw_dispatcher, ControlWidth::L, scale)
+                    .on_input(Message::DraftRawDispatcher),
                 scale,
             ));
             rows.push(setting_row(
                 rows.len(),
                 "Lua argument",
                 None,
-                text_input("e.g. { direction = [[left]] }", &draft.raw)
-                    .on_input(Message::DraftRaw)
-                    .padding(spacing::SM)
-                    .style(inset_input_style)
-                    .width(width),
+                text_field("e.g. { direction = [[left]] }", &draft.raw, ControlWidth::L, scale)
+                    .on_input(Message::DraftRaw),
                 scale,
             ));
         } else if let Some(entry) = draft.entry {
@@ -1892,25 +1916,17 @@ impl ShortcutsModule {
                     // fresh `Vec<String>` on every redraw.
                     ParamKind::Enum(values) => {
                         let selected = values.iter().copied().find(|v| *v == value);
-                        iced::widget::pick_list(values, selected, move |v: &'static str| {
+                        dropdown_saying(values, selected, "Choose…", move |v: &'static str| {
                             Message::DraftParam(key, v.to_string())
-                        })
-                        .placeholder("Choose…")
-                        .style(dropdown_style)
-                        .menu_style(dropdown_menu_style)
-                        .width(width)
-                        .into()
+                        }, ControlWidth::M, scale)
                     }
                     ParamKind::Bool => toggle(value == "true", scale)
                         .on_toggle(move |v| {
                             Message::DraftParam(key, if v { "true" } else { "" }.to_string())
                         })
                         .into(),
-                    _ => text_input(param.hint, &value)
+                    _ => text_field(param.hint, &value, ControlWidth::L, scale)
                         .on_input(move |v| Message::DraftParam(key, v))
-                        .padding(spacing::SM)
-                        .style(inset_input_style)
-                        .width(width)
                         .into(),
                 };
                 let label = if param.required {
@@ -1953,11 +1969,8 @@ impl ShortcutsModule {
                 0,
                 "Description",
                 Some(hint_text("Shown in hyprctl binds", scale).into()),
-                text_input("", &draft.description)
-                    .on_input(Message::DraftDescription)
-                    .padding(spacing::SM)
-                    .style(inset_input_style)
-                    .width(Length::Fixed(scale.apply(EDITOR_CONTROL_WIDTH))),
+                text_field("", &draft.description, ControlWidth::L, scale)
+                    .on_input(Message::DraftDescription),
                 scale,
             ),
             setting_row(

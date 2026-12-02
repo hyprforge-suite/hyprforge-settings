@@ -16,14 +16,14 @@
 
 use hyprforge_core::hlconfig::import::Live;
 use hyprforge_core::hlconfig::{Kind, Setting, Settings, Value};
-use hyprforge_ui::density;
+use hyprforge_ui::density::{self, ControlWidth};
 use hyprforge_ui::theme::{self, spacing, surface, FontScale};
 use hyprforge_ui::widgets::{
-    chip, config_line, dropdown_menu_style, dropdown_style, hint_text, inset_input_style,
+    chip, config_line, dropdown, field_pair, hint_text, text_field,
     secondary_button, section_label, segmented_choice, setting_list, setting_row, toggle,
     value_slider, Tint,
 };
-use iced::widget::{column, container, pick_list, row, text_input, tooltip};
+use iced::widget::{column, container, row, tooltip};
 use iced::{Element, Length};
 use std::collections::BTreeMap;
 
@@ -149,13 +149,9 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
             let current_text = current.as_text().unwrap_or_default().to_string();
             let options = options_including(options, &current_text);
             let selected = options.iter().find(|c| c.value == current_text).cloned();
-            let control = pick_list(options, selected, move |c: DynChoice| {
+            let control = dropdown(options, selected, move |c: DynChoice| {
                 on_set(key, Value::Text(c.value))
-            })
-            .style(dropdown_style)
-            .menu_style(dropdown_menu_style)
-                        .width(Length::Fixed(scale.apply(TEXT_FIELD_WIDTH)))
-            .into();
+            }, ControlWidth::M, scale);
             return self.wrap(setting, &current, control, source, owned, index, scale);
         }
 
@@ -176,11 +172,7 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                         on_set(key, Value::Int(c.value))
                     }, scale)
                 } else {
-                    pick_list(options, selected, move |c: Choice| on_set(key, Value::Int(c.value)))
-                        .style(dropdown_style)
-                        .menu_style(dropdown_menu_style)
-                        .width(Length::Fixed(scale.apply(TEXT_FIELD_WIDTH)))
-                        .into()
+                    dropdown(options, selected, move |c: Choice| on_set(key, Value::Int(c.value)), ControlWidth::M, scale)
                 }
             }
             Kind::TextEnum { default, choices } => {
@@ -193,13 +185,9 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                         on_set(key, Value::Text(c.value.to_string()))
                     }, scale)
                 } else {
-                    pick_list(options, selected, move |c: TextChoice| {
+                    dropdown(options, selected, move |c: TextChoice| {
                         on_set(key, Value::Text(c.value.to_string()))
-                    })
-                    .style(dropdown_style)
-                    .menu_style(dropdown_menu_style)
-                        .width(Length::Fixed(scale.apply(TEXT_FIELD_WIDTH)))
-                    .into()
+                    }, ControlWidth::M, scale)
                 }
             }
             Kind::Int { min: Some(min), max: Some(max), .. } if slides(min as f64, max as f64) => {
@@ -241,26 +229,19 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                 let shown = self.shown_text(setting);
                 let (x, y) = split_pair(&shown);
                 let field = |placeholder: &'static str, text: String| {
-                    text_input(placeholder, &text)
-                        .padding(spacing::SM)
-                        .style(inset_input_style)
-                        .width(Length::Fixed(scale.apply(TEXT_FIELD_WIDTH / 2.0 - spacing::XS)))
+                    text_field(placeholder, &text, ControlWidth::S, scale)
                         .on_submit(self.on_submit.clone())
                 };
                 let (x_kept, y_kept) = (x.clone(), y.clone());
-                row![
+                field_pair(
                     field("x", x).on_input(move |t| on_draft(key, join_pair(&t, &y_kept))),
                     field("y", y).on_input(move |t| on_draft(key, join_pair(&x_kept, &t))),
-                ]
-                .spacing(spacing::SM)
-                .into()
+                    scale,
+                )
             }
-            _ => text_input(&placeholder_for(&setting.kind), &self.shown_text(setting))
+            _ => text_field(&placeholder_for(&setting.kind), &self.shown_text(setting), ControlWidth::M, scale)
                 .on_input(move |raw| on_draft(key, raw))
                 .on_submit(self.on_submit.clone())
-                .padding(spacing::SM)
-                .style(inset_input_style)
-                .width(Length::Fixed(scale.apply(TEXT_FIELD_WIDTH)))
                 .into(),
         };
 
@@ -456,11 +437,6 @@ fn help_bubble<'a, M: 'a>(help: &'a str, scale: FontScale) -> Element<'a, M> {
 /// How wide a help tooltip grows before it wraps.
 const HELP_BUBBLE_WIDTH: f32 = 420.0;
 
-/// A free-text field's width, and a dropdown's: enough for a path, a
-/// comma list or a layout's name, and fixed so a control does not
-/// stretch across the row and squeeze its own label.
-const TEXT_FIELD_WIDTH: f32 = 240.0;
-
 /// The widest span a number gets a slider for. Past this a pixel of
 /// drag is several units, and typing the number is the better control —
 /// a timeout in milliseconds wants a field, a gap in pixels a slider.
@@ -521,7 +497,7 @@ pub fn labelled<'a, M: 'a>(
         1,
         label,
         None,
-        container(control).max_width(scale.apply(TEXT_FIELD_WIDTH + 100.0)),
+        container(control).max_width(density::control_width(ControlWidth::L, scale)),
         scale,
     )
 }

@@ -21,8 +21,11 @@
 
 use crate::module::SettingsModule;
 use hyprforge_keys::{BareKeys, Combo, KeyPress, Listing};
+use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::theme::{spacing, FontScale};
-use hyprforge_ui::widgets::{hint_text, keycap, scaled_text, secondary_button, section_label, setting_list, setting_row};
+use hyprforge_ui::widgets::{
+    hint_text, keycap, scaled_text, secondary_button, section_label, setting_list, setting_row, text_field,
+};
 use iced::widget::{column, container, row, Space};
 use iced::{Element, Length, Subscription, Task};
 use std::collections::BTreeMap;
@@ -285,10 +288,8 @@ impl SettingsModule for AppKeysModule {
         }
         if !self.apps.is_empty() {
             content = content.push(
-                iced::widget::text_input("Filter by name or key…", &self.filter)
-                    .on_input(Message::Filter)
-                    .padding(spacing::SM)
-                    .style(hyprforge_ui::widgets::inset_input_style),
+                text_field("Filter by name or key…", &self.filter, ControlWidth::L, scale)
+                    .on_input(Message::Filter),
             );
         }
         let query = self.filter.trim().to_lowercase();

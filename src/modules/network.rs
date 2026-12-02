@@ -22,12 +22,13 @@ use hyprforge_network::{
     AccessPoint, NetworkError, Psk, RadioState, Security, WiredState, WiredStatus,
 };
 use hyprforge_tray::Prefs as TrayPrefs;
+use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::theme::{self, spacing, FontScale, BASE_TEXT_SIZE};
 use hyprforge_ui::widgets::{
-    chip, config_line, fact, hero_card, hint_text, inset_input_style, meta_text, primary_button,
-    scaled_text, secondary_button, section_label, setting_list, setting_row, toggle, Tint,
+    chip, config_line, fact, hero_card, hint_text, meta_text, primary_button,
+    scaled_text, secondary_button, section_label, setting_list, setting_row, text_field, toggle, Tint,
 };
-use iced::widget::{column, row, text_input};
+use iced::widget::{column, row};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1003,12 +1004,10 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
         }
 
         body = body.push(
-            text_input("Password", join.passphrase.expose())
+            text_field("Password", join.passphrase.expose(), ControlWidth::M, scale)
                 .secure(true)
                 .on_input(|typed| Message::PassphraseChanged(Psk::new(typed)))
-                .on_submit(Message::JoinConfirm)
-                .padding(spacing::SM)
-                .style(inset_input_style),
+                .on_submit(Message::JoinConfirm),
         );
 
         let confirm = if join.connecting {
@@ -1159,6 +1158,46 @@ impl NetworkBackend for LazyNetworkManagerBackend {
 
     async fn set_radio(&self, on: bool) -> Result<(), NetworkError> {
         self.get().await?.set_radio(on).await
+    }
+}
+
+#[cfg(test)]
+impl<B: NetworkBackend + 'static> NetworkModule<B> {
+    /// What the offscreen render shows: a connected network, two others
+    /// in range, and the join form open on one that needs a password.
+    /// Invented; nothing here comes from this machine or reaches a
+    /// service — the messages are fed straight to `update`, and the task
+    /// it returns is dropped.
+    pub(crate) fn render_fixture(&mut self) {
+        let ap = |ssid: &str, security: Security, strength: u8| AccessPoint {
+            ssid: hyprforge_network::Ssid::new(ssid),
+            bssid: "aa:bb:cc:dd:ee:ff".to_string(),
+            strength,
+            frequency_mhz: 5180,
+            security,
+        };
+        let _ = self.update(Message::Loaded(Box::new(Loaded {
+            status: Ok(Status { radio: RadioState::On, connected_to: Some(hyprforge_network::Ssid::new("Home-5G")) }),
+            access_points: Ok(vec![
+                ap("Home-5G", Security::Wpa2Personal, 82),
+                ap("voldemort-guest", Security::Open, 55),
+                ap("Cafe Slytherin", Security::Wpa3Personal, 40),
+            ]),
+            saved: Ok(vec![SavedNetwork {
+                ssid: hyprforge_network::Ssid::new("Home-5G"),
+                id: "conn-1".to_string(),
+                autoconnect: true,
+            }]),
+            wired: Ok(vec![]),
+            details: Ok(None),
+        })));
+    }
+
+    /// The join form, on the network that needs a password.
+    #[cfg(test)]
+    pub(crate) fn render_fixture_join(&mut self) {
+        self.render_fixture();
+        let _ = self.update(Message::RowClicked(2));
     }
 }
 

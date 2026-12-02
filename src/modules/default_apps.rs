@@ -37,13 +37,14 @@
 //! entries and does not touch the shared MIME database.
 
 use crate::module::SettingsModule;
+use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::theme::{self, spacing, FontScale};
 use hyprforge_ui::widgets::{
-    config_line, dropdown_menu_style, dropdown_style, hint_text, inset_input_style, meta_text,
+    config_line, dropdown_saying, hint_text, meta_text, text_field,
     scaled_text, secondary_button, section, section_label, setting_list, setting_row,
 };
-use iced::widget::{column, pick_list, row, text_input};
-use iced::{Element, Length, Task};
+use iced::widget::{column, row};
+use iced::{Element, Task};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -301,10 +302,62 @@ pub enum Message {
 }
 
 impl DefaultAppsModule {
-    /// The database is read off the UI thread, like every other
-    /// backend on this screen's siblings: it scans every `.desktop` on
-    /// the machine and walks `PATH` for each one, and `new` runs for
-    /// every Settings launch whether or not anyone opens this screen.
+    /// What the offscreen render shows: a miniature desktop written to a
+    /// scratch directory — two browsers, a mail client, a picture viewer —
+    /// read through the same `MimeDb` the real screen uses, with a default
+    /// chosen for web pages only, so every other row is unchosen and shows
+    /// its placeholder, and a search for `png` finds one unchosen type.
+    /// Reads nothing from this machine.
+    #[cfg(test)]
+    pub(crate) fn render_fixture(&mut self) {
+        let dir = tempfile::tempdir().expect("a scratch directory for the fixture");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("mime")).unwrap();
+        std::fs::create_dir_all(data.join("applications")).unwrap();
+        std::fs::write(
+            data.join("mime/globs2"),
+            "50:image/png:*.png\n50:text/html:*.html\n50:image/jpeg:*.jpg\n",
+        )
+        .unwrap();
+        for (file, name) in [
+            ("firefox.desktop", "Firefox"),
+            ("chromium.desktop", "Chromium"),
+            ("mail.desktop", "Mail"),
+            ("viewer.desktop", "Picture Viewer"),
+        ] {
+            std::fs::write(
+                data.join("applications").join(file),
+                format!("[Desktop Entry]\nName={name}\nExec=sh %u\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            data.join("applications/mimeinfo.cache"),
+            "[MIME Cache]\n\
+             text/html=firefox.desktop;chromium.desktop;\n\
+             x-scheme-handler/http=firefox.desktop;chromium.desktop;\n\
+             x-scheme-handler/https=firefox.desktop;chromium.desktop;\n\
+             x-scheme-handler/mailto=mail.desktop;\n\
+             image/png=viewer.desktop;\n\
+             image/jpeg=viewer.desktop;\n",
+        )
+        .unwrap();
+        let mimeapps = dir.path().join("mimeapps.list");
+        std::fs::write(
+            &mimeapps,
+            "[Default Applications]\n\
+             text/html=firefox.desktop\n\
+             x-scheme-handler/http=firefox.desktop\n\
+             x-scheme-handler/https=firefox.desktop\n",
+        )
+        .unwrap();
+        let _ = self.adopt(Scan {
+            db: hyprforge_mime::MimeDb::load_from(&[data], std::slice::from_ref(&mimeapps)),
+            yours: yours_in(&mimeapps),
+        });
+        let _ = self.update(Message::Searched("png".into()));
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         (
             DefaultAppsModule {
@@ -559,7 +612,9 @@ impl SettingsModule for DefaultAppsModule {
                 hint_text("Nothing installed opens these", scale).into()
             } else {
                 styled_dropdown(
-                    pick_list(choices, prepared.current.clone(), move |choice| Message::Chosen(index, choice)),
+                    choices,
+                    prepared.current.clone(),
+                    move |choice| Message::Chosen(index, choice),
                     scale,
                 )
             };
@@ -592,35 +647,31 @@ fn group<'a>(label: &str, body: Element<'a, Message>, scale: FontScale) -> Eleme
     column![section_label(label, scale), body].spacing(spacing::SM).into()
 }
 
-/// A dropdown in the shared inset style, one width for all of them so the
-/// rows line up however long an application's name is.
-fn styled_dropdown<'a, T, L, V>(
-    list: iced::widget::PickList<'a, T, L, V, Message>,
+/// The shared dropdown at one width, so the rows line up however long an
+/// application's name is. With no default chosen the desktop opens the
+/// file with whatever registered for it, so the blank says that — in the
+/// same words the empty search result uses.
+fn styled_dropdown<'a>(
+    choices: Vec<Choice>,
+    current: Option<Choice>,
+    on_select: impl Fn(Choice) -> Message + 'a,
     scale: FontScale,
-) -> Element<'a, Message>
-where
-    T: ToString + PartialEq + Clone + 'a,
-    L: std::borrow::Borrow<[T]> + 'a,
-    V: std::borrow::Borrow<T> + 'a,
-{
-    // Blank said nothing; with no default chosen the desktop opens the
-    // file with whatever registered for it, so the placeholder says that
-    // — in the same words the empty search result uses.
-    list.placeholder("Not chosen — whatever registered for it")
-        .style(dropdown_style)
-        .menu_style(dropdown_menu_style)
-        .text_size(scale.apply(13.0))
-        .width(Length::Fixed(scale.apply(280.0)))
-        .into()
+) -> Element<'a, Message> {
+    dropdown_saying(
+        choices,
+        current,
+        "Not chosen — whatever registered for it",
+        on_select,
+        ControlWidth::L,
+        scale,
+    )
 }
 
 impl DefaultAppsModule {
     /// The search box and the rows it found.
     fn search_view(&self, scale: FontScale) -> Element<'_, Message> {
-        let mut found = column![text_input("Search all file types\u{2026}", &self.search)
-            .on_input(Message::Searched)
-            .padding(spacing::SM)
-            .style(inset_input_style)]
+        let mut found = column![text_field("Search all file types\u{2026}", &self.search, ControlWidth::L, scale)
+            .on_input(Message::Searched)]
         .spacing(spacing::MD);
 
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
@@ -630,9 +681,9 @@ impl DefaultAppsModule {
             } else {
                 let mime = prepared.mime.clone();
                 styled_dropdown(
-                    pick_list(prepared.choices.clone(), prepared.current.clone(), move |choice| {
-                        Message::TypeChosen(mime.clone(), choice)
-                    }),
+                    prepared.choices.clone(),
+                    prepared.current.clone(),
+                    move |choice| Message::TypeChosen(mime.clone(), choice),
                     scale,
                 )
             };

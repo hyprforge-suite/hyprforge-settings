@@ -29,16 +29,17 @@ use hyprforge_appearance::storage::Appearance;
 use hyprforge_core::hlconfig::import::{Discovered, Live};
 use hyprforge_core::hlconfig::{Invalid, Setting, Value};
 use hyprforge_core::lua_setup;
+use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::theme::{self, spacing, FontScale};
 use hyprforge_ui::widgets::{
-    chip, config_line, dropdown_menu_style, dropdown_style, hero_card,
-    hint_text, inset_input_style, meta_text, primary_button, scaled_text, secondary_button,
+    chip, config_line, dropdown, dropdown_saying, hero_card,
+    hint_text, text_field, meta_text, primary_button, scaled_text, secondary_button,
     section, section_label, setting_list, setting_row, toggle, Tint,
 };
 use crate::modules::setup_notice::setup_notice;
 use crate::module::SettingsModule;
 use crate::modules::catalog_screen;
-use iced::widget::{checkbox, column, container, pick_list, row, text_input};
+use iced::widget::{checkbox, column, container, row};
 use iced::{Element, Length, Task};
 use std::collections::BTreeMap;
 
@@ -781,10 +782,8 @@ impl SettingsModule for AppearanceModule {
         // hid animation rows with no visible box explaining why.
         if self.tab != Tab::Theme {
             content = content.push(
-                text_input("Filter settings…", &self.filter)
-                    .on_input(Message::FilterChanged)
-                    .padding(spacing::SM)
-                    .style(hyprforge_ui::widgets::inset_input_style),
+                text_field("Filter settings…", &self.filter, ControlWidth::L, scale)
+                    .on_input(Message::FilterChanged),
             );
         }
 
@@ -859,19 +858,13 @@ impl AppearanceModule {
             .cloned()
             .or_else(|| current.clone())
             .unwrap_or_default();
-        let width = Length::Fixed(scale.apply(260.0));
-
         let control: Element<'_, Message> = match setting.kind {
             DesktopKind::Enum(choices) => {
                 let options: Vec<String> = choices.iter().map(|c| c.to_string()).collect();
                 let selected = current.clone().filter(|c| options.contains(c));
-                pick_list(options, selected, move |choice: String| {
+                dropdown(options, selected, move |choice: String| {
                     Message::DesktopChosen(key, choice)
-                })
-                .style(dropdown_style)
-                .menu_style(dropdown_menu_style)
-                .width(width)
-                .into()
+                }, ControlWidth::M, scale)
             }
             // A scan that hasn't returned, or found nothing, falls back
             // to a text field rather than an empty dropdown — a setting
@@ -885,13 +878,9 @@ impl AppearanceModule {
                     current.as_deref(),
                 );
                 let selected = current.clone().filter(|c| options.contains(c));
-                pick_list(options, selected, move |choice: String| {
+                dropdown(options, selected, move |choice: String| {
                     Message::DesktopChosen(key, choice)
-                })
-                .style(dropdown_style)
-                .menu_style(dropdown_menu_style)
-                .width(width)
-                .into()
+                }, ControlWidth::M, scale)
             }
             DesktopKind::Font if !self.installed.fonts.is_empty() => {
                 let (family, size) = desktop::split_font(current.as_deref().unwrap_or(""));
@@ -906,29 +895,20 @@ impl AppearanceModule {
                     .cloned()
                     .unwrap_or_else(|| size.map(|s| s.to_string()).unwrap_or_default());
                 row![
-                    pick_list(options, selected, move |choice: String| {
+                    dropdown(options, selected, move |choice: String| {
                         Message::FontFamilyChosen(key, choice)
-                    })
-                    .style(dropdown_style)
-                    .menu_style(dropdown_menu_style)
-                    .width(Length::Fixed(scale.apply(200.0))),
-                    text_input("size", &shown_size)
+                    }, ControlWidth::M, scale),
+                    text_field("size", &shown_size, ControlWidth::S, scale)
                         .on_input(move |raw| Message::FontSizeChanged(key, raw))
-                        .on_submit(Message::FontSizeSubmitted(key))
-                        .padding(spacing::SM)
-                        .style(inset_input_style)
-                        .width(Length::Fixed(scale.apply(60.0))),
+                        .on_submit(Message::FontSizeSubmitted(key)),
                 ]
                 .spacing(spacing::SM)
                 .align_y(iced::Alignment::Center)
                 .into()
             }
-            _ => text_input("", &shown)
+            _ => text_field("", &shown, ControlWidth::M, scale)
                 .on_input(move |raw| Message::DesktopDraftChanged(key, raw))
                 .on_submit(Message::DesktopCommit(key))
-                .padding(spacing::SM)
-                .style(inset_input_style)
-                .width(width)
                 .into(),
         };
 
@@ -1140,21 +1120,17 @@ impl AppearanceModule {
             let for_submit = leaf.clone();
             let for_curve = leaf.clone();
             let mut controls = row![
-                text_input("speed", &shown_speed)
+                text_field("speed", &shown_speed, ControlWidth::S, scale)
                     .on_input(move |raw| Message::AnimationSpeedChanged(for_speed.clone(), raw))
-                    .on_submit(Message::AnimationSpeedSubmitted(for_submit.clone()))
-                    .padding(spacing::SM)
-                    .style(inset_input_style)
-                    .width(Length::Fixed(scale.apply(70.0))),
-                pick_list(
+                    .on_submit(Message::AnimationSpeedSubmitted(for_submit.clone())),
+                dropdown_saying(
                     curve_names.clone(),
                     Some(current.bezier.clone()).filter(|b| curve_names.contains(b)),
+                    "curve",
                     move |name: String| Message::AnimationCurveChosen(for_curve.clone(), name),
-                )
-                .placeholder("curve")
-                .style(dropdown_style)
-                .menu_style(dropdown_menu_style)
-                .width(Length::Fixed(scale.apply(150.0))),
+                    ControlWidth::M,
+                    scale,
+                ),
                 toggle(current.enabled, scale)
                     .on_toggle(move |b| Message::AnimationToggled(for_toggle.clone(), b)),
             ]

@@ -25,7 +25,9 @@ use crate::modules::setting_rows::labelled;
 use hyprforge_session::storage::Session;
 use hyprforge_session::{autostart, environment, gestures, permissions};
 use hyprforge_session::setup::{HyprConfig, SetupPlan};
-use iced::widget::{column, container, pick_list, row, text_input, Space};
+use hyprforge_ui::density::ControlWidth;
+use hyprforge_ui::widgets::{dropdown, text_field};
+use iced::widget::{column, container, row, Space};
 use iced::{Element, Length, Task};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -106,6 +108,27 @@ pub struct SessionModule {
 }
 
 impl SessionModule {
+    /// What the offscreen render shows of one Session list: a single
+    /// finished entry, typed into the entry just added and stored (not
+    /// saved — nothing reaches disk). The lists read from this machine's
+    /// config are cleared first, so the entry is the only one.
+    #[cfg(test)]
+    pub(crate) fn render_fixture(&mut self, tab: Tab, fields: &[(Field, &str)]) {
+        self.stored = Session::default();
+        self.drafts.clear();
+        self.tab = tab;
+        let _ = self.update(Message::Added(tab));
+        let index = match tab {
+            Tab::Autostart => self.stored.autostart.programs.len(),
+            Tab::Environment => self.stored.environment.variables.len(),
+            Tab::Gestures => self.stored.gestures.gestures.len(),
+            Tab::Permissions => self.stored.permissions.rules.len(),
+        } - 1;
+        for (field, value) in fields {
+            self.apply_draft(index, *field, value);
+        }
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         let (stored, store_unreadable) = match hyprforge_session::storage::load(&session_toml()) {
             Ok(stored) => (stored, None),
@@ -608,30 +631,25 @@ impl SessionModule {
                 entry_head(Tab::Autostart, i, title_or(&program.command, "New program"), program.enabled, &problems, scale),
                 labelled(
                     "Command",
-                    text_input("waybar", &self.draft(i, Field::Command, &program.command))
+                    text_field("waybar", &self.draft(i, Field::Command, &program.command), ControlWidth::L, scale)
                         .on_input(move |v| Message::Changed(i, Field::Command, v))
                         .on_submit(Message::Commit)
-                        .style(hyprforge_ui::widgets::inset_input_style)
-                        .padding(spacing::SM)
                         .into(),
                     scale,
                 ),
                 labelled(
                     "Note",
-                    text_input("why this is here", &self.draft(i, Field::Note, &program.note))
+                    text_field("why this is here", &self.draft(i, Field::Note, &program.note), ControlWidth::L, scale)
                         .on_input(move |v| Message::Changed(i, Field::Note, v))
                         .on_submit(Message::Commit)
-                        .style(hyprforge_ui::widgets::inset_input_style)
-                        .padding(spacing::SM)
                         .into(),
                     scale,
                 ),
                 labelled(
                     "When",
-                    pick_list(whens, Some(program.when.label().to_string()), move |v: String| {
+                    dropdown(whens, Some(program.when.label().to_string()), move |v: String| {
                         Message::Chose(Tab::Autostart, i, "when", v)
-                    })
-                    .into(),
+                    }, ControlWidth::M, scale),
                     scale,
                 ),
             ]
@@ -657,21 +675,17 @@ impl SessionModule {
                 entry_head(Tab::Environment, i, title_or(&variable.name, "New variable"), variable.enabled, &problems, scale),
                 labelled(
                     "Name",
-                    text_input("GTK_THEME", &self.draft(i, Field::Name, &variable.name))
+                    text_field("GTK_THEME", &self.draft(i, Field::Name, &variable.name), ControlWidth::M, scale)
                         .on_input(move |v| Message::Changed(i, Field::Name, v))
                         .on_submit(Message::Commit)
-                        .style(hyprforge_ui::widgets::inset_input_style)
-                        .padding(spacing::SM)
                         .into(),
                     scale,
                 ),
                 labelled(
                     "Value",
-                    text_input("", &self.draft(i, Field::Value, &variable.value))
+                    text_field("", &self.draft(i, Field::Value, &variable.value), ControlWidth::L, scale)
                         .on_input(move |v| Message::Changed(i, Field::Value, v))
                         .on_submit(Message::Commit)
-                        .style(hyprforge_ui::widgets::inset_input_style)
-                        .padding(spacing::SM)
                         .into(),
                     scale,
                 ),
@@ -719,38 +733,31 @@ impl SessionModule {
                 entry_head(Tab::Gestures, i, format!("{}-finger {}", gesture.fingers, gesture.direction), gesture.enabled, &problems, scale),
                 labelled(
                     "Fingers",
-                    text_input("3", &self.draft(i, Field::Fingers, gesture.fingers))
+                    text_field("3", &self.draft(i, Field::Fingers, gesture.fingers), ControlWidth::S, scale)
                         .on_input(move |v| Message::Changed(i, Field::Fingers, v))
                         .on_submit(Message::Commit)
-                        .style(hyprforge_ui::widgets::inset_input_style)
-                        .padding(spacing::SM)
-                        .width(Length::Fixed(70.0))
                         .into(),
                     scale,
                 ),
                 labelled(
                     "Direction",
-                    pick_list(directions, Some(gesture.direction.clone()), move |v: String| {
+                    dropdown(directions, Some(gesture.direction.clone()), move |v: String| {
                         Message::Chose(Tab::Gestures, i, "direction", v)
-                    })
-                    .into(),
+                    }, ControlWidth::M, scale),
                     scale,
                 ),
                 labelled(
                     "Does",
-                    pick_list(actions, Some(gesture.action.clone()), move |v: String| {
+                    dropdown(actions, Some(gesture.action.clone()), move |v: String| {
                         Message::Chose(Tab::Gestures, i, "action", v)
-                    })
-                    .into(),
+                    }, ControlWidth::M, scale),
                     scale,
                 ),
                 labelled(
                     "While holding",
-                    text_input("SUPER", &self.draft(i, Field::Mods, &gesture.mods))
+                    text_field("SUPER", &self.draft(i, Field::Mods, &gesture.mods), ControlWidth::M, scale)
                         .on_input(move |v| Message::Changed(i, Field::Mods, v))
                         .on_submit(Message::Commit)
-                        .style(hyprforge_ui::widgets::inset_input_style)
-                        .padding(spacing::SM)
                         .into(),
                     scale,
                 ),
@@ -761,11 +768,9 @@ impl SessionModule {
             if let Some(argument) = gestures::action_argument(&gesture.action) {
                 fields = fields.push(labelled(
                     argument,
-                    text_input("", &self.draft(i, Field::Argument, &gesture.argument))
+                    text_field("", &self.draft(i, Field::Argument, &gesture.argument), ControlWidth::L, scale)
                         .on_input(move |v| Message::Changed(i, Field::Argument, v))
                         .on_submit(Message::Commit)
-                        .style(hyprforge_ui::widgets::inset_input_style)
-                        .padding(spacing::SM)
                         .into(),
                     scale,
                 ));
@@ -794,28 +799,24 @@ impl SessionModule {
                 entry_head(Tab::Permissions, i, title_or(&rule.binary, "New rule"), rule.enabled, &problems, scale),
                 labelled(
                     "Program",
-                    text_input("/usr/bin/grim", &self.draft(i, Field::Binary, &rule.binary))
+                    text_field("/usr/bin/grim", &self.draft(i, Field::Binary, &rule.binary), ControlWidth::L, scale)
                         .on_input(move |v| Message::Changed(i, Field::Binary, v))
                         .on_submit(Message::Commit)
-                        .style(hyprforge_ui::widgets::inset_input_style)
-                        .padding(spacing::SM)
                         .into(),
                     scale,
                 ),
                 labelled(
                     "May",
-                    pick_list(types, Some(rule.r#type.clone()), move |v: String| {
+                    dropdown(types, Some(rule.r#type.clone()), move |v: String| {
                         Message::Chose(Tab::Permissions, i, "type", v)
-                    })
-                    .into(),
+                    }, ControlWidth::M, scale),
                     scale,
                 ),
                 labelled(
                     "Answer",
-                    pick_list(modes, Some(rule.mode.to_string()), move |v: String| {
+                    dropdown(modes, Some(rule.mode.to_string()), move |v: String| {
                         Message::Chose(Tab::Permissions, i, "mode", v)
-                    })
-                    .into(),
+                    }, ControlWidth::M, scale),
                     scale,
                 ),
             ]

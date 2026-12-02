@@ -17,16 +17,17 @@
 
 use std::path::Path;
 use hyprforge_tray::Prefs as TrayPrefs;
+use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::theme::{spacing, FontScale};
 use hyprforge_ui::widgets::{
-    divider, dropdown_menu_style, dropdown_style, hero_card, hint_text,
-    inset_input_style, meta_text, primary_button, scaled_text, secondary_button, section,
+    divider, dropdown, hero_card, hint_text,
+    text_field, meta_text, primary_button, scaled_text, secondary_button, section,
     section_label, setting_list, setting_row, toggle, Tint,
 };
 use crate::module::SettingsModule;
 use hyprforge_ecosystem::apply::{self, Applied};
 use hyprforge_ecosystem::{idle, import, portal, sunset, wallpaper};
-use iced::widget::{checkbox, column, container, pick_list, row, text_input, Space};
+use iced::widget::{checkbox, column, container, row, Space};
 use iced::{Element, Length, Task};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -321,6 +322,25 @@ pub struct DesktopModule {
 type PendingRetire = (Tab, PathBuf, Vec<(usize, usize)>);
 
 impl DesktopModule {
+    /// What the offscreen render shows of Wallpaper: one picture on every
+    /// screen, under a home that does not exist. The entries and the image
+    /// list are replaced wholesale — the ones read from this machine's
+    /// config carry its user's home — and nothing is saved.
+    #[cfg(test)]
+    pub(crate) fn render_fixture_wallpaper(&mut self) {
+        const DIR: &str = "/home/voldemort/Pictures/Wallpapers";
+        self.wallpapers.entries = vec![wallpaper::Entry {
+            monitor: String::new(),
+            path: format!("{DIR}/Eye.png"),
+            fit_mode: wallpaper::FitMode::default(),
+            timeout: None,
+            random_order: false,
+            recursive: false,
+        }];
+        self.images = vec![format!("{DIR}/Eye.png"), format!("{DIR}/Snake.png")];
+        self.drafts.clear();
+    }
+
     pub fn new() -> (Self, Task<Message>) {
         // A failure here must never look like "you've configured
         // nothing": that reading is what turns one bad parse into a wiped
@@ -1260,10 +1280,10 @@ impl DesktopModule {
                 rows.len(),
                 "Screen",
                 None,
-                dropdown(pick_list(monitors, selected, move |choice: String| {
+                dropdown(monitors, selected, move |choice: String| {
                     let value = if choice == ALL_MONITORS { String::new() } else { choice };
                     Message::WallpaperChanged(i, Field::Monitor, value)
-                }), scale),
+                }, ControlWidth::M, scale),
                 scale,
             ));
 
@@ -1273,9 +1293,10 @@ impl DesktopModule {
                 "Image or folder",
                 None,
                 dropdown(
-                    pick_list(images, Some(entry.path.clone()).filter(|p| !p.is_empty()), move |choice: String| {
-                        Message::WallpaperChanged(i, Field::Path, choice)
-                    }),
+                    images,
+                    Some(entry.path.clone()).filter(|p| !p.is_empty()),
+                    move |choice: String| Message::WallpaperChanged(i, Field::Path, choice),
+                    ControlWidth::L,
                     scale,
                 ),
                 scale,
@@ -1286,9 +1307,9 @@ impl DesktopModule {
                 rows.len(),
                 "Fit",
                 None,
-                dropdown(pick_list(modes, Some(entry.fit_mode.to_string()), move |choice: String| {
+                dropdown(modes, Some(entry.fit_mode.to_string()), move |choice: String| {
                     Message::WallpaperChanged(i, Field::FitMode, choice)
-                }), scale),
+                }, ControlWidth::M, scale),
                 scale,
             ));
 
@@ -1299,12 +1320,9 @@ impl DesktopModule {
                     rows.len(),
                     "Change every (seconds)",
                     None,
-                    short_field(
-                        text_input("30", &self.draft(i, Field::Timeout, entry.timeout.map(|t| t.to_string()).unwrap_or_default()))
-                            .on_input(move |v| Message::WallpaperChanged(i, Field::Timeout, v))
-                            .on_submit(Message::Commit),
-                        scale,
-                    ),
+                    text_field("30", &self.draft(i, Field::Timeout, entry.timeout.map(|t| t.to_string()).unwrap_or_default()), ControlWidth::S, scale)
+                        .on_input(move |v| Message::WallpaperChanged(i, Field::Timeout, v))
+                        .on_submit(Message::Commit),
                     scale,
                 ));
                 rows.push(setting_row(
@@ -1467,32 +1485,30 @@ impl DesktopModule {
                 )
                 .into(),
             ),
-            field(
-                text_input(
-                    &format!("{} (the portal's default)", portal::DEFAULT_MAX_FPS),
-                    &self.draft(
-                        0,
-                        Field::MaxFps,
-                        self.portal.max_fps.map(|f| f.to_string()).unwrap_or_default(),
-                    ),
-                )
-                .on_input(move |v| Message::PortalChanged(Field::MaxFps, v)),
+            text_field(
+                &format!("{} (the portal's default)", portal::DEFAULT_MAX_FPS),
+                &self.draft(
+                    0,
+                    Field::MaxFps,
+                    self.portal.max_fps.map(|f| f.to_string()).unwrap_or_default(),
+                ),
+                ControlWidth::M,
                 scale,
-            ),
+            )
+            .on_input(move |v| Message::PortalChanged(Field::MaxFps, v)),
             scale,
         ));
         rows.push(setting_row(
             rows.len(),
             "Share picker",
             None,
-            field(
-                text_input(
-                    portal::DEFAULT_PICKER,
-                    &self.draft(0, Field::PickerBinary, &self.portal.custom_picker_binary),
-                )
-                .on_input(move |v| Message::PortalChanged(Field::PickerBinary, v)),
+            text_field(
+                portal::DEFAULT_PICKER,
+                &self.draft(0, Field::PickerBinary, &self.portal.custom_picker_binary),
+                ControlWidth::L,
                 scale,
-            ),
+            )
+            .on_input(move |v| Message::PortalChanged(Field::PickerBinary, v)),
             scale,
         ));
         rows.push(setting_row(
@@ -1500,9 +1516,10 @@ impl DesktopModule {
             "Pointer in the stream",
             None,
             dropdown(
-                pick_list(portal::CursorMode::ALL, Some(self.portal.cursor_mode), |mode| {
-                    Message::PortalCursorMode(mode)
-                }),
+                portal::CursorMode::ALL,
+                Some(self.portal.cursor_mode),
+                Message::PortalCursorMode,
+                ControlWidth::M,
                 scale,
             ),
             scale,
@@ -1614,36 +1631,27 @@ impl DesktopModule {
                     0,
                     "From",
                     None,
-                    short_field(
-                        text_input("21:00", &self.draft(i, Field::Time, &profile.time))
-                            .on_input(move |v| Message::ProfileChanged(i, Field::Time, v))
-                            .on_submit(Message::Commit),
-                        scale,
-                    ),
+                    text_field("21:00", &self.draft(i, Field::Time, &profile.time), ControlWidth::S, scale)
+                        .on_input(move |v| Message::ProfileChanged(i, Field::Time, v))
+                        .on_submit(Message::Commit),
                     scale,
                 ),
                 setting_row(
                     1,
                     "Temperature (K)",
                     None,
-                    short_field(
-                        text_input("6500", &self.draft(i, Field::Temperature, profile.temperature))
-                            .on_input(move |v| Message::ProfileChanged(i, Field::Temperature, v))
-                            .on_submit(Message::Commit),
-                        scale,
-                    ),
+                    text_field("6500", &self.draft(i, Field::Temperature, profile.temperature), ControlWidth::S, scale)
+                        .on_input(move |v| Message::ProfileChanged(i, Field::Temperature, v))
+                        .on_submit(Message::Commit),
                     scale,
                 ),
                 setting_row(
                     2,
                     "Brightness",
                     None,
-                    short_field(
-                        text_input("1.0", &self.draft(i, Field::Gamma, profile.gamma))
-                            .on_input(move |v| Message::ProfileChanged(i, Field::Gamma, v))
-                            .on_submit(Message::Commit),
-                        scale,
-                    ),
+                    text_field("1.0", &self.draft(i, Field::Gamma, profile.gamma), ControlWidth::S, scale)
+                        .on_input(move |v| Message::ProfileChanged(i, Field::Gamma, v))
+                        .on_submit(Message::Commit),
                     scale,
                 ),
                 setting_row(
@@ -1703,36 +1711,27 @@ impl DesktopModule {
                     0,
                     "After (seconds)",
                     None,
-                    short_field(
-                        text_input("300", &self.draft(i, Field::IdleTimeout, listener.timeout))
-                            .on_input(move |v| Message::ListenerChanged(i, Field::IdleTimeout, v))
-                            .on_submit(Message::Commit),
-                        scale,
-                    ),
+                    text_field("300", &self.draft(i, Field::IdleTimeout, listener.timeout), ControlWidth::S, scale)
+                        .on_input(move |v| Message::ListenerChanged(i, Field::IdleTimeout, v))
+                        .on_submit(Message::Commit),
                     scale,
                 ),
                 setting_row(
                     1,
                     "Run",
                     None,
-                    field(
-                        text_input("loginctl lock-session", &self.draft(i, Field::OnTimeout, &listener.on_timeout))
-                            .on_input(move |v| Message::ListenerChanged(i, Field::OnTimeout, v))
-                            .on_submit(Message::Commit),
-                        scale,
-                    ),
+                    text_field("loginctl lock-session", &self.draft(i, Field::OnTimeout, &listener.on_timeout), ControlWidth::L, scale)
+                        .on_input(move |v| Message::ListenerChanged(i, Field::OnTimeout, v))
+                        .on_submit(Message::Commit),
                     scale,
                 ),
                 setting_row(
                     2,
                     "On return",
                     None,
-                    field(
-                        text_input("", &self.draft(i, Field::OnResume, &listener.on_resume))
-                            .on_input(move |v| Message::ListenerChanged(i, Field::OnResume, v))
-                            .on_submit(Message::Commit),
-                        scale,
-                    ),
+                    text_field("", &self.draft(i, Field::OnResume, &listener.on_resume), ControlWidth::L, scale)
+                        .on_input(move |v| Message::ListenerChanged(i, Field::OnResume, v))
+                        .on_submit(Message::Commit),
                     scale,
                 ),
                 setting_row(
@@ -1767,12 +1766,9 @@ impl DesktopModule {
                 general.len(),
                 label,
                 None,
-                field(
-                    text_input("", value)
-                        .on_input(move |v| Message::GeneralCommandChanged(field_name, v))
-                        .on_submit(Message::Commit),
-                    scale,
-                ),
+                text_field("", value, ControlWidth::L, scale)
+                    .on_input(move |v| Message::GeneralCommandChanged(field_name, v))
+                    .on_submit(Message::Commit),
                 scale,
             ));
         }
@@ -1880,45 +1876,6 @@ fn tray_unavailable_row<'a>(scale: FontScale) -> Element<'a, Message> {
         scale,
     )
 }
-
-/// A dropdown in the shared inset style, one width for every dropdown on
-/// these pages so their rows line up.
-fn dropdown<'a, T, L, V>(
-    list: iced::widget::PickList<'a, T, L, V, Message>,
-    scale: FontScale,
-) -> Element<'a, Message>
-where
-    T: ToString + PartialEq + Clone + 'a,
-    L: std::borrow::Borrow<[T]> + 'a,
-    V: std::borrow::Borrow<T> + 'a,
-{
-    list.style(dropdown_style)
-        .menu_style(dropdown_menu_style)
-        .width(Length::Fixed(scale.apply(CONTROL_WIDTH)))
-        .into()
-}
-
-/// A text field in the inset style, a dropdown's width — for a command
-/// or a path.
-fn field<'a>(input: iced::widget::TextInput<'a, Message>, scale: FontScale) -> Element<'a, Message> {
-    input
-        .padding(spacing::SM)
-        .style(inset_input_style)
-        .width(Length::Fixed(scale.apply(CONTROL_WIDTH)))
-        .into()
-}
-
-/// A text field for a number or a time — as narrow as what goes in it.
-fn short_field<'a>(input: iced::widget::TextInput<'a, Message>, scale: FontScale) -> Element<'a, Message> {
-    input
-        .padding(spacing::SM)
-        .style(inset_input_style)
-        .width(Length::Fixed(scale.apply(90.0)))
-        .into()
-}
-
-/// How wide these pages' dropdowns and command fields are.
-const CONTROL_WIDTH: f32 = 280.0;
 
 /// The label a `monitor =` of empty means, spelled out — an empty
 /// dropdown entry would read as "not set" rather than "all of them".

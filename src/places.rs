@@ -230,6 +230,17 @@ impl Page {
         }
     }
 
+    /// Whether this page is about one thing that is chosen elsewhere — a
+    /// network, a device — so it is reached from the row that names it and
+    /// from nowhere else: not a link at its parent's foot, not a search
+    /// result, not a `--screen` name. None is yet; the Network and
+    /// Bluetooth passes add the first two.
+    pub fn has_subject(self) -> bool {
+        // `self` is unused until the first page about a subject exists.
+        let _ = self;
+        false
+    }
+
     /// The sub-pages linked from the foot of this page, in order.
     pub fn children(self) -> Vec<Page> {
         self.children_among(Page::ALL)

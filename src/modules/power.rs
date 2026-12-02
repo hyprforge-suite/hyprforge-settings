@@ -16,6 +16,7 @@
 //! its own section, never the whole screen.
 
 use crate::module::{SearchEntry, SettingsModule};
+use crate::modules::reveal;
 use hyprforge_power::backend::{BatteryBackend, InhibitBackend, PowerProfilesBackend};
 use hyprforge_power::keep_awake::{self, Mode};
 use hyprforge_power::{
@@ -375,17 +376,9 @@ pub(crate) enum Row {
     PowerMode,
 }
 
-/// How long a revealed row stays outlined.
-const OUTLINE_FOR: Duration = Duration::from_millis(1500);
-
-/// The outline of a revealed row: one pixel in the dim text colour. Not the
-/// accent, which already means "selected" everywhere else.
-fn outline_style() -> container::Style {
-    container::Style {
-        border: iced::Border { color: theme::text_dim(), width: 1.0, radius: hyprforge_ui::density::card_radius().into() },
-        ..container::Style::default()
-    }
-}
+// The outline and its timer are `reveal`'s, shared with the other pages.
+#[cfg(test)]
+use crate::modules::reveal::outline_style;
 
 /// How many programs "Kept awake by" names before it offers the rest.
 const NAMED: usize = 3;
@@ -562,7 +555,7 @@ where
     /// "Kept awake by" names every program, not the first three.
     holders_expanded: bool,
     /// The row outlined for a moment, and when it was outlined.
-    highlight: Option<(Row, std::time::Instant)>,
+    highlight: Option<reveal::Highlighted<Row>>,
     /// A keep-awake change is running. The switches keep their old
     /// position until the refresh, so a second click would race the first
     /// (two holders being started or stopped at once); it is ignored.
@@ -1110,20 +1103,10 @@ where
                 Task::none()
             }
             Message::Highlight(row) => {
-                let at = std::time::Instant::now();
-                self.highlight = Some((row, at));
-                Task::perform(
-                    async move {
-                        tokio::time::sleep(OUTLINE_FOR).await;
-                        at
-                    },
-                    Message::OutlineEnded,
-                )
+                reveal::start(&mut self.highlight, row, Message::OutlineEnded)
             }
             Message::OutlineEnded(at) => {
-                if self.highlight.is_some_and(|(_, drawn)| drawn == at) {
-                    self.highlight = None;
-                }
+                reveal::end(&mut self.highlight, at);
                 Task::none()
             }
             Message::ProfileSelected(profile) => {
@@ -1209,19 +1192,14 @@ where
         self.clock = Clock::of(format);
     }
 
-    /// Whether `row` is outlined at `now`: revealed less than
-    /// [`OUTLINE_FOR`] ago. Time is an argument so a test can ask it at any
-    /// moment without waiting.
+    /// Whether `row` is outlined at `now` (see [`reveal::is_outlined`]).
     fn outlined(&self, row: Row, now: std::time::Instant) -> bool {
-        self.highlight.is_some_and(|(r, at)| r == row && now.saturating_duration_since(at) < OUTLINE_FOR)
+        reveal::is_outlined(&self.highlight, row, now)
     }
 
     /// `element`, outlined in the dim text colour while `row` is revealed.
     fn outline<'a>(&self, row: Row, element: Element<'a, Message>, now: std::time::Instant) -> Element<'a, Message> {
-        if !self.outlined(row, now) {
-            return element;
-        }
-        container(element).style(|_t: &iced::Theme| outline_style()).into()
+        reveal::outline(element, self.outlined(row, now))
     }
 
     /// The rows of Sleep and hibernate that work today, for the shell to

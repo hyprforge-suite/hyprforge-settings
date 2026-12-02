@@ -10,6 +10,7 @@ pub mod keycapture;
 pub mod layout_canvas;
 pub mod network;
 pub mod power;
+pub mod reveal;
 pub mod rule_summary;
 pub mod session;
 pub mod setup;
@@ -174,48 +175,7 @@ mod evaluation_tests {
     }
 }
 
-/// What a module's tests share for asking a built view questions.
+/// What a module's tests share: asking a built view questions, and running a
+/// task against a mock backend (`testing::outputs`).
 #[cfg(test)]
-pub(crate) mod testing {
-    use iced::advanced::layout::{Limits, Node};
-    use iced::advanced::widget::Tree;
-    use iced::{Element, Size};
-
-    /// The layout of `element` at `width`.
-    pub(crate) fn layout<M>(element: &mut Element<'_, M>, width: f32) -> Node {
-        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
-        let mut tree = Tree::new(element.as_widget());
-        element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(width, 6000.0)))
-    }
-
-    /// Whether every part of `node` is inside the part it belongs to.
-    pub(crate) fn contained(node: &Node) -> bool {
-        let (w, h) = (node.bounds().width, node.bounds().height);
-        node.children().iter().all(|c| {
-            let b = c.bounds();
-            b.x >= -0.01 && b.y >= -0.01 && b.x + b.width <= w + 0.01 && b.y + b.height <= h + 0.01 && contained(c)
-        })
-    }
-
-    /// Moves the pointer to `at`, presses the left button there and lets go.
-    pub(crate) fn press_at<M>(sim: &mut iced_test::Simulator<'_, M>, at: iced::Point) {
-        use iced::mouse::{Button, Event};
-        sim.point_at(at);
-        let _ = sim.simulate([
-            iced::Event::Mouse(Event::CursorMoved { position: at }),
-            iced::Event::Mouse(Event::ButtonPressed(Button::Left)),
-            iced::Event::Mouse(Event::ButtonReleased(Button::Left)),
-        ]);
-    }
-
-    /// Where the row whose label is `label` is centred, down the page.
-    pub(crate) fn row_y<M>(sim: &mut iced_test::Simulator<'_, M>, label: &str) -> f32 {
-        sim.find(label).unwrap_or_else(|_| panic!("a row labelled {label:?}")).bounds().center_y()
-    }
-
-    /// The widest any node in the tree is, among those no wider than `limit`.
-    pub(crate) fn widest_within(node: &Node, limit: f32) -> f32 {
-        let own = if node.bounds().width <= limit + 0.01 { node.bounds().width } else { 0.0 };
-        node.children().iter().map(|c| widest_within(c, limit)).fold(own, f32::max)
-    }
-}
+pub(crate) mod testing;

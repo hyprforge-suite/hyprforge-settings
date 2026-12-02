@@ -1588,6 +1588,51 @@ mod tests {
         assert_eq!(second.units(), 0, "the second click was not taken");
     }
 
+    /// The first test here to run a task rather than count its units: the
+    /// request reaches the backend (the mock's status is the proof, not the
+    /// module's own flag), and the refresh that follows answers with a load.
+    #[test]
+    fn disconnecting_from_wifi_asks_the_backend_and_a_refresh_follows() {
+        use crate::modules::testing::outputs;
+        let (mut m, backend) = module();
+        *backend.status.lock().unwrap() = Some(status(RadioState::On, Some("home")));
+        let sent = outputs(m.update(Message::WifiDisconnect));
+        assert_eq!(sent.len(), 1, "one answer to the one request");
+        assert!(matches!(sent[0], Message::WifiDisconnected(Ok(()))), "the backend did it");
+        assert_eq!(
+            backend.status.lock().unwrap().as_ref().unwrap().connected_to,
+            None,
+            "and the backend, not just the page, is disconnected"
+        );
+        let [answer] = <[Message; 1]>::try_from(sent).expect("one message");
+        let after = outputs(m.update(answer));
+        assert!(!m.wifi_busy, "the button is free again");
+        assert_eq!(after.len(), 1, "one refresh follows");
+        let Message::Loaded(loaded) = &after[0] else { panic!("the refresh is a load") };
+        assert_eq!(loaded.status.as_ref().unwrap().connected_to, None, "and it reads the disconnected state");
+    }
+
+    #[test]
+    fn connecting_a_wired_port_asks_for_that_port_and_a_refresh_follows() {
+        use crate::modules::testing::outputs;
+        let (mut m, backend) = module();
+        *backend.wired.lock().unwrap() =
+            vec![port("enp3s0", WiredState::Disconnected), port("enp4s0", WiredState::Disconnected)];
+        let sent = outputs(m.update(Message::WiredConnect("enp4s0".to_string())));
+        assert!(matches!(sent[..], [Message::WiredChanged(Ok(()))]));
+        {
+            let wired = backend.wired.lock().unwrap();
+            assert_eq!(wired[0].state, WiredState::Disconnected, "the other port was left alone");
+            assert_eq!(wired[1].state, WiredState::Connected, "the one named was connected");
+        }
+        let [answer] = <[Message; 1]>::try_from(sent).expect("one message");
+        let after = outputs(m.update(answer));
+        assert!(m.wired_busy.is_none());
+        let Some(Message::Loaded(loaded)) = after.first() else { panic!("a refresh follows") };
+        let ports = loaded.wired.as_ref().expect("the ports read");
+        assert_eq!(ports[1].state, WiredState::Connected, "and it reads what was done");
+    }
+
     #[test]
     fn a_failed_wifi_disconnect_says_why_and_frees_the_button() {
         let (mut m, _backend) = module();

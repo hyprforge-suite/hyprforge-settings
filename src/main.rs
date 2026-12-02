@@ -1163,7 +1163,7 @@ impl App {
                 // Going somewhere closes the search, whether it was a
                 // result that sent you or the sidebar.
                 self.search_query.clear();
-                self.sync_power_page()
+                self.sync_viewing()
             }
             // One level up, and nowhere from Home or a group's page — which
             // have no level above them.
@@ -1181,7 +1181,7 @@ impl App {
                 self.open_tabs();
                 self.search_query.clear();
                 let mut tasks = Vec::with_capacity(messages.len() + 1);
-                tasks.push(self.sync_power_page());
+                tasks.push(self.sync_viewing());
                 for message in messages {
                     tasks.push(self.update(message));
                 }
@@ -1359,7 +1359,7 @@ impl App {
                         self.search_query.clear();
                     }
                 }
-                Task::batch([self.sync_power_page(), Task::perform(focus_self(), |()| Message::Noop)])
+                Task::batch([self.sync_viewing(), Task::perform(focus_self(), |()| Message::Noop)])
             }
             Message::ShowConfigNames(on) => {
                 self.prefs.show_config_names = on;
@@ -1614,12 +1614,13 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Tells the power module whether Battery and power is the page open:
-    /// its health and day of history are read only while it is, and at once
-    /// when it opens. Called wherever the place changes.
-    fn sync_power_page(&mut self) -> Task<Message> {
-        let viewing = self.place == Place::Page(Page::BatteryAndPower);
-        self.power.update(modules::power::Message::Viewing(viewing)).map(Message::Power)
+    /// Tells each module that does something only while its page is open
+    /// whether that page is the one on screen: for Power, its health and day
+    /// of history are read only while Battery and power is, and at once when
+    /// it opens. Called wherever the place changes.
+    fn sync_viewing(&mut self) -> Task<Message> {
+        let power = self.place == Place::Page(Page::BatteryAndPower);
+        self.power.update(modules::power::Message::Viewing(power)).map(Message::Power)
     }
 
     /// Points Appearance, Desktop and Session at the tab the current page is.
@@ -1712,7 +1713,10 @@ impl App {
         // With names shown a setting found by its label is already a row;
         // listing it again as a key would draw it twice.
         keys.retain(|(_, k)| !settings.iter().any(|(_, e)| e.key == k.key));
-        Results { pages: places::find(query, Page::ALL), settings, keys }
+        // A page about one thing is not a result either: it has no name to
+        // search for until someone has opened it from its row.
+        let findable: Vec<Page> = Page::ALL.iter().copied().filter(|p| !p.has_subject()).collect();
+        Results { pages: places::find(query, &findable), settings, keys }
     }
 
     /// The results, as link rows: pages first, then settings, then (with
@@ -1963,7 +1967,13 @@ impl App {
     fn has_pending(&self, page: Page) -> bool {
         let screen = match body(page) {
             Body::Old(screen) => screen,
-            Body::Composed(composed) => return self.pending_of(Body::Composed(composed).host()).is_some(),
+            // Each composed page says which module's drafts it shows, by
+            // name: asking its host would hand a page the drafts of a
+            // sibling that shares the module (a Sharing page would
+            // show the dot for a Wallpaper draft).
+            Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => {
+                return self.power.pending().is_some();
+            }
         };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
@@ -1991,8 +2001,14 @@ impl App {
 
     /// Whether the settings file behind `page` exists and would not parse.
     fn page_unreadable(&self, page: Page) -> bool {
-        // A composed page reads no settings file of its own.
-        let Some(screen) = body(page).screen() else { return false };
+        let screen = match body(page) {
+            Body::Old(screen) => screen,
+            // The two Power pages read no settings file of their own: the
+            // services they ask answering badly is `Silent`, not
+            // "unreadable". Each composed page decides for itself, so one
+            // that does read a file cannot be missed by falling through.
+            Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => return false,
+        };
         if let Some(tab) = screen.desktop_tab() {
             return self.desktop.unreadable_in(tab);
         }
@@ -2075,7 +2091,13 @@ impl App {
     /// row, through the parent's, to the sub-page the changes are on.
     fn foot_links(&self, page: Page) -> Vec<(Page, bool)> {
         let facts = self.facts();
-        page.children().into_iter().map(|child| (child, states::waiting_under(&facts, child))).collect()
+        // A page about one thing (a network, a device) is reached from a row
+        // that names it, never from a link at a page's foot.
+        page.children()
+            .into_iter()
+            .filter(|child| !child.has_subject())
+            .map(|child| (child, states::waiting_under(&facts, child)))
+            .collect()
     }
 
     /// A page: its body, and under it one link row for each sub-page.

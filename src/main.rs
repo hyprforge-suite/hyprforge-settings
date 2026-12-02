@@ -958,7 +958,7 @@ impl App {
             NetworkModule::new(std::sync::Arc::new(LazyNetworkManagerBackend::new()));
         let (bluetooth, bluetooth_task) =
             BluetoothModule::new(std::sync::Arc::new(LazyBlueZBackend::new()));
-        let (power, power_task) = PowerModule::new(
+        let (mut power, power_task) = PowerModule::new(
             // Keep awake is held by a process of its own, so closing this
             // window no longer turns it off — `hyprforge_power::keep_awake`.
             std::sync::Arc::new(hyprforge_power::DetachedBackend::this_binary().unwrap_or_else(|_| {
@@ -974,6 +974,9 @@ impl App {
         // steps are left.
         let place = INITIAL_PLACE.get().copied().unwrap_or(Place::Home);
         let screen = App::screen_of(place);
+        // Opened on Battery and power (`--screen power`): its first answer
+        // asks for health and history, nothing has been answered yet.
+        let _ = power.update(modules::power::Message::Viewing(place == Place::Page(Page::BatteryAndPower)));
         let (mut appearance, appearance_task) = AppearanceModule::new();
         let (mut desktop, desktop_task) = DesktopModule::new();
         // The same as `open_tabs`, before there is an `App` to call it on.
@@ -1094,7 +1097,7 @@ impl App {
                 // Going somewhere closes the search, whether it was a
                 // result that sent you or the sidebar.
                 self.search_query.clear();
-                Task::none()
+                self.sync_power_page()
             }
             // One level up, and nowhere from Home or a group's page — which
             // have no level above them.
@@ -1111,7 +1114,8 @@ impl App {
                 self.sidebar_overlay = false;
                 self.open_tabs();
                 self.search_query.clear();
-                let mut tasks = Vec::with_capacity(messages.len());
+                let mut tasks = Vec::with_capacity(messages.len() + 1);
+                tasks.push(self.sync_power_page());
                 for message in messages {
                     tasks.push(self.update(message));
                 }
@@ -1289,7 +1293,7 @@ impl App {
                         self.search_query.clear();
                     }
                 }
-                Task::perform(focus_self(), |()| Message::Noop)
+                Task::batch([self.sync_power_page(), Task::perform(focus_self(), |()| Message::Noop)])
             }
             Message::ShowConfigNames(on) => {
                 self.prefs.show_config_names = on;
@@ -1540,6 +1544,14 @@ impl App {
         }
         tasks.push(self.setup.update(msg).map(Message::Setup));
         Task::batch(tasks)
+    }
+
+    /// Tells the power module whether Battery and power is the page open:
+    /// its health and day of history are read only while it is, and at once
+    /// when it opens. Called wherever the place changes.
+    fn sync_power_page(&mut self) -> Task<Message> {
+        let viewing = self.place == Place::Page(Page::BatteryAndPower);
+        self.power.update(modules::power::Message::Viewing(viewing)).map(Message::Power)
     }
 
     /// Points Appearance, Desktop and Session at the tab the current page is.
@@ -3067,6 +3079,30 @@ mod cli_tests {
         });
     }
 
+    /// The power module is told when Battery and power is the open page, by
+    /// every way the place changes: its day of history is read for no other.
+    #[test]
+    fn the_power_module_is_told_when_battery_and_power_opens_and_when_it_closes() {
+        app_in(|app| {
+            app.power.render_fixture_battery(modules::power::BatteryFixture::OnBattery);
+            assert!(!app.power.is_viewing());
+            let _ = app.update(Message::Go(Place::Page(Page::Network)));
+            assert!(!app.power.is_viewing());
+            let _ = app.update(Message::Go(Place::Page(Page::BatteryAndPower)));
+            assert!(app.power.is_viewing());
+            let _ = app.update(Message::Go(Place::Home));
+            assert!(!app.power.is_viewing());
+            let _ = app.update(Message::Reveal(Page::BatteryAndPower, vec![Message::Noop]));
+            assert!(app.power.is_viewing());
+            let _ = app.update(Message::Back);
+            assert!(!app.power.is_viewing(), "up to the group's page");
+            let _ = app.update(Message::ExternalRequest(ipc::Signal::ShowScreen("power".into())));
+            assert!(app.power.is_viewing(), "`--screen power` while a window is open");
+            let _ = app.update(Message::Go(Place::Page(Page::SleepAndHibernate)));
+            assert!(!app.power.is_viewing(), "the Sleep page shows no history");
+        });
+    }
+
     /// Nothing links from Battery and power until three rows would be on
     /// it; a link to a page of two is a detour.
     #[test]
@@ -3898,6 +3934,8 @@ mod render {
             // (that page's list is the fixture's editor).
             app.bluetooth.render_fixture();
             app.power.render_fixture(false);
+            // And its last day and its wear, which the page draws once they are known.
+            app.power.render_fixture_battery(modules::power::BatteryFixture::OnBattery);
             let _ = app.appearance.update(modules::appearance::Message::DesktopLoaded(vec![("color-scheme", "prefer-dark".into())]));
             app.desktop.render_fixture_wallpaper();
             app.default_apps.render_fixture();
@@ -3961,12 +3999,21 @@ mod render {
                     ("held-at-a-limit", HeldAtALimit),
                     ("no-battery", NoBattery),
                     ("service-not-running", ServiceNotRunning),
+                    ("no-history-yet", NoHistoryYet),
+                    ("no-health", NoHealth),
+                    ("history-read-failed", HistoryReadFailed),
                 ] {
                     app.power.render_fixture_battery(state);
                     draw(&app, &shots, &format!("page-battery-and-power-{name}"), 1280.0, 800.0, 1.6);
                     draw(&app, &shots, &format!("page-battery-and-power-{name}-mock"), 1100.0, 760.0, 1.0);
                 }
                 app.power.render_fixture(false);
+                // The same day under a twelve-hour clock format.
+                app.power.render_fixture_battery(OnBattery);
+                app.power.render_fixture_clock("%I:%M %p");
+                draw(&app, &shots, "page-battery-and-power-12-hour", 1280.0, 800.0, 1.6);
+                draw(&app, &shots, "page-battery-and-power-12-hour-mock", 1100.0, 760.0, 1.0);
+                app.power.render_fixture_clock("%H:%M");
             }
             // Sleep and hibernate with Keep awake on, the screen switch under
             // it, and Steam also holding the machine up, then the same with

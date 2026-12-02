@@ -240,6 +240,17 @@ pub fn displays_phrase(screens: &[Monitor]) -> Option<String> {
     }
 }
 
+/// How worn the battery is, in the words the page uses: "86% of new, 207
+/// charge cycles", or the first half when the battery does not count its
+/// cycles — never "0 charge cycles", which would say it is brand new.
+pub fn health_phrase(health: &hyprforge_power::BatteryHealth) -> String {
+    let worn = format!("{}% of new", health.capacity_percent);
+    match health.charge_cycles {
+        Some(cycles) => format!("{worn}, {}", plural(u64::from(cycles), "charge cycle")),
+        None => worn,
+    }
+}
+
 fn plural(n: u64, unit: &str) -> String {
     if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") }
 }

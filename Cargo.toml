@@ -130,6 +130,9 @@ tokio = { version = "1.53", features = [
 ] }
 futures-util = "0.3"
 tracing = "0.1"
+# The hour under the battery chart, in the local timezone: the suite's one
+# clock (the lock screen and greeter use it too).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 # The control socket's own error types (`ipc::IpcError`, `ipc::ClientError`)

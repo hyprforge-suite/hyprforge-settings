@@ -19,17 +19,18 @@ use crate::module::{SearchEntry, SettingsModule};
 use hyprforge_power::backend::{BatteryBackend, InhibitBackend, PowerProfilesBackend};
 use hyprforge_power::keep_awake::{self, Mode};
 use hyprforge_power::{
-    BatteryError, BatteryInfo, BatteryState, InhibitError, InhibitorInfo, PowerProfile,
+    BatteryError, BatteryHealth, BatteryInfo, BatteryState, HistoryPoint, InhibitError, InhibitorInfo, PowerProfile,
     ProfileError, WhatSet,
 };
 use hyprforge_ui::theme::{self, spacing, FontScale};
 use hyprforge_ui::widgets::{
-    hint_text, scaled_text, secondary_button, segmented_choice, setting_list, state_line, toggle, SettingRow, Tint,
+    hint_text, level_chart, scaled_text, secondary_button, section_heading, segmented_choice, setting_list, state_line,
+    toggle, LevelPoint, SettingRow, Tint,
 };
 use iced::widget::{column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How often the screen re-polls all three daemons while it's open, so a
 /// profile switched from a shortcut, or a battery percentage ticking
@@ -115,6 +116,187 @@ pub struct Loaded {
     inhibit: Result<InhibitLoaded, LoadError>,
     battery: Result<Option<BatteryInfo>, LoadError>,
     profiles: Result<ProfilesLoaded, LoadError>,
+}
+
+/// What the battery says that changes slowly: how worn it is, and its last
+/// day. Read together, and not on every poll — a day of history does not
+/// change in ten seconds, and each is a call to UPower.
+#[derive(Debug, Clone)]
+pub struct Extras {
+    health: Option<BatteryHealth>,
+    history: Vec<HistoryPoint>,
+}
+
+async fn load_extras<Bat: BatteryBackend + ?Sized>(battery: &Bat) -> Result<Extras, LoadError> {
+    let health = battery.health().await?;
+    let history = battery.history(CHART_SPAN, CHART_POINTS).await?;
+    Ok(Extras { health, history })
+}
+
+/// The chart's whole width, fixed: so a point's place is a fraction of a
+/// span that can be neither zero nor not-a-number.
+const CHART_SPAN: Duration = Duration::from_secs(24 * 3600);
+/// What is asked of UPower: one reading per quarter hour.
+const CHART_POINTS: u32 = 96;
+/// Less history than this is not a chart, it is a short line.
+const CHART_MIN: Duration = Duration::from_secs(2 * 3600);
+/// The gap between the labels under the chart.
+const CHART_TICK: Duration = Duration::from_secs(4 * 3600);
+/// The chart's height at 100%.
+const CHART_HEIGHT: f32 = 96.0;
+/// How long the last read of health and history is kept before asking
+/// again. 5 minutes is a third of one of the chart's points, so nothing
+/// drawn is ever visibly older than the picture it makes; asked at the first
+/// answer, on Refresh, and whenever a poll finds it older than this — not on
+/// each 10 second poll, which would be thirty times the calls for no
+/// difference on screen.
+const EXTRAS_EVERY: Duration = Duration::from_secs(300);
+
+/// The chart's points from UPower's: a place along the last 24 hours, how
+/// full, and whether plugged in (charging, full, or held at a charge limit).
+/// A reading with no percent is a gap and is passed on as one — the chart
+/// draws nothing across it.
+fn level_points(history: &[HistoryPoint], now: SystemTime) -> Vec<LevelPoint> {
+    let start = now.checked_sub(CHART_SPAN).unwrap_or(now);
+    let points = history
+        .iter()
+        .filter_map(|p| {
+            let along = p.at.duration_since(start).ok()?.as_secs_f32() / CHART_SPAN.as_secs_f32();
+            Some(LevelPoint {
+                at: along.min(1.0),
+                level: p.percent.filter(|v| v.is_finite()).map(|v| (v / 100.0).clamp(0.0, 1.0)),
+                lighter: matches!(
+                    p.state,
+                    BatteryState::Charging | BatteryState::FullyCharged | BatteryState::PendingCharge
+                ),
+            })
+        })
+        .collect();
+    with_sleep_gaps(points)
+}
+
+/// Readings further apart than this are not one line.
+const STEP: Duration = Duration::from_secs(CHART_SPAN.as_secs() / CHART_POINTS as u64);
+/// How many steps apart two readings may be and still be joined.
+///
+/// A judgement: no capture of UPower's history spanning a sleep has been
+/// seen here, so what it records around one (nothing, or a reading as the
+/// machine wakes) is not known. Two and a half steps is more than the jitter
+/// of the sampling and far less than a night.
+const JOINED_WITHIN_STEPS: f32 = 2.5;
+
+/// Two levels this close are the same level: a rounding, not a change.
+const SAME_LEVEL: f32 = 0.01;
+
+/// Whether the battery could have drained or charged between two known
+/// readings without either showing it. UPower records on change, so a
+/// battery held at 100%, or at a charge limit, on AC for a whole night has
+/// no readings for hours and was steady the whole time: both neighbours
+/// plugged in, or the same level, and the line is honest. Otherwise (the
+/// earlier one was discharging and the level moved, or the states differ and
+/// so do the levels) it could have gone anywhere, and the line is not.
+fn could_have_changed_unseen(before: &LevelPoint, after: &LevelPoint) -> bool {
+    let (Some(a), Some(b)) = (before.level, after.level) else { return false };
+    if before.lighter && after.lighter {
+        return false;
+    }
+    (a - b).abs() > SAME_LEVEL
+}
+
+/// `points` (in time order) with a gap put between two known readings more
+/// than [`JOINED_WITHIN_STEPS`] apart when the battery
+/// [could have changed unseen](could_have_changed_unseen) between them, so
+/// a machine that was asleep or off on battery is drawn as missing, not as
+/// a smooth line from the evening to the morning — and one plugged in and
+/// steady is not. A gap UPower already marked is left as it is.
+fn with_sleep_gaps(points: Vec<LevelPoint>) -> Vec<LevelPoint> {
+    let limit = JOINED_WITHIN_STEPS * STEP.as_secs_f32() / CHART_SPAN.as_secs_f32();
+    let mut out: Vec<LevelPoint> = Vec::with_capacity(points.len());
+    for point in points {
+        if let Some(last) = out.last() {
+            if last.level.is_some() && point.level.is_some() && point.at - last.at > limit && could_have_changed_unseen(last, &point) {
+                out.push(LevelPoint { at: (last.at + point.at) / 2.0, level: None, lighter: false });
+            }
+        }
+        out.push(point);
+    }
+    out
+}
+
+/// Whether there is enough to draw: at least two readings, two hours apart
+/// or more. A gap is not a reading.
+fn chart_has_enough(history: &[HistoryPoint]) -> bool {
+    let known = history.iter().filter(|p| p.percent.is_some_and(f32::is_finite));
+    let first = known.clone().map(|p| p.at).min();
+    let last = known.map(|p| p.at).max();
+    match (first, last) {
+        (Some(first), Some(last)) => last.duration_since(first).is_ok_and(|span| span >= CHART_MIN),
+        _ => false,
+    }
+}
+
+/// How the user's clock writes an hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    /// "2 PM".
+    Twelve,
+    /// "14:00".
+    TwentyFour,
+}
+
+impl Clock {
+    /// From the `strftime` string the suite draws its clock with
+    /// (`Theme::clock_format`, what the lock screen shows): twelve-hour when
+    /// it asks for the hour on a twelve-hour clock or for AM/PM (`%I`, `%l`,
+    /// `%p`, `%P`, and `%r`, which is both), twenty-four otherwise. A string
+    /// chrono cannot read as a format falls back to twenty-four too — the
+    /// default clock — rather than guessing which was meant.
+    fn of(format: &str) -> Clock {
+        use chrono::format::{Fixed, Item, Numeric, StrftimeItems};
+        let items: Vec<Item<'_>> = StrftimeItems::new(format).collect();
+        if items.iter().any(|item| matches!(item, Item::Error)) {
+            return Clock::TwentyFour;
+        }
+        let twelve = items.iter().any(|item| {
+            matches!(
+                item,
+                Item::Numeric(Numeric::Hour12, _) | Item::Fixed(Fixed::UpperAmPm | Fixed::LowerAmPm)
+            )
+        });
+        if twelve { Clock::Twelve } else { Clock::TwentyFour }
+    }
+
+    /// The hour at `at` in the machine's timezone, as this clock writes it.
+    /// `None` for a moment that is not a single local time (outside what
+    /// can be represented): the label is left off, not made up.
+    fn label(self, at: SystemTime) -> Option<String> {
+        use chrono::{TimeZone, Timelike};
+        let secs = match at.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => i64::try_from(after.as_secs()).ok()?,
+            Err(before) => -i64::try_from(before.duration().as_secs()).ok()?,
+        };
+        let hour = chrono::Local.timestamp_opt(secs, 0).single()?.hour();
+        Some(match self {
+            Clock::Twelve => format!("{} {}", if hour % 12 == 0 { 12 } else { hour % 12 }, if hour < 12 { "AM" } else { "PM" }),
+            Clock::TwentyFour => format!("{hour:02}:00"),
+        })
+    }
+}
+
+/// The labels under the chart: the hour every four hours from where it
+/// starts, and "Now" at its right end.
+fn chart_ticks(now: SystemTime, clock: Clock) -> Vec<(f32, String)> {
+    let start = now.checked_sub(CHART_SPAN).unwrap_or(now);
+    let mut ticks = Vec::new();
+    let mut at = Duration::ZERO;
+    while at < CHART_SPAN {
+        if let Some(label) = clock.label(start + at) {
+            ticks.push((at.as_secs_f32() / CHART_SPAN.as_secs_f32(), label));
+        }
+        at += CHART_TICK;
+    }
+    ticks.push((1.0, "Now".to_string()));
+    ticks
 }
 
 /// A row of the Sleep and hibernate page that something can bring into
@@ -243,6 +425,13 @@ enum ProfileDisplayState {
 pub enum Message {
     Refresh,
     Loaded(Loaded),
+    /// Battery and power is the page on screen (or no longer): health and
+    /// history are asked for only while it is, and at once when it opens.
+    Viewing(bool),
+    /// Health and the last day's history, with the generation they were
+    /// asked in: dropped, like a poll's, when a mode change has happened
+    /// since.
+    ExtrasLoaded(u64, Result<Extras, LoadError>),
     /// A poll's answer, with the generation it was asked in. One asked
     /// before the last successful mode change is dropped: it describes the
     /// mode before it.
@@ -316,6 +505,24 @@ where
     inhibit_silent: bool,
     battery_silent: bool,
     profiles_silent: bool,
+    /// What the battery reported about its wear, if it did.
+    health: Option<BatteryHealth>,
+    /// The last day's charge, as UPower recorded it.
+    history: Vec<HistoryPoint>,
+    /// The last read of the two above failed: neither is drawn, and what
+    /// they said before is not kept.
+    extras_silent: bool,
+    /// When health and history were last asked for.
+    extras_asked: Option<std::time::Instant>,
+    /// A failure has been retried once already; the next waits out the
+    /// usual five minutes.
+    extras_retried: bool,
+    /// Battery and power is the open page. Nothing else shows a day's
+    /// history, and Home's battery phrase does not use it.
+    viewing: bool,
+    /// How the user's clock writes an hour, from the theme the app started
+    /// with.
+    clock: Clock,
 }
 
 impl<I, Bat, P> PowerModule<I, Bat, P>
@@ -354,6 +561,13 @@ where
             inhibit_silent: false,
             battery_silent: false,
             profiles_silent: false,
+            health: None,
+            history: Vec::new(),
+            extras_silent: false,
+            extras_asked: None,
+            extras_retried: false,
+            viewing: false,
+            clock: Clock::of(&hyprforge_ui::theme::active().clock_format),
         };
         (module, task)
     }
@@ -392,13 +606,25 @@ where
             })
         };
         self.battery = match state {
-            BatteryFixture::OnBattery => info(BatteryState::Discharging, 62, Some(180), None),
+            BatteryFixture::OnBattery
+            | BatteryFixture::NoHistoryYet
+            | BatteryFixture::NoHealth
+            | BatteryFixture::HistoryReadFailed => info(BatteryState::Discharging, 62, Some(180), None),
             BatteryFixture::Charging => info(BatteryState::Charging, 40, None, Some(80)),
             BatteryFixture::HeldAtALimit => info(BatteryState::PendingCharge, 80, None, None),
             BatteryFixture::NoBattery => BatteryDisplayState::NoBattery,
             BatteryFixture::ServiceNotRunning => BatteryDisplayState::Unavailable("not running".into()),
         };
         self.battery_silent = false;
+        let day = sample_day(SystemTime::now());
+        let health = Some(BatteryHealth { capacity_percent: 86, charge_cycles: Some(207) });
+        (self.health, self.history, self.extras_silent) = match state {
+            BatteryFixture::NoHistoryYet => (None, Vec::new(), false),
+            BatteryFixture::NoHealth => (None, day, false),
+            BatteryFixture::HistoryReadFailed => (None, Vec::new(), true),
+            BatteryFixture::NoBattery | BatteryFixture::ServiceNotRunning => (None, Vec::new(), false),
+            _ => (health, day, false),
+        };
         self.profiles = ProfileDisplayState::Ready {
             available: vec![PowerProfile::PowerSaver, PowerProfile::Balanced, PowerProfile::Performance],
             active: PowerProfile::Balanced,
@@ -464,6 +690,29 @@ where
                 Reading::Ready(ProfileFacts { offered: available.len(), active: *active })
             }
         }
+    }
+
+    /// Asks for health and history when there is a battery to ask about and
+    /// the last answer (or failure) is older than [`EXTRAS_EVERY`]. Also
+    /// forgets them when there is no battery, or UPower did not answer for
+    /// it: nothing is drawn from a battery that is not there.
+    fn maybe_extras(&mut self, now: std::time::Instant) -> Task<Message> {
+        if !matches!(self.battery, BatteryDisplayState::Present(_)) || self.battery_silent {
+            self.health = None;
+            self.history = Vec::new();
+            self.extras_silent = false;
+            self.extras_asked = None;
+            return Task::none();
+        }
+        if !self.viewing
+            || self.extras_asked.is_some_and(|at| now.saturating_duration_since(at) < EXTRAS_EVERY)
+        {
+            return Task::none();
+        }
+        self.extras_asked = Some(now);
+        let backend = Arc::clone(&self.battery_backend);
+        let generation = self.generation;
+        Task::perform(async move { load_extras(&*backend).await }, move |result| Message::ExtrasLoaded(generation, result))
     }
 
     fn refresh_task(&self) -> Task<Message> {
@@ -535,7 +784,12 @@ where
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Refresh => self.refresh_task(),
+            Message::Refresh => {
+                // An explicit refresh asks for everything, health and history
+                // included.
+                self.extras_asked = None;
+                self.refresh_task()
+            }
             Message::Polled(generation, loaded) => {
                 if generation != self.generation {
                     return Task::none();
@@ -623,6 +877,47 @@ where
                             tracing::warn!(error = %e.message, "power-profiles-daemon did not answer");
                         }
                         self.profiles_silent = true;
+                    }
+                }
+                self.maybe_extras(std::time::Instant::now())
+            }
+            Message::Viewing(on) => {
+                self.viewing = on;
+                if on { self.maybe_extras(std::time::Instant::now()) } else { Task::none() }
+            }
+            Message::ExtrasLoaded(generation, result) => {
+                if generation != self.generation {
+                    // Asked before a change that has since happened: not
+                    // believed, and asked again at the next poll.
+                    self.extras_asked = None;
+                    return Task::none();
+                }
+                match result {
+                    Ok(extras) => {
+                        if self.extras_silent {
+                            tracing::debug!("UPower's health and history answer again");
+                        }
+                        self.extras_silent = false;
+                        self.extras_retried = false;
+                        self.health = extras.health;
+                        self.history = extras.history;
+                    }
+                    Err(e) => {
+                        if !self.extras_silent {
+                            tracing::warn!(error = %e.message, "UPower did not answer for health and history");
+                        }
+                        // Neither is drawn, and neither is kept: a chart
+                        // from before the failure is a stale one.
+                        self.extras_silent = true;
+                        self.health = None;
+                        self.history = Vec::new();
+                        // One transient failure must not hide the chart for
+                        // five minutes: the next poll tries once more, and
+                        // only a second failure waits out the cadence.
+                        if !self.extras_retried {
+                            self.extras_retried = true;
+                            self.extras_asked = None;
+                        }
                     }
                 }
                 Task::none()
@@ -769,6 +1064,18 @@ where
         self.outlined(row, std::time::Instant::now())
     }
 
+    /// For the shell's tests: whether Battery and power is the page open.
+    #[cfg(test)]
+    pub(crate) fn is_viewing(&self) -> bool {
+        self.viewing
+    }
+
+    /// Draws the chart's hours as `format` (a `strftime` clock) says.
+    #[cfg(test)]
+    pub(crate) fn render_fixture_clock(&mut self, format: &str) {
+        self.clock = Clock::of(format);
+    }
+
     /// Whether `row` is outlined at `now`: revealed less than
     /// [`OUTLINE_FOR`] ago. Time is an argument so a test can ask it at any
     /// moment without waiting.
@@ -875,15 +1182,55 @@ where
                     fill,
                 );
                 page = page.push(state_line(Some(mark), crate::states::battery_phrase(&info), None, scale));
+                // The last day, on the page itself and not in a card (the
+                // chart's fill assumes the page behind it). Not drawn at
+                // all without two hours of readings, and never from a read
+                // that failed.
+                if self.chart_is_drawn() {
+                    let at = SystemTime::now();
+                    page = page.push(
+                        column![
+                            section_heading("Last 24 hours", scale),
+                            // Its ends are the row labels' and the controls',
+                            // not the list's own edge, which hangs the
+                            // gutter further out (s04).
+                            container(level_chart(level_points(&self.history, at), chart_ticks(at, self.clock), CHART_HEIGHT, scale))
+                                .padding(iced::Padding {
+                                    left: hyprforge_ui::density::row_gutter(scale) + scale.apply(4.0),
+                                    right: scale.apply(4.0),
+                                    ..iced::Padding::ZERO
+                                }),
+                        ]
+                        .spacing(spacing::SM),
+                    );
+                }
             }
         }
         if let Some(mode) = self.power_mode_row(scale, now) {
             rows.push(mode);
         }
+        // Only when the battery said how worn it is: one that reports
+        // nothing has no row, not "100%" and not "0 cycles".
+        if let (Some(health), BatteryHead::Line(_)) = (&self.health, self.battery_head()) {
+            rows.push(
+                SettingRow::new("Battery health", scale)
+                    .control(
+                        scaled_text(crate::states::health_phrase(health), hyprforge_ui::density::VALUE_TEXT_BASE, scale)
+                            .color(theme::text_dim()),
+                    )
+                    .into(),
+            );
+        }
         if !rows.is_empty() {
             page = page.push(setting_list(rows));
         }
         page.into()
+    }
+
+    /// Whether the last day is drawn: UPower answered for it, and recorded
+    /// enough to make a line.
+    fn chart_is_drawn(&self) -> bool {
+        !self.extras_silent && chart_has_enough(&self.history)
     }
 
     /// What leads the page, from what UPower last said. A failed read is
@@ -960,6 +1307,28 @@ where
     }
 }
 
+/// A day of UPower history for a laptop, invented: a quarter-hour apart,
+/// ending at `now`. Down from 52% for six hours; charging for three; held at
+/// 80% for five (a charge limit); asleep for an hour and a half (readings
+/// missing); then down again to 62%.
+#[cfg(test)]
+pub(crate) fn sample_day(now: SystemTime) -> Vec<HistoryPoint> {
+    let start = now - CHART_SPAN;
+    (0..=96u32)
+        .map(|i| {
+            let hours = i as f32 / 4.0;
+            let (percent, state) = match hours {
+                h if h < 6.0 => (Some(52.0 - 12.0 * h / 6.0), BatteryState::Discharging),
+                h if h < 9.0 => (Some(40.0 + 40.0 * (h - 6.0) / 3.0), BatteryState::Charging),
+                h if h < 14.0 => (Some(80.0), BatteryState::PendingCharge),
+                h if h < 15.5 => (None, BatteryState::Unknown),
+                h => (Some(80.0 - 18.0 * (h - 15.5) / 8.5), BatteryState::Discharging),
+            };
+            HistoryPoint { at: start + Duration::from_secs(u64::from(i) * 900), percent, state }
+        })
+        .collect()
+}
+
 /// The battery states the offscreen render draws.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
@@ -969,6 +1338,12 @@ pub(crate) enum BatteryFixture {
     HeldAtALimit,
     NoBattery,
     ServiceNotRunning,
+    /// On battery, nothing recorded yet, and no health.
+    NoHistoryYet,
+    /// On battery with a day recorded, and no health to report.
+    NoHealth,
+    /// On battery, and the read of health and history failed.
+    HistoryReadFailed,
 }
 
 /// What leads Battery and power.
@@ -1012,7 +1387,7 @@ fn battery_tint(state: BatteryState, low: bool) -> Tint {
 /// showing the service as unavailable after it comes back. Keep awake's
 /// backend, `hyprforge_power::DetachedBackend`, connects the same way.
 pub struct LazyUPowerBackend {
-    inner: tokio::sync::Mutex<Option<Arc<hyprforge_power::UPowerBackend>>>,
+    inner: tokio::sync::Mutex<Option<Arc<dyn BatteryBackend>>>,
 }
 
 impl LazyUPowerBackend {
@@ -1020,12 +1395,19 @@ impl LazyUPowerBackend {
         LazyUPowerBackend { inner: tokio::sync::Mutex::new(None) }
     }
 
-    async fn get(&self) -> Result<Arc<hyprforge_power::UPowerBackend>, BatteryError> {
+    /// Already connected to `backend`: for the test that asks what this
+    /// forwards, which cannot connect to the real UPower.
+    #[cfg(test)]
+    fn connected_to(backend: Arc<dyn BatteryBackend>) -> Self {
+        LazyUPowerBackend { inner: tokio::sync::Mutex::new(Some(backend)) }
+    }
+
+    async fn get(&self) -> Result<Arc<dyn BatteryBackend>, BatteryError> {
         let mut slot = self.inner.lock().await;
         if let Some(backend) = slot.as_ref() {
             return Ok(backend.clone());
         }
-        let backend = Arc::new(hyprforge_power::UPowerBackend::connect().await?);
+        let backend: Arc<dyn BatteryBackend> = Arc::new(hyprforge_power::UPowerBackend::connect().await?);
         *slot = Some(backend.clone());
         Ok(backend)
     }
@@ -1041,6 +1423,17 @@ impl Default for LazyUPowerBackend {
 impl BatteryBackend for LazyUPowerBackend {
     async fn battery(&self) -> Result<Option<BatteryInfo>, BatteryError> {
         self.get().await?.battery().await
+    }
+
+    // Both have default bodies in the trait that answer "not known" and an
+    // empty history, so a wrapper that forgets them compiles and tells the
+    // page, for a real battery, that it says nothing. Forwarded.
+    async fn health(&self) -> Result<Option<BatteryHealth>, BatteryError> {
+        self.get().await?.health().await
+    }
+
+    async fn history(&self, span: Duration, points: u32) -> Result<Vec<HistoryPoint>, BatteryError> {
+        self.get().await?.history(span, points).await
     }
 }
 
@@ -1657,6 +2050,31 @@ mod tests {
         assert!(m.highlight.is_none());
     }
 
+    /// The lazy wrapper is what the app runs on, and a trait method it does
+    /// not forward falls through to the trait's default — "not known",
+    /// an empty history — which for a real battery is a silent lie. Every
+    /// method of the trait must reach what is behind it.
+    #[tokio::test]
+    async fn the_lazy_upower_backend_forwards_health_and_history() {
+        use hyprforge_power::{BatteryHealth, HistoryPoint};
+        let behind = Arc::new(BatteryMockBackend::new());
+        *behind.battery.lock().unwrap() = Some(battery_info(BatteryState::Discharging, 62));
+        *behind.health.lock().unwrap() = Some(BatteryHealth { capacity_percent: 86, charge_cycles: Some(207) });
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        *behind.history.lock().unwrap() =
+            vec![HistoryPoint { at, percent: Some(62.0), state: BatteryState::Discharging }];
+        let lazy = LazyUPowerBackend::connected_to(behind.clone());
+        assert_eq!(lazy.battery().await.unwrap().map(|b| b.percentage), Some(62));
+        assert_eq!(
+            lazy.health().await.unwrap(),
+            Some(BatteryHealth { capacity_percent: 86, charge_cycles: Some(207) }),
+            "health is what the battery reported, not the trait's 'not known'"
+        );
+        let history = lazy.history(Duration::from_secs(24 * 3600), 96).await.unwrap();
+        assert_eq!(history.len(), 1, "history is what UPower recorded, not the trait's empty one");
+        assert_eq!(history[0].percent, Some(62.0));
+    }
+
     // --- Battery and power ---------------------------------------------------
 
     fn with_battery(m: &mut TestModule, battery: Result<Option<BatteryInfo>, LoadError>, modes: &[PowerProfile]) {
@@ -1826,15 +2244,273 @@ mod tests {
         assert_eq!(m.update(Message::ProfileSelected(PowerProfile::Balanced)).units(), 1);
     }
 
+    /// The row is the battery's to give: drawn when it said how worn it is,
+    /// and otherwise there is no row — not "100%", not "0 cycles".
     #[test]
     fn battery_health_is_absent_until_the_battery_reports_its_capacity() {
-        // `BatteryInfo` carries a percentage and times, no capacity or
-        // cycle count: there is nothing to say, so no row says it.
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(Some(battery_info(BatteryState::Discharging, 62))), &THREE);
+        let without = view_height(&m);
+        m.health = Some(BatteryHealth { capacity_percent: 86, charge_cycles: Some(207) });
+        assert!(view_height(&m) > without, "a row more once the battery reports");
+        // A read that failed drops it with the chart: nothing from before.
+        let _ = m.update(Message::ExtrasLoaded(
+            m.generation,
+            Err(LoadError::from(BatteryError::TimedOut(Duration::from_secs(5)))),
+        ));
+        assert_eq!(m.health, None);
+        assert_eq!(view_height(&m), without);
+        // And with no battery there is nothing to be worn.
+        m.health = Some(BatteryHealth { capacity_percent: 86, charge_cycles: None });
+        with_battery(&mut m, Ok(None), &THREE);
+        assert_eq!(m.health, None);
+        // The words: cycles only when counted, singular at one.
+        use crate::states::health_phrase;
+        let said = |capacity_percent, charge_cycles| health_phrase(&BatteryHealth { capacity_percent, charge_cycles });
+        assert_eq!(said(86, Some(207)), "86% of new, 207 charge cycles");
+        assert_eq!(said(100, Some(1)), "100% of new, 1 charge cycle");
+        assert_eq!(said(91, None), "91% of new", "an uncounted battery is not 'new'");
+        // What has no backend yet is still not drawn.
         let source = include_str!("power.rs");
-        for word in ["Battery health", "Last 24 hours", "Used the most battery"] {
+        for word in ["Used the most battery", "Stop charging at"] {
             let drawn = format!("SettingRow::new(\"{}{}", &word[..4], &word[4..]);
             assert!(!source.contains(&drawn), "{word} is drawn before anything can fill it");
         }
+    }
+
+    #[test]
+    fn hours_are_written_the_way_the_users_clock_format_writes_them() {
+        for (format, clock) in [
+            ("%H:%M", Clock::TwentyFour),
+            ("%H:%M:%S", Clock::TwentyFour),
+            ("", Clock::TwentyFour),
+            ("%I:%M %p", Clock::Twelve),
+            ("%l:%M", Clock::Twelve),
+            ("%p", Clock::Twelve),
+            ("%P", Clock::Twelve),
+            ("%r", Clock::Twelve),
+            ("%a %-I:%M%P", Clock::Twelve),
+            // A literal percent sign is not the conversion after it.
+            ("%%I %H", Clock::TwentyFour),
+            // Not a format chrono can read: the default clock, not a guess.
+            ("%Q %I", Clock::TwentyFour),
+            ("%", Clock::TwentyFour),
+        ] {
+            assert_eq!(Clock::of(format), clock, "{format:?}");
+        }
+        let now = SystemTime::now();
+        let twelve: Vec<_> = chart_ticks(now, Clock::Twelve).into_iter().map(|t| t.1).collect();
+        let twenty_four: Vec<_> = chart_ticks(now, Clock::TwentyFour).into_iter().map(|t| t.1).collect();
+        assert_eq!(twelve.last().map(String::as_str), Some("Now"));
+        assert_eq!(twenty_four.last().map(String::as_str), Some("Now"));
+        for label in &twelve[..6] {
+            let (hour, half) = label.split_once(' ').expect("an hour and AM or PM");
+            assert!(matches!(half, "AM" | "PM") && (1..=12).contains(&hour.parse::<u32>().unwrap()), "{label}");
+        }
+        for label in &twenty_four[..6] {
+            let (hour, minutes) = label.split_once(':').expect("an hour and minutes");
+            assert!(hour.len() == 2 && hour.parse::<u32>().unwrap() < 24 && minutes == "00", "{label}");
+        }
+        // Four hours between labels on either clock.
+        let hours = |labels: &[String]| labels[..6].iter().map(|l| l.split([' ', ':']).next().unwrap().parse::<u32>().unwrap()).collect::<Vec<_>>();
+        let h24 = hours(&twenty_four);
+        assert!(h24.windows(2).all(|w| (w[0] + 4) % 24 == w[1]), "{h24:?}");
+    }
+
+    #[test]
+    fn a_failed_read_of_health_and_history_is_tried_once_more_at_the_next_poll_and_then_waits() {
+        let (mut m, _i, _b, _p) = module();
+        let _ = m.update(Message::Viewing(true));
+        let loaded = || loaded_ready(None, Vec::new(), Some(battery_info(BatteryState::Discharging, 62)), THREE.to_vec(), PowerProfile::Balanced);
+        let timed_out = || Err(LoadError::from(BatteryError::TimedOut(Duration::from_secs(5))));
+        assert_eq!(m.update(Message::Loaded(loaded())).units(), 1);
+        let _ = m.update(Message::ExtrasLoaded(m.generation, timed_out()));
+        assert!(m.extras_silent && !m.chart_is_drawn());
+        assert_eq!(m.update(Message::Loaded(loaded())).units(), 1, "the next poll tries once more");
+        let _ = m.update(Message::ExtrasLoaded(m.generation, timed_out()));
+        assert_eq!(m.update(Message::Loaded(loaded())).units(), 0, "a second failure waits out the five minutes");
+        assert_eq!(m.maybe_extras(m.extras_asked.unwrap() + Duration::from_secs(301)).units(), 1);
+        // A read that works puts the one retry back.
+        let _ = m.update(Message::ExtrasLoaded(m.generation, Ok(Extras { health: None, history: sample_day(SystemTime::now()) })));
+        assert!(!m.extras_silent && m.chart_is_drawn());
+        let _ = m.update(Message::ExtrasLoaded(m.generation, timed_out()));
+        assert_eq!(m.update(Message::Loaded(loaded())).units(), 1, "a new failure gets its retry again");
+    }
+
+    #[test]
+    fn health_and_history_are_asked_only_while_battery_and_power_is_open_and_at_once_when_it_opens() {
+        let (mut m, _i, _b, _p) = module();
+        let loaded = || loaded_ready(None, Vec::new(), Some(battery_info(BatteryState::Discharging, 62)), THREE.to_vec(), PowerProfile::Balanced);
+        // Some other page is open: polls come and go, nothing is asked.
+        for _ in 0..3 {
+            assert_eq!(m.update(Message::Loaded(loaded())).units(), 0);
+        }
+        assert_eq!(m.maybe_extras(std::time::Instant::now() + Duration::from_secs(3600)).units(), 0, "not in an hour either");
+        // Opening the page asks at once: nothing is held.
+        assert_eq!(m.update(Message::Viewing(true)).units(), 1);
+        assert_eq!(m.update(Message::Viewing(true)).units(), 0, "and not again within five minutes");
+        let _ = m.update(Message::Viewing(false));
+        assert_eq!(m.update(Message::Loaded(loaded())).units(), 0, "away again: nothing");
+        // Back with the answer old: asked at once. Young: not.
+        assert_eq!(m.update(Message::Viewing(true)).units(), 0);
+        m.extras_asked = std::time::Instant::now().checked_sub(Duration::from_secs(600));
+        let _ = m.update(Message::Viewing(false));
+        assert_eq!(m.update(Message::Viewing(true)).units(), 1);
+        // No battery: opening the page has nothing to ask about.
+        let (mut desk, _i, _b, _p) = module();
+        let _ = desk.update(Message::Loaded(loaded_ready(None, Vec::new(), None, THREE.to_vec(), PowerProfile::Balanced)));
+        assert_eq!(desk.update(Message::Viewing(true)).units(), 0);
+    }
+
+    #[test]
+    fn a_night_powered_off_is_a_gap_in_the_chart_not_a_line_across_it() {
+        let step = 1.0 / 96.0;
+        let hours = |h: f32| h * 4.0 * step;
+        let reading = |at: f32, level: f32, lighter: bool| LevelPoint { at, level: Some(level), lighter };
+        let draining = |n: f32, level: f32| reading(n * step, level, false);
+        let none = |n: f32| LevelPoint { at: n * step, level: None, lighter: false };
+        let gaps = |points: Vec<LevelPoint>| with_sleep_gaps(points).iter().filter(|p| p.level.is_none()).count();
+        // Steady readings on battery, then a jump of 30 steps (seven and a
+        // half hours) to a lower level, then steady again.
+        let joined = with_sleep_gaps(vec![
+            draining(0.0, 0.62),
+            draining(1.0, 0.61),
+            draining(2.0, 0.60),
+            draining(32.0, 0.40),
+            draining(33.0, 0.39),
+        ]);
+        assert_eq!(joined.len(), 6, "one gap put in");
+        assert_eq!(joined[3].level, None);
+        assert!(joined[2].at < joined[3].at && joined[3].at < joined[4].at, "between the two, in order");
+        // Just under 2.5 steps is still one line; a little more is not.
+        assert_eq!(gaps(vec![draining(0.0, 0.6), draining(2.4, 0.5)]), 0);
+        assert_eq!(gaps(vec![draining(0.0, 0.6), draining(2.6, 0.5)]), 1);
+        // A gap UPower marked is left as it is, however long.
+        let marked = with_sleep_gaps(vec![draining(0.0, 0.5), none(1.0), none(20.0), draining(21.0, 0.4)]);
+        assert_eq!(marked.len(), 4);
+
+        // UPower records on change. Plugged in and steady for a night: no
+        // readings for hours, and nothing was hidden by that.
+        assert_eq!(gaps(vec![reading(0.0, 1.0, true), reading(hours(8.0), 1.0, true)]), 0, "full on AC for 8 hours");
+        assert_eq!(gaps(vec![reading(0.0, 0.8, true), reading(hours(8.0), 0.8, true)]), 0, "held at a charge limit");
+        assert_eq!(gaps(vec![reading(0.0, 0.4, true), reading(hours(6.0), 0.8, true)]), 0, "charging the whole time on AC");
+        // Where it could have drained or charged unseen, it is a gap.
+        assert_eq!(gaps(vec![draining(0.0, 0.60), reading(hours(6.0), 0.40, false)]), 1, "60% then 40% six hours on");
+        assert_eq!(gaps(vec![draining(0.0, 0.60), reading(hours(6.0), 0.80, true)]), 1, "discharging, then charging");
+        assert_eq!(gaps(vec![reading(0.0, 0.80, true), reading(hours(6.0), 0.40, false)]), 1, "plugged in, then drained");
+        // Discharging and the same level (within 1%) hours later: nothing
+        // moved, so nothing is missing.
+        assert_eq!(gaps(vec![draining(0.0, 0.50), reading(hours(3.0), 0.505, false)]), 0);
+        assert_eq!(gaps(vec![draining(0.0, 0.50), reading(hours(3.0), 0.53, false)]), 1, "3% is a change");
+
+        // And the page's own points go through it.
+        let now = SystemTime::now();
+        let at = |minutes_ago: u64, percent: f32| HistoryPoint {
+            at: now - Duration::from_secs(minutes_ago * 60),
+            percent: Some(percent),
+            state: BatteryState::Discharging,
+        };
+        let points = level_points(&[at(600, 60.0), at(585, 59.0), at(120, 40.0), at(105, 39.0)], now);
+        assert_eq!(points.iter().filter(|p| p.level.is_none()).count(), 1);
+    }
+
+    #[test]
+    fn the_chart_is_absent_with_less_than_two_hours_of_history() {
+        let now = SystemTime::now();
+        let at = |minutes: u64, percent: Option<f32>| HistoryPoint {
+            at: now - Duration::from_secs(minutes * 60),
+            percent,
+            state: BatteryState::Discharging,
+        };
+        assert!(!chart_has_enough(&[]), "nothing recorded yet");
+        assert!(!chart_has_enough(&[at(0, Some(60.0))]), "one reading");
+        assert!(!chart_has_enough(&[at(100, Some(70.0)), at(0, Some(60.0))]), "an hour and 40 minutes");
+        assert!(!chart_has_enough(&[at(300, None), at(0, Some(60.0))]), "a gap is not a reading");
+        assert!(chart_has_enough(&[at(120, Some(70.0)), at(0, Some(60.0))]), "two hours is enough");
+        // The page draws nothing for it, and does not fail.
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(Some(battery_info(BatteryState::Discharging, 62))), &THREE);
+        let _ = m.update(Message::ExtrasLoaded(
+            m.generation,
+            Ok(Extras { health: None, history: vec![at(60, Some(70.0)), at(0, Some(60.0))] }),
+        ));
+        assert!(!m.chart_is_drawn());
+        let _ = m.update(Message::ExtrasLoaded(m.generation, Ok(Extras { health: None, history: sample_day(now) })));
+        assert!(m.chart_is_drawn());
+        // A failed read is no chart, not the last one.
+        let _ = m.update(Message::ExtrasLoaded(m.generation, Err(LoadError::from(BatteryError::Unavailable))));
+        assert!(!m.chart_is_drawn());
+        assert!(m.history.is_empty());
+    }
+
+    #[test]
+    fn the_chart_is_built_from_the_sample_history_with_its_gap_kept() {
+        let now = SystemTime::now();
+        let day = sample_day(now);
+        let points = level_points(&day, now);
+        assert_eq!(points.len(), day.len(), "every reading is a point");
+        assert!(points.iter().all(|p| (0.0..=1.0).contains(&p.at)), "each inside the day");
+        assert!(points.windows(2).all(|w| w[0].at < w[1].at), "in time order");
+        assert!(points[0].at.abs() < 1e-3 && (points[96].at - 1.0).abs() < 1e-3, "the day fixed at 24 hours");
+        // The hour and a half asleep is no reading: a gap, not 0%.
+        let gap: Vec<_> = points.iter().filter(|p| p.level.is_none()).collect();
+        assert_eq!(gap.len(), 6, "{gap:?}");
+        assert!(points.iter().filter_map(|p| p.level).all(|l| l > 0.3), "no cliff to empty");
+        // Plugged in — charging, and held at the limit — is the lighter fill.
+        let lighter: Vec<_> = points.iter().enumerate().filter(|(_, p)| p.lighter).map(|(i, _)| i).collect();
+        assert_eq!(lighter.first(), Some(&24), "from the start of the charge at hour 6");
+        assert_eq!(lighter.last(), Some(&55), "to the end of the stretch held at 80%");
+        assert!((points[40].level.unwrap() - 0.8).abs() < 1e-3, "held at 80%");
+        // Full counts as plugged in; a reading older than the day is dropped.
+        let old = HistoryPoint { at: now - Duration::from_secs(25 * 3600), percent: Some(50.0), state: BatteryState::Discharging };
+        let full = HistoryPoint { at: now, percent: Some(100.0), state: BatteryState::FullyCharged };
+        let two = level_points(&[old, full], now);
+        assert_eq!(two.len(), 1);
+        assert!(two[0].lighter);
+        // The ticks: every four hours from the left, and Now at the right.
+        let ticks = chart_ticks(now, Clock::TwentyFour);
+        assert_eq!(ticks.last(), Some(&(1.0, "Now".to_string())));
+        assert_eq!(ticks.len(), 7, "six hours and Now");
+        assert!((ticks[1].0 - 1.0 / 6.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn health_and_history_are_asked_at_the_first_answer_and_then_only_every_five_minutes() {
+        let (mut m, _i, _b, _p) = module();
+        let _ = m.update(Message::Viewing(true));
+        let loaded = || loaded_ready(None, Vec::new(), Some(battery_info(BatteryState::Discharging, 62)), THREE.to_vec(), PowerProfile::Balanced);
+        assert_eq!(m.update(Message::Loaded(loaded())).units(), 1, "the first answer asks");
+        for _ in 0..30 {
+            assert_eq!(m.update(Message::Loaded(loaded())).units(), 0, "a ten second poll does not");
+        }
+        let asked = m.extras_asked.unwrap();
+        assert_eq!(m.maybe_extras(asked + Duration::from_secs(299)).units(), 0);
+        assert_eq!(m.maybe_extras(asked + Duration::from_secs(301)).units(), 1, "stale: asked again");
+        let _ = m.update(Message::Refresh);
+        assert_eq!(m.update(Message::Loaded(loaded())).units(), 1, "an explicit refresh asks at once");
+        // A machine with no battery has nothing to ask about.
+        let (mut desk, _i, _b, _p) = module();
+        assert_eq!(desk.update(Message::Loaded(loaded_ready(None, Vec::new(), None, THREE.to_vec(), PowerProfile::Balanced))).units(), 0);
+        // And the call is the backend's own: what the mock holds comes back.
+        let behind = Arc::new(BatteryMockBackend::new());
+        *behind.history.lock().unwrap() = sample_day(SystemTime::now());
+        let extras = load_extras(&*behind).await.unwrap();
+        assert_eq!(extras.history.len(), 97);
+        assert_eq!(extras.health, None);
+        *behind.unavailable.lock().unwrap() = true;
+        assert!(load_extras(&*behind).await.is_err(), "a failure is an error, not an empty day");
+    }
+
+    #[test]
+    fn an_answer_for_health_and_history_asked_before_a_mode_change_is_dropped_and_asked_again() {
+        let (mut m, _i, _b, _p) = module();
+        with_battery(&mut m, Ok(Some(battery_info(BatteryState::Discharging, 62))), &THREE);
+        let asked = m.generation;
+        let _ = m.update(Message::ProfileSelected(PowerProfile::Performance));
+        let _ = m.update(Message::ProfileSet(PowerProfile::Performance, Ok(())));
+        let _ = m.update(Message::ExtrasLoaded(asked, Ok(Extras { health: None, history: sample_day(SystemTime::now()) })));
+        assert!(m.history.is_empty(), "not believed");
+        assert_eq!(m.extras_asked, None, "so the next poll asks again");
     }
 
     #[test]

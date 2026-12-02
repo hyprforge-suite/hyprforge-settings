@@ -109,14 +109,31 @@ pub struct Loaded {
     profiles: Result<ProfilesLoaded, LoadError>,
 }
 
+/// The hint under the Keep awake switch: nothing at all when no one else
+/// is keeping the machine awake. "Also" only when our own switch is on:
+/// with it off, they are the only ones.
+fn others_summary(count: usize, ours_on: bool) -> Option<String> {
+    match count {
+        0 => None,
+        n => {
+            let plural = if n == 1 { "" } else { "s" };
+            let also = if ours_on { "also " } else { "" };
+            Some(format!("{n} other program{plural} {also}keeping this machine awake"))
+        }
+    }
+}
+
 async fn load_inhibit<I: InhibitBackend + ?Sized>(backend: &I) -> Result<InhibitLoaded, LoadError> {
     let held = backend.held().await?;
     let all = backend.list_inhibitors().await?;
     // Neither this screen's own lock nor keep awake's holder is "someone
     // else": the holder is what this toggle starts, wherever it runs.
+    // And a `delay` lock is nobody keeping anything awake: it postpones
+    // sleep for a few seconds of cleanup (`InhibitorInfo::keeps_awake`).
     let others = all
         .into_iter()
         .filter(|i| i.who != KEEP_AWAKE_WHO && i.who != hyprforge_power::keep_awake::HOLDER_WHO)
+        .filter(InhibitorInfo::keeps_awake)
         .collect();
     Ok(InhibitLoaded { held, others })
 }
@@ -418,16 +435,15 @@ where
                 scale,
             )],
             InhibitDisplayState::Ready { held, others } => {
-                let summary = if others.is_empty() {
-                    "Nothing else is preventing sleep.".to_string()
-                } else {
-                    let plural = if others.len() == 1 { "" } else { "es" };
-                    format!("{} other process{plural} also preventing sleep", others.len())
-                };
+                // No hint when nothing else is keeping it awake, rather
+                // than "nothing else is": a browser's video holds a
+                // Wayland or ScreenSaver inhibitor logind never sees, so
+                // that would be a claim this screen cannot make.
+                let summary = others_summary(others.len(), held.is_some());
                 let mut rows = vec![setting_row(
                     0,
                     "Keep this machine awake",
-                    Some(hint_text(summary, scale).into()),
+                    summary.map(|text| hint_text(text, scale).into()),
                     toggle(held.is_some(), scale).on_toggle(Message::KeepAwakeToggled),
                     scale,
                 )];
@@ -930,6 +946,41 @@ mod tests {
         // mock's behaviour.
         let loaded = load_inhibit(&*inhibit).await.unwrap();
         assert!(loaded.others.is_empty(), "our own who must be filtered out");
+    }
+
+    /// The six rows logind returned on a real machine are all `delay`
+    /// locks; none of them keeps anything awake, so none is listed and
+    /// the summary (`others_summary`, the text the view draws) is absent.
+    #[tokio::test]
+    async fn the_power_page_names_no_one_when_every_inhibitor_only_delays_sleep() {
+        let (_m, inhibit, _b, _p) = module();
+        *inhibit.others.lock().unwrap() =
+            hyprforge_power::backend::mock::fixtures::list_inhibitors_2026_12_01();
+        let loaded = load_inhibit(&*inhibit).await.unwrap();
+        assert!(loaded.others.is_empty());
+        assert_eq!(others_summary(loaded.others.len(), true), None);
+    }
+
+    #[test]
+    fn the_summary_is_absent_at_none_singular_at_one_and_plural_at_two() {
+        assert_eq!(others_summary(0, true), None);
+        assert_eq!(others_summary(0, false), None);
+        assert_eq!(
+            others_summary(1, false).as_deref(),
+            Some("1 other program keeping this machine awake")
+        );
+        assert_eq!(
+            others_summary(2, false).as_deref(),
+            Some("2 other programs keeping this machine awake")
+        );
+        assert_eq!(
+            others_summary(1, true).as_deref(),
+            Some("1 other program also keeping this machine awake")
+        );
+        assert_eq!(
+            others_summary(2, true).as_deref(),
+            Some("2 other programs also keeping this machine awake")
+        );
     }
 
     // --- power profile selection (mock only — never the real daemon) -----

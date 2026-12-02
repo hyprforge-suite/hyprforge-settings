@@ -195,6 +195,9 @@ pub enum Message {
     WiredConnect(String),
     WiredDisconnect(String),
     WiredChanged(Result<(), LoadError>),
+    /// The connected Wi-Fi card's Disconnect button.
+    WifiDisconnect,
+    WifiDisconnected(Result<(), LoadError>),
     /// Whether `hyprforge-trayd` should show the network icon.
     ///
     /// Only reachable from a loaded [`TrayPrefs`] — see `tray_row` — so
@@ -229,6 +232,9 @@ pub struct NetworkModule<B: NetworkBackend + 'static> {
     /// The port a Connect or Disconnect is in flight for, so its button
     /// can say so and not be pressed twice.
     wired_busy: Option<String>,
+    /// A Wi-Fi Disconnect is in flight, so its button can say so and not
+    /// be pressed twice.
+    wifi_busy: bool,
     /// `false` on a machine with no Wi-Fi adapter — see
     /// [`LoadError::no_wifi_device`]. Starts `true`: a Wi-Fi section that
     /// disappears once the first load says so is better than one that
@@ -277,6 +283,7 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             saved: Vec::new(),
             wired: Vec::new(),
             wired_busy: None,
+            wifi_busy: false,
             wifi_present: true,
             scanning: false,
             joining: None,
@@ -571,6 +578,24 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 }
                 self.refresh_task()
             }
+            // One at a time, as for a wired port.
+            Message::WifiDisconnect if self.wifi_busy => Task::none(),
+            Message::WifiDisconnect => {
+                self.error = None;
+                self.wifi_busy = true;
+                let backend = Arc::clone(&self.backend);
+                Task::perform(
+                    async move { backend.disconnect().await.map_err(LoadError::from) },
+                    Message::WifiDisconnected,
+                )
+            }
+            Message::WifiDisconnected(result) => {
+                self.wifi_busy = false;
+                if let Err(e) = result {
+                    self.error = Some(e.message);
+                }
+                self.refresh_task()
+            }
             Message::TrayToggled(shown) => {
                 // Read-modify-write, not save-what-`new`-loaded: the Tray
                 // screen (or Bluetooth, or a hand edit) may have changed
@@ -664,13 +689,6 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
 }
 
 impl<B: NetworkBackend + 'static> NetworkModule<B> {
-    /// The Wi-Fi on/off row.
-    ///
-    /// `RadioState::HardwareOff` gets no toggle at all: a rocker switch or
-    /// an Fn key is what has to move, and a control that dispatches a
-    /// D-Bus call which can't possibly change anything is worse than no
-    /// control — it invites clicking it and getting no explanation why
-    /// nothing happened.
     /// The network you are on, leading the page — the mockup's hero card.
     ///
     /// Only for Wi-Fi: a cable is its own row under Wired, where its
@@ -704,6 +722,8 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                     ]
                     .spacing(2.0)
                     .width(Length::Fill),
+                    secondary_button(if self.wifi_busy { "Disconnecting…" } else { "Disconnect" })
+                        .on_press_maybe((!self.wifi_busy).then_some(Message::WifiDisconnect)),
                 ]
                 .spacing(spacing::MD)
                 .align_y(Alignment::Center),
@@ -712,6 +732,13 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
         )
     }
 
+    /// The Wi-Fi on/off row.
+    ///
+    /// `RadioState::HardwareOff` gets no toggle at all: a rocker switch or
+    /// an Fn key is what has to move, and a control that dispatches a
+    /// D-Bus call which can't possibly change anything is worse than no
+    /// control — it invites clicking it and getting no explanation why
+    /// nothing happened.
     fn radio_row(&self, scale: FontScale) -> Element<'_, Message> {
         let radio = self.status.as_ref().map(|s| s.radio);
         debug_assert_eq!(
@@ -1300,6 +1327,33 @@ mod tests {
     }
 
     #[test]
+    fn disconnecting_from_wifi_is_one_request_and_a_second_click_waits_for_it() {
+        let (mut m, _backend) = module();
+        let _ = m.update(Message::Loaded(loaded(
+            status(RadioState::On, Some("home")),
+            vec![ap("home", Security::Wpa2Personal, 70)],
+            vec![],
+        )));
+        let task = m.update(Message::WifiDisconnect);
+        assert!(task.units() > 0, "the first click asks the backend");
+        assert!(m.wifi_busy);
+        let _ = m.view(FontScale::default());
+        let second = m.update(Message::WifiDisconnect);
+        assert_eq!(second.units(), 0, "the second click was not taken");
+    }
+
+    #[test]
+    fn a_failed_wifi_disconnect_says_why_and_frees_the_button() {
+        let (mut m, _backend) = module();
+        let _ = m.update(Message::WifiDisconnect);
+        let _ = m.update(Message::WifiDisconnected(Err(LoadError::from(NetworkError::Refused(
+            "The adapter is busy.".to_string(),
+        )))));
+        assert!(!m.wifi_busy);
+        assert_eq!(m.error.as_deref(), Some("The adapter is busy."));
+    }
+
+    #[test]
     fn a_failed_wired_change_says_why_and_frees_the_buttons() {
         let (mut m, _backend) = module();
         let _ = m.update(Message::WiredConnect("enp3s0".to_string()));
@@ -1579,6 +1633,10 @@ mod tests {
             wired: Ok(vec![]),
         }));
         let _ = m.view(scale); // populated, one connected, one saved
+
+        m.wifi_busy = true;
+        let _ = m.view(scale); // Disconnect in flight on the connected card
+        m.wifi_busy = false;
 
         m.error = Some("a scan failed".to_string());
         let _ = m.view(scale); // error banner over a populated list

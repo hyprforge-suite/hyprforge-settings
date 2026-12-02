@@ -66,8 +66,6 @@ Every sizing is a ratio of the Theme at 100% scale (`hyprforge-ui`'s
   keep.
 - **Windows & workspaces' config block sits above the rows**, not beside
   them: the content column is 880px, and a second column would squeeze both.
-- **The Wi-Fi card has no Disconnect**: the module has no Wi-Fi disconnect
-  action.
 - **Power profiles say what power-profiles-daemon does**, not the mockup's
   "60 Hz, no blur".
 - **No sidebar footer with the config path**: each page writes its own TOML

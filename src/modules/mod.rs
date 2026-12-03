@@ -8,6 +8,7 @@ pub mod displays;
 pub mod input;
 pub mod keycapture;
 pub mod layout_canvas;
+pub mod lists;
 pub mod network;
 pub mod power;
 pub mod reveal;

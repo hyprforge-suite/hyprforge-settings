@@ -26,9 +26,10 @@
 
 use crate::dialog::OpenDialog;
 use crate::module::{SearchEntry, SettingsModule};
+use crate::modules::lists::{dim_row, shown_of};
 use crate::modules::reveal;
 use crate::places::Page;
-use hyprforge_network::backend::{for_display, ConnectionDetails, NetworkBackend, SavedNetwork, Status};
+use hyprforge_network::backend::{for_display, ConnectionDetails, NetworkBackend, SavedNetwork, ScanStamp, Status};
 use hyprforge_network::{
     AccessPoint, NetworkError, Psk, RadioState, Security, Ssid, WiredState, WiredStatus,
 };
@@ -36,10 +37,10 @@ use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::glyph::Mark;
 use hyprforge_ui::theme::{self, FontScale};
 use hyprforge_ui::widgets::{
-    chevron_space, config_line, hint_text, scaled_text, secondary_button, setting_list, text_field, toggle, FormDialog,
-    LinkRow, SettingRow,
+    chevron_space, config_line, hint_text, scaled_text, secondary_button, setting_list, show_more_row, text_field,
+    toggle, FormDialog, LinkRow, SettingRow,
 };
-use iced::widget::{button, column, container, row};
+use iced::widget::{button, column, container, hover, row, Space};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +49,22 @@ use std::time::{Duration, Instant};
 /// open, so a network that appeared or a signal that changed shows up
 /// without anyone asking.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How many networks in range are drawn before "Show N more".
+const FIRST_SHOWN: usize = 6;
+/// "Looking for networks…" is the list's last row only while fewer than this
+/// many are listed: with a screenful there is nothing to wait for.
+const LOOKING_UNTIL: usize = 3;
+/// How often an accepted scan is checked for having finished. NetworkManager's
+/// `RequestScan` answers at once; the scan ends some seconds later, and the
+/// adapter says so by moving `LastScan` on. A check is one bounded read, so
+/// this is a poll with an end and not a wait.
+const SCAN_CHECK_EVERY: Duration = Duration::from_secs(1);
+/// After this long "Looking for networks…" simply goes, and nothing is
+/// claimed — not that something was found, and not that nothing was. It is a
+/// bound on how long a row may say "looking", never a time a scan is believed
+/// to take.
+const SCAN_BOUND: Duration = Duration::from_secs(20);
 
 /// The one row when NetworkManager is not running. Settings' own words:
 /// no program, no command — the library's text names both.
@@ -317,6 +334,20 @@ pub enum Message {
     OpenDetails,
     /// The "Saved networks" row.
     OpenSaved,
+    /// The scan asked for when the page opened was taken, or not, with when
+    /// the adapter had last finished one *before* it was asked (`None`: that
+    /// could not be read, so nothing can be said of what the scan found).
+    /// Carries the visit it was asked in: an answer for a page that has been
+    /// left and come back to is not about this visit.
+    Scanned(u64, Option<Option<ScanStamp>>, Result<(), LoadError>),
+    /// One check of whether the scan has finished: the visit, the moment the
+    /// read came back, and what it read.
+    ScanChecked(u64, Instant, Result<Option<ScanStamp>, LoadError>),
+    /// The list read after the adapter said a scan had finished, asked under
+    /// the generation and the visit it was asked in.
+    ScanPolled(u64, u64, Box<Loaded>),
+    /// "Show N more" under the networks in range.
+    ShowMore,
     /// Carries a [`Psk`] rather than the `String` the text field hands
     /// over, because `Message` derives `Debug` and this variant is
     /// produced on every keystroke. As a `String` it rendered as
@@ -428,6 +459,34 @@ pub struct NetworkModule<B: NetworkBackend + 'static> {
     generation: u64,
     /// Whether the Network page is the one on screen.
     viewing: bool,
+    /// Counts the times the page was opened, so an answer to a scan asked in an
+    /// earlier visit cannot end this visit's "Looking…".
+    visit: u64,
+    /// One scan is asked for each time the page opens, and not again until it
+    /// is left: staying on the page asks for no more.
+    scan_asked: bool,
+    /// The scan was asked for and has not been seen to finish. Drives
+    /// "Looking for networks…"; a scan that was refused ends it at once, and
+    /// [`SCAN_BOUND`] ends it without a claim.
+    looking: bool,
+    /// When the adapter had last finished a scan, read just before this
+    /// visit's was asked for. A scan that had already finished before the
+    /// visit is not this visit's. `None`: it could not be read.
+    scan_before: Option<Option<ScanStamp>>,
+    /// When this visit's scan was asked for: what [`SCAN_BOUND`] counts from.
+    scan_started: Option<Instant>,
+    /// The adapter's `LastScan` moved past `scan_before`: a list read from here
+    /// on is the scan's.
+    scan_advanced: bool,
+    /// A list read after the scan was seen to finish has answered. "No networks
+    /// found" is said only after it, and only while the last read of the list
+    /// answered. A timer never sets this.
+    scan_answered: bool,
+    /// The last read of the networks in range answered. A list that failed to
+    /// read is not a list with nothing in it.
+    access_points_ok: bool,
+    /// "Show N more" was pressed: the whole list is drawn until the page is left.
+    expanded: bool,
     highlight: Option<reveal::Highlighted<Row>>,
 }
 
@@ -470,6 +529,15 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             couldnt: None,
             generation: 0,
             viewing: false,
+            visit: 0,
+            scan_asked: false,
+            looking: false,
+            scan_before: None,
+            scan_started: None,
+            scan_advanced: false,
+            scan_answered: false,
+            access_points_ok: false,
+            expanded: false,
             highlight: None,
         };
         let task = module.refresh_task();
@@ -569,6 +637,157 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
     fn is_the_one_in_use(&self, saved: &SavedNetwork) -> bool {
         self.saved.iter().filter(|s| s.ssid == saved.ssid).count() == 1
     }
+
+    /// Takes one answer from NetworkManager as the page's state.
+    fn apply_poll(&mut self, result: Loaded) -> Task<Message> {
+        self.loading = false;
+        // Any of the five reads can be the one that notices
+        // NetworkManager is gone — the mock fails them all at
+        // once, but the real backend fails whichever call it was
+        // mid-way through. Whichever it is, it wins: an empty
+        // network list must never stand in for this.
+        let unavailable = [
+            result.status.as_ref().err(),
+            result.access_points.as_ref().err(),
+            result.saved.as_ref().err(),
+            result.wired.as_ref().err(),
+            result.details.as_ref().err(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|e| e.unavailable());
+
+        if unavailable {
+            self.unavailable = true;
+            self.status = None;
+            self.access_points.clear();
+            self.saved.clear();
+            self.wired.clear();
+            self.wired_answered = false;
+            self.saved_answered = false;
+            self.details = None;
+            self.joining = None;
+            self.access_points_ok = false;
+            return Task::none();
+        }
+        self.unavailable = false;
+        match result.status {
+            Ok(status) => {
+                self.status_silent = false;
+                // Turned off by a poll: what was typed toward a
+                // password goes with it.
+                if status.radio != RadioState::On {
+                    self.joining = None;
+                }
+                self.status = Some(status);
+            }
+            Err(e) => {
+                self.status_silent = !e.no_wifi_device();
+                tracing::debug!(kind = ?e.kind, "the network status could not be read");
+            }
+        }
+        match result.access_points {
+            Ok(points) => {
+                self.wifi_present = true;
+                self.access_points_ok = true;
+                self.access_points = for_display(points);
+            }
+            // A state, not a failure: the page just has no Wi-Fi.
+            Err(e) if e.no_wifi_device() => {
+                self.wifi_present = false;
+                self.access_points_ok = false;
+                self.access_points.clear();
+            }
+            // The rows from the last answer stay — and say nothing is
+            // known about whether there are none.
+            Err(e) => {
+                self.access_points_ok = false;
+                tracing::debug!(kind = ?e.kind, "the networks in range could not be read");
+            }
+        }
+        match result.wired {
+            Ok(wired) => {
+                self.wired_answered = true;
+                self.wired = wired;
+            }
+            Err(e) => tracing::debug!(kind = ?e.kind, "the wired ports could not be read"),
+        }
+        match result.saved {
+            Ok(saved) => {
+                self.saved_answered = true;
+                self.saved = saved;
+            }
+            Err(e) => tracing::debug!(kind = ?e.kind, "the saved networks could not be read"),
+        }
+        // A failed read of the addresses is said on the network's
+        // page, in place of its facts — never kept stale.
+        match result.details {
+            Ok(details) => {
+                self.details_failed = false;
+                self.details = details;
+            }
+            Err(e) => {
+                tracing::debug!(kind = ?e.kind, "the connection's addresses could not be read");
+                self.details_failed = true;
+                self.details = None;
+            }
+        }
+        // The radio came on behind this page's back (a key, the tray): the
+        // scan this visit asks for is asked now.
+        self.scan_task()
+    }
+
+    /// The one scan a visit asks for, when there is a Wi-Fi radio that is not
+    /// known to be off. Asked at most once per visit: staying on the page, and
+    /// every poll while it is open, ask for no more — a scan briefly slows an
+    /// adapter, which the library's own note on `access_points` is why it is
+    /// separate from reading the list.
+    fn scan_task(&mut self) -> Task<Message> {
+        if !self.viewing || self.scan_asked || self.unavailable || !self.wifi_present {
+            return Task::none();
+        }
+        if self.status.as_ref().is_some_and(|s| s.radio != RadioState::On) {
+            return Task::none();
+        }
+        self.scan_asked = true;
+        self.looking = true;
+        self.scan_started = Some(Instant::now());
+        let (backend, visit) = (Arc::clone(&self.backend), self.visit);
+        Task::perform(
+            async move {
+                // Read before asking, and in this order: after the request the
+                // adapter may already have moved on.
+                let before = backend.last_scan().await.ok();
+                (before, backend.request_scan().await.map_err(LoadError::from))
+            },
+            move |(before, result)| Message::Scanned(visit, before, result),
+        )
+    }
+
+    /// One check of whether the scan has finished, after a short wait.
+    fn scan_check_task(&self) -> Task<Message> {
+        let (backend, visit) = (Arc::clone(&self.backend), self.visit);
+        Task::perform(
+            async move {
+                tokio::time::sleep(SCAN_CHECK_EVERY).await;
+                let read = backend.last_scan().await.map_err(LoadError::from);
+                (Instant::now(), read)
+            },
+            move |(at, read)| Message::ScanChecked(visit, at, read),
+        )
+    }
+
+    /// Whether the list is empty *by an answer*: the first read after an
+    /// accepted scan came back, the last read of the list answered, and
+    /// nothing is in use. Never from a read that failed or one that has not
+    /// happened.
+    fn no_networks_found(&self) -> bool {
+        self.scan_answered
+            && self.access_points_ok
+            && !self.status_silent
+            && self.access_points.is_empty()
+            && self.status.as_ref().is_some_and(|s| s.connected_to.is_none())
+    }
 }
 
 /// Written by hand, and short: the form is shown the way `JoinForm` shows it
@@ -583,6 +802,7 @@ impl<B: NetworkBackend + 'static> std::fmt::Debug for NetworkModule<B> {
             .field("joining", &self.joining)
             .field("connecting", &self.connecting)
             .field("generation", &self.generation)
+            .field("looking", &self.looking)
             .finish_non_exhaustive()
     }
 }
@@ -621,101 +841,88 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                     // was typed toward a password.
                     self.joining = None;
                 }
-                if on && !was { self.refresh_task() } else { Task::none() }
+                if on != was {
+                    // A visit starts and ends clean: the next one asks for its
+                    // own scan, shows the first few again, and says "Looking…"
+                    // until it has an answer of its own.
+                    self.visit += 1;
+                    self.scan_asked = false;
+                    self.looking = false;
+                    self.scan_before = None;
+                    self.scan_started = None;
+                    self.scan_advanced = false;
+                    self.scan_answered = false;
+                    self.expanded = false;
+                }
+                if on && !was { Task::batch([self.refresh_task(), self.scan_task()]) } else { Task::none() }
+            }
+            Message::Scanned(visit, _, _) | Message::ScanChecked(visit, _, _) if visit != self.visit => Task::none(),
+            // Refused ("no scan this time": NetworkManager answers a scan asked
+            // soon after another with an error, and any error is that): the page
+            // reads as if none had been asked for — nothing to wait for, nothing
+            // claimed. Said at `debug`, which is what it deserves.
+            Message::Scanned(_, _, Err(e)) => {
+                tracing::debug!(kind = ?e.kind, "a scan was not taken");
+                self.looking = false;
+                Task::none()
+            }
+            // Taken: look, every so often and for no longer than the bound,
+            // for the adapter to say it has finished.
+            Message::Scanned(_, before, Ok(())) => {
+                self.scan_before = before;
+                self.scan_check_task()
+            }
+            Message::ScanChecked(_, at, read) => {
+                if !self.looking {
+                    return Task::none();
+                }
+                // Only a baseline read before the request and a stamp past it
+                // say the scan finished. A failed read, a refusing backend and
+                // a stamp that has not moved say nothing.
+                let finished = match (&self.scan_before, &read) {
+                    (Some(before), Ok(Some(now))) => now.is_after(*before),
+                    _ => false,
+                };
+                if finished {
+                    self.looking = false;
+                    self.scan_advanced = true;
+                    let (backend, visit, generation) = (Arc::clone(&self.backend), self.visit, self.generation);
+                    return Task::perform(load(backend), move |loaded| {
+                        Message::ScanPolled(visit, generation, Box::new(loaded))
+                    });
+                }
+                let waited = self.scan_started.map_or(SCAN_BOUND, |started| at.saturating_duration_since(started));
+                if waited >= SCAN_BOUND {
+                    // Said at `debug`: it is a scan we could not watch, not a failure.
+                    tracing::debug!("a scan was not seen to finish, so nothing is claimed about what it found");
+                    self.looking = false;
+                    return Task::none();
+                }
+                self.scan_check_task()
+            }
+            Message::ScanPolled(visit, _, _) if visit != self.visit => Task::none(),
+            Message::ScanPolled(_, asked, result) => {
+                // One asked before a verb finished is not believed; the page
+                // then claims nothing about whether anything was found.
+                if asked != self.generation {
+                    tracing::debug!("the read after a scan was asked before a change finished and was dropped");
+                    return Task::none();
+                }
+                let task = self.apply_poll(*result);
+                // Only a list read after the scan was seen to finish is the
+                // scan's answer.
+                self.scan_answered = self.scan_advanced && self.access_points_ok;
+                task
+            }
+            Message::ShowMore => {
+                self.expanded = true;
+                Task::none()
             }
             Message::Polled(asked, _) if asked != self.generation => {
                 tracing::debug!("a network poll asked before a change finished was dropped");
                 Task::none()
             }
-            Message::Polled(_, result) => {
-                let result = *result;
-                self.loading = false;
-                // Any of the five reads can be the one that notices
-                // NetworkManager is gone — the mock fails them all at
-                // once, but the real backend fails whichever call it was
-                // mid-way through. Whichever it is, it wins: an empty
-                // network list must never stand in for this.
-                let unavailable = [
-                    result.status.as_ref().err(),
-                    result.access_points.as_ref().err(),
-                    result.saved.as_ref().err(),
-                    result.wired.as_ref().err(),
-                    result.details.as_ref().err(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|e| e.unavailable());
-
-                if unavailable {
-                    self.unavailable = true;
-                    self.status = None;
-                    self.access_points.clear();
-                    self.saved.clear();
-                    self.wired.clear();
-                    self.wired_answered = false;
-                    self.saved_answered = false;
-                    self.details = None;
-                    self.joining = None;
-                    return Task::none();
-                }
-                self.unavailable = false;
-                match result.status {
-                    Ok(status) => {
-                        self.status_silent = false;
-                        // Turned off by a poll: what was typed toward a
-                        // password goes with it.
-                        if status.radio != RadioState::On {
-                            self.joining = None;
-                        }
-                        self.status = Some(status);
-                    }
-                    Err(e) => {
-                        self.status_silent = !e.no_wifi_device();
-                        tracing::debug!(kind = ?e.kind, "the network status could not be read");
-                    }
-                }
-                match result.access_points {
-                    Ok(points) => {
-                        self.wifi_present = true;
-                        self.access_points = for_display(points);
-                    }
-                    // A state, not a failure: the page just has no Wi-Fi.
-                    Err(e) if e.no_wifi_device() => {
-                        self.wifi_present = false;
-                        self.access_points.clear();
-                    }
-                    // The rows from the last answer stay.
-                    Err(e) => tracing::debug!(kind = ?e.kind, "the networks in range could not be read"),
-                }
-                match result.wired {
-                    Ok(wired) => {
-                        self.wired_answered = true;
-                        self.wired = wired;
-                    }
-                    Err(e) => tracing::debug!(kind = ?e.kind, "the wired ports could not be read"),
-                }
-                match result.saved {
-                    Ok(saved) => {
-                        self.saved_answered = true;
-                        self.saved = saved;
-                    }
-                    Err(e) => tracing::debug!(kind = ?e.kind, "the saved networks could not be read"),
-                }
-                // A failed read of the addresses is said on the network's
-                // page, in place of its facts — never kept stale.
-                match result.details {
-                    Ok(details) => {
-                        self.details_failed = false;
-                        self.details = details;
-                    }
-                    Err(e) => {
-                        tracing::debug!(kind = ?e.kind, "the connection's addresses could not be read");
-                        self.details_failed = true;
-                        self.details = None;
-                    }
-                }
-                Task::none()
-            }
+            Message::Polled(_, result) => self.apply_poll(*result),
             Message::RadioToggled(on) => {
                 // A hardware-off radio never reaches this arm because the
                 // view renders no toggle for that state — see `radio_row`
@@ -744,7 +951,7 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                         self.joining = None;
                     }
                 }
-                self.refresh_task()
+                Task::batch([self.refresh_task(), self.scan_task()])
             }
             Message::RadioSet(Err(e)) => {
                 tracing::warn!(kind = ?e.kind, "turning Wi-Fi on or off was refused");
@@ -1062,20 +1269,47 @@ fn lock_slot<'a>(scale: FontScale) -> Element<'a, Message> {
     iced::widget::Space::new().width(Length::Fixed(scale.apply(16.0))).height(Length::Fixed(scale.apply(16.0))).into()
 }
 
+/// A network's Connect, drawn over its row while the pointer is on it: where
+/// the mock puts it, left of the lock and the bars — 16 before the lock's box,
+/// and the lock, the bars and the chevron's room (each 16 apart) after it.
+/// The layer is laid out in the row's own box, so it needs the row's own right
+/// padding (4) and nothing else; it draws nothing but the button, and a press
+/// anywhere else on the row falls through to the row's own press.
+fn connect_layer<'a>(ssid: &Ssid, scale: FontScale) -> Element<'a, Message> {
+    let after = scale.apply(16.0 + 16.0 + 16.0 + 16.0 + 32.0);
+    container(
+        row![
+            secondary_button("Connect").on_press(Message::RowClicked(ssid.clone())),
+            Space::new().width(Length::Fixed(after)),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::End)
+    .align_y(Alignment::Center)
+    .padding(iced::Padding { right: scale.apply(4.0), ..iced::Padding::ZERO })
+    .into()
+}
+
 impl<B: NetworkBackend + 'static> NetworkModule<B> {
-    /// The Network page: the rows, a gap, and "Saved networks". Nothing is
-    /// ever drawn under a network's row: joining is a dialog over the page.
+    /// The Network page: "Saved networks" first under the title (a link to a
+    /// sub-page sits at the top of its parent — the owner, 2026-12-02), a gap,
+    /// then the rows. Nothing is ever drawn under a network's row: joining is a
+    /// dialog over the page.
     pub(crate) fn network_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
         let mut page = column![].width(Length::Fill);
+        let link = self.saved_link(scale);
         let rows = self.network_rows(scale, names, now);
-        if !rows.is_empty() {
-            page = page.push(setting_list(rows));
+        let linked = link.is_some();
+        if let Some(link) = link {
+            page = page.push(setting_list(vec![link]));
         }
-        if let Some(link) = self.saved_link(scale) {
-            page = page.push(
-                container(setting_list(vec![link]))
-                    .padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO }),
-            );
+        if !rows.is_empty() {
+            // The gap is between two lists: with no link above, there is
+            // nothing to be a gap from.
+            let gap = if linked { scale.apply(24.0) } else { 0.0 };
+            page = page.push(container(setting_list(rows)).padding(iced::Padding { top: gap, ..iced::Padding::ZERO }));
         }
         page.into()
     }
@@ -1112,8 +1346,21 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             if let Some(ssid) = connected {
                 rows.push(self.connected_row(ssid, scale, names, now));
             }
-            for ap in self.access_points.iter().filter(|ap| connected != Some(&ap.ssid)) {
+            let others: Vec<&AccessPoint> = self.access_points.iter().filter(|ap| connected != Some(&ap.ssid)).collect();
+            let (shown, hidden) = shown_of(others.len(), FIRST_SHOWN, self.expanded);
+            for ap in &others[..shown] {
                 rows.push(self.network_row(ap, scale, names, now));
+            }
+            if hidden > 0 {
+                rows.push(show_more_row(hidden, Message::ShowMore, scale));
+            }
+            // The run's last row, when it has something true to say: still
+            // looking and not much found, or an answer after the scan that
+            // found nothing. Neither is a suggestion.
+            if self.looking && self.access_points.len() < LOOKING_UNTIL {
+                rows.push(dim_row("Looking for networks\u{2026}", scale));
+            } else if self.no_networks_found() {
+                rows.push(dim_row("No networks found", scale));
             }
         }
         rows
@@ -1265,7 +1512,20 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             line = line.hint(hint);
         }
         let line: Element<'a, Message> = line.into();
-        let row = if joinable { pressable(line, Message::RowClicked(ap.ssid.clone())) } else { line };
+        let row = if joinable {
+            let pressed = pressable(line, Message::RowClicked(ap.ssid.clone()));
+            // Its verb shows under the pointer — iced buttons take no keyboard
+            // focus, so a row reached by keyboard does not show it — and only
+            // while a press would be taken: with one network connecting, none
+            // can start.
+            if self.connecting.is_none() {
+                hover(pressed, connect_layer(&ap.ssid, scale))
+            } else {
+                pressed
+            }
+        } else {
+            line
+        };
         reveal::outline(row, self.joined_outlined(&ap.ssid, now))
     }
 
@@ -1595,6 +1855,10 @@ impl NetworkBackend for LazyNetworkManagerBackend {
     async fn set_radio(&self, on: bool) -> Result<(), NetworkError> {
         self.get().await?.set_radio(on).await
     }
+
+    async fn last_scan(&self) -> Result<Option<ScanStamp>, NetworkError> {
+        self.get().await?.last_scan().await
+    }
 }
 
 /// The states the render draws the pages in.
@@ -1626,6 +1890,18 @@ pub(crate) enum NetworkFixture {
     Disconnected,
     /// Every read failed to answer: the last rows would stay, saying nothing.
     NotAnswering,
+}
+
+/// The states of the list the render draws while the page is open.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListFixture {
+    /// One network in range, nothing in use, and the scan not yet answered.
+    Looking,
+    /// The first read after the scan came back with nothing in range.
+    NothingFound,
+    /// Twelve networks in range and none in use: six, then "Show 6 more".
+    Many,
 }
 
 #[cfg(test)]
@@ -1778,6 +2054,70 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
     /// Whether the Wi-Fi row is outlined now: for the shell's tests.
     pub(crate) fn is_wifi_outlined(&self) -> bool {
         self.outlined(Row::Wifi, Instant::now())
+    }
+
+    /// The Network page open (so the scan was asked for) in one of the states
+    /// of its list. Fed through `update`; the tasks are dropped, so nothing is
+    /// scanned. [`Self::render_fixture_leave`] ends the visit.
+    pub(crate) fn render_fixture_list(&mut self, which: ListFixture) {
+        let ap = |ssid: &str, n: u8, security: Security, strength: u8| AccessPoint {
+            ssid: Ssid::new(ssid),
+            bssid: format!("02:00:00:00:01:{n:02x}"),
+            strength,
+            frequency_mhz: if n.is_multiple_of(2) { 2412 } else { 5180 },
+            security,
+        };
+        let names = [
+            "Home-5G",
+            "voldemort-guest",
+            "Cafe Slytherin",
+            "Hogsmeade-Free",
+            "Knockturn Guest",
+            "Diagon-Alley",
+            "Platform 9 3/4",
+            "Azkaban-IoT",
+            "Gringotts-Vault",
+            "Room of Requirement",
+            "Hufflepuff-2G",
+            "Ravenclaw-Study",
+        ];
+        let points: Vec<AccessPoint> = match which {
+            ListFixture::Looking => vec![ap("Home-5G", 1, Security::Wpa2Personal, 82)],
+            ListFixture::NothingFound => vec![],
+            ListFixture::Many => names
+                .iter()
+                .enumerate()
+                .map(|(n, name)| {
+                    let security = if n % 3 == 1 { Security::Open } else { Security::Wpa2Personal };
+                    ap(name, n as u8 + 1, security, 90 - n as u8 * 6)
+                })
+                .collect(),
+        };
+        let loaded = Loaded {
+            status: Ok(Status { radio: RadioState::On, connected_to: None }),
+            access_points: Ok(points),
+            saved: Ok(vec![SavedNetwork {
+                ssid: Ssid::new("Home-5G"),
+                id: "/org/freedesktop/NetworkManager/Settings/1".to_string(),
+                autoconnect: true,
+            }]),
+            wired: Ok(vec![]),
+            details: Ok(None),
+        };
+        let _ = self.update(Message::Polled(self.generation, Box::new(loaded.clone())));
+        let _ = self.update(Message::Viewing(true));
+        if which == ListFixture::NothingFound {
+            // The adapter said the scan finished, and the list read after it was empty.
+            let finished = hyprforge_network::backend::ScanStamp::from_boottime_ms(2_000);
+            let _ = self.update(Message::Scanned(self.visit, Some(None), Ok(())));
+            let _ = self.update(Message::ScanChecked(self.visit, Instant::now(), Ok(finished)));
+            let _ = self.update(Message::ScanPolled(self.visit, self.generation, Box::new(loaded)));
+        }
+    }
+
+    /// The page left: the next picture is of a fresh visit.
+    pub(crate) fn render_fixture_leave(&mut self) {
+        let _ = self.update(Message::Viewing(false));
     }
 
     /// The Network page as the render draws it by default.
@@ -3007,8 +3347,10 @@ mod tests {
         assert_eq!(lazy.saved_networks().await.unwrap().len(), 1);
         assert_eq!(lazy.wired().await.unwrap().len(), 1);
         assert!(lazy.wifi_details().await.unwrap().is_some(), "the default would have refused");
+        assert_eq!(lazy.last_scan().await.unwrap(), None, "the default would have refused");
         lazy.request_scan().await.unwrap();
         assert_eq!(*behind.scans.lock().unwrap(), 1);
+        assert!(lazy.last_scan().await.unwrap().is_some(), "and it reads what the scan moved");
         lazy.wired_connect("enp3s0").await.unwrap();
         assert_eq!(behind.wired.lock().unwrap()[0].state, WiredState::Connected);
         lazy.wired_disconnect("enp3s0").await.unwrap();
@@ -3065,5 +3407,345 @@ mod tests {
         let Some(Message::Polled(_, loaded)) = after.first() else { panic!("a refresh follows") };
         let ports = loaded.wired.as_ref().expect("the ports read");
         assert_eq!(ports[1].state, WiredState::Connected, "and it reads what was done");
+    }
+    // --- the list: looking, not found, show more, connect under the pointer ------
+
+    /// A module that is on the page with Wi-Fi on and `points` in range,
+    /// as if the first read had answered.
+    fn viewing_with(points: Vec<AccessPoint>) -> (NetworkModule<MockBackend>, Arc<MockBackend>) {
+        let (mut m, backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), points, vec![])));
+        let _ = m.update(Message::Viewing(true));
+        (m, backend)
+    }
+
+    const LOOKING: &str = "Looking for networks\u{2026}";
+
+    fn stamp(ms: i64) -> Option<ScanStamp> {
+        ScanStamp::from_boottime_ms(ms)
+    }
+
+    /// The scan was taken with no scan ever finished before it, and the adapter
+    /// then said one had: from here a list read is the scan's.
+    fn scan_finished(m: &mut NetworkModule<MockBackend>) {
+        let _ = m.update(Message::Scanned(m.visit, Some(None), Ok(())));
+        let _ = m.update(Message::ScanChecked(m.visit, Instant::now(), Ok(stamp(1_000))));
+    }
+
+    #[test]
+    fn opening_the_network_page_asks_for_one_scan_and_staying_asks_for_no_more() {
+        let (mut m, backend) = module();
+        let opened = outputs(m.update(Message::Viewing(true)));
+        assert_eq!(*backend.scans.lock().unwrap(), 1, "one scan, asked on opening");
+        assert!(opened.iter().any(|message| matches!(message, Message::Scanned(_, _, Ok(())))));
+        // Told again, polled again, switched on again: still the one.
+        assert_eq!(m.update(Message::Viewing(true)).units(), 0);
+        let _ = outputs(m.update(Message::Refresh));
+        let _ = outputs(m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert_eq!(*backend.scans.lock().unwrap(), 1, "staying, and being polled, ask for no more");
+        // Leaving and coming back is a new visit, with a scan of its own.
+        let _ = m.update(Message::Viewing(false));
+        let _ = outputs(m.update(Message::Viewing(true)));
+        assert_eq!(*backend.scans.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn no_scan_is_asked_while_wifi_is_known_to_be_off_and_one_is_when_it_comes_on() {
+        let (mut m, backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::Off, None), vec![], vec![])));
+        let _ = outputs(m.update(Message::Viewing(true)));
+        assert_eq!(*backend.scans.lock().unwrap(), 0, "nothing to scan with the radio off");
+        assert!(!m.looking);
+        // Switched on from this page: the visit's one scan is asked then.
+        let _ = m.update(Message::RadioToggled(true));
+        let _ = outputs(m.update(Message::RadioSet(Ok(()))));
+        assert_eq!(*backend.scans.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_refused_scan_changes_nothing_on_screen() {
+        let (mut m, _backend) = viewing_with(vec![ap("home", Security::Wpa2Personal, 70)]);
+        assert!(m.looking, "asked for, and still to be taken");
+        let drawn = |m: &NetworkModule<MockBackend>| {
+            (says(network_page(m, true), LOOKING), m.network_rows(FontScale::default(), true, Instant::now()).len())
+        };
+        assert_eq!(drawn(&m), (true, 3), "the switch, the network, and looking");
+        let _ = m.update(Message::Scanned(m.visit, None, Err(LoadError::from(NetworkError::Refused("too soon".to_string())))));
+        assert!(!m.looking, "nothing is being waited for");
+        assert!(!m.scan_answered, "and nothing is claimed about what was found");
+        assert_eq!(drawn(&m), (false, 2), "the page reads as if no scan had been asked");
+        assert!(!says(network_page(&m, true), "too soon"), "the refusal's words are nowhere on it");
+        // Nor does a list that answered empty, after a scan that was refused,
+        // claim that nothing was found: the answer is not the scan's.
+        let (mut m, _backend) = viewing_with(vec![]);
+        let _ = m.update(Message::Scanned(m.visit, None, Err(LoadError::from(NetworkError::Refused("too soon".to_string())))));
+        let _ = m.update(Message::Polled(m.generation, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert!(!says(network_page(&m, true), "No networks found") && !says(network_page(&m, true), LOOKING));
+    }
+
+    #[test]
+    fn looking_for_networks_shows_until_the_first_answer_after_the_scan_and_never_after() {
+        let (mut m, _backend) = viewing_with(vec![ap("home", Security::Wpa2Personal, 70)]);
+        let looking = |m: &NetworkModule<MockBackend>| says(network_page(m, false), LOOKING);
+        let one = || loaded(status(RadioState::On, None), vec![ap("home", Security::Wpa2Personal, 70)], vec![]);
+        assert!(looking(&m), "from the request");
+        // A poll that is not the scan's does not end it.
+        let _ = m.update(Message::Polled(m.generation, Box::new(one())));
+        assert!(looking(&m), "an ordinary poll is not the answer after the scan");
+        scan_finished(&mut m);
+        assert!(!looking(&m), "the adapter saying the scan finished ends it");
+        // And a later poll does not bring it back.
+        let _ = m.update(Message::Polled(m.generation, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert!(!looking(&m));
+        // With a screenful listed there is nothing to wait for, whatever the scan is doing.
+        let (m, _backend) = viewing_with((0..3).map(|n| ap(&format!("net-{n}"), Security::Open, 50)).collect());
+        assert!(m.looking && !says(network_page(&m, false), LOOKING));
+    }
+
+    #[test]
+    fn a_scan_answered_for_an_earlier_visit_does_not_end_this_visits_looking() {
+        let (mut m, _backend) = viewing_with(vec![]);
+        let old = m.visit;
+        let _ = m.update(Message::Viewing(false));
+        let _ = m.update(Message::Viewing(true));
+        assert!(m.looking && m.visit != old);
+        let _ = m.update(Message::Scanned(old, None, Err(LoadError::from(NetworkError::Refused("late".to_string())))));
+        let _ = m.update(Message::ScanChecked(old, Instant::now(), Ok(stamp(9_000))));
+        let _ = m.update(Message::ScanPolled(old, m.generation, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert!(m.looking && !m.scan_answered, "an answer for the visit before is not about this one");
+    }
+
+    #[test]
+    fn a_list_read_asked_before_a_verb_finished_claims_nothing() {
+        let (mut m, _backend) = viewing_with(vec![]);
+        scan_finished(&mut m);
+        let asked = m.generation;
+        let _ = m.update(Message::WifiDisconnected(Ok(())));
+        assert_ne!(asked, m.generation);
+        let _ = m.update(Message::ScanPolled(m.visit, asked, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert!(!m.no_networks_found(), "a read nobody believes does not say none were found");
+    }
+
+    #[test]
+    fn no_networks_found_is_one_dim_row_with_no_suggestion() {
+        let (mut m, _backend) = viewing_with(vec![]);
+        fn page(m: &NetworkModule<MockBackend>) -> Element<'_, Message> {
+            network_page(m, true)
+        }
+        assert!(!says(page(&m), "No networks found"), "not before the scan has answered");
+        scan_finished(&mut m);
+        assert!(!says(page(&m), "No networks found"), "nor before the list has been read after it");
+        let _ = m.update(Message::ScanPolled(m.visit, m.generation, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert!(says(page(&m), "No networks found"));
+        assert!(!says(page(&m), LOOKING));
+        // One row, with nothing pressable in it, and nothing said to do about it.
+        assert_eq!(m.network_rows(FontScale::default(), false, Instant::now()).len(), 2, "the switch and that row");
+        let mut sim = simulator(page(&m));
+        let _ = sim.click("No networks found");
+        assert_eq!(sim.into_messages().count(), 0);
+        for advice in ["Try", "Move", "Scan", "Refresh", "check"] {
+            assert!(!says(page(&m), advice), "{advice:?}");
+        }
+        // A list that did not read is not an empty one.
+        let (mut m, _backend) = viewing_with(vec![]);
+        scan_finished(&mut m);
+        let _ = m.update(Message::ScanPolled(
+            m.visit,
+            m.generation,
+            Box::new(Loaded { access_points: Err(timed_out()), ..loaded(status(RadioState::On, None), vec![], vec![]) }),
+        ));
+        assert!(!says(page(&m), "No networks found"));
+        // A status read that failed is a state nobody can vouch for.
+        let (mut m, _backend) = viewing_with(vec![]);
+        scan_finished(&mut m);
+        let _ = m.update(Message::ScanPolled(
+            m.visit,
+            m.generation,
+            Box::new(Loaded { status: Err(timed_out()), ..loaded(status(RadioState::On, None), vec![], vec![]) }),
+        ));
+        assert!(m.status_silent && !says(page(&m), "No networks found"));
+        // Nor is it said beside a network in use.
+        let (mut m, _backend) = viewing_with(vec![]);
+        scan_finished(&mut m);
+        let _ = m.update(Message::ScanPolled(m.visit, m.generation, Box::new(loaded(status(RadioState::On, Some("home")), vec![], vec![]))));
+        assert!(!says(page(&m), "No networks found"));
+    }
+
+    #[test]
+    fn an_empty_list_without_an_advanced_last_scan_never_says_no_networks_found_at_any_time() {
+        let (mut m, _backend) = viewing_with(vec![]);
+        let started = m.scan_started.expect("the scan was asked for");
+        let _ = m.update(Message::Scanned(m.visit, Some(stamp(5_000)), Ok(())));
+        let empty = || loaded(status(RadioState::On, None), vec![], vec![]);
+        // Checked again and again: the stamp has not moved past the one read before.
+        for secs in [1, 5, 10, 19] {
+            let task = m.update(Message::ScanChecked(m.visit, started + Duration::from_secs(secs), Ok(stamp(5_000))));
+            assert!(task.units() > 0, "checked again at {secs}s");
+            let _ = m.update(Message::Polled(m.generation, Box::new(empty())));
+            let _ = m.update(Message::ScanPolled(m.visit, m.generation, Box::new(empty())));
+            assert!(m.looking && !says(network_page(&m, false), "No networks found"), "{secs}s");
+        }
+        // Past the bound: "Looking…" goes, and still nothing is claimed.
+        let task = m.update(Message::ScanChecked(m.visit, started + Duration::from_secs(21), Ok(stamp(5_000))));
+        assert_eq!(task.units(), 0, "no more checks");
+        let _ = m.update(Message::ScanPolled(m.visit, m.generation, Box::new(empty())));
+        assert!(!m.looking && !says(network_page(&m, false), "No networks found") && !says(network_page(&m, false), LOOKING));
+    }
+
+    #[test]
+    fn a_scan_that_finished_before_the_visit_does_not_count_and_one_after_the_baseline_does() {
+        let (mut m, _backend) = viewing_with(vec![]);
+        let started = m.scan_started.unwrap();
+        // The baseline was read before the request: the adapter had finished one at 5000.
+        let _ = m.update(Message::Scanned(m.visit, Some(stamp(5_000)), Ok(())));
+        let _ = m.update(Message::ScanChecked(m.visit, started, Ok(stamp(5_000))));
+        assert!(m.looking && !m.scan_advanced, "the same stamp is the old scan");
+        let task = m.update(Message::ScanChecked(m.visit, started, Ok(stamp(7_000))));
+        assert!(!m.looking && m.scan_advanced, "a later one is this visit's");
+        assert!(task.units() > 0, "and the list is read next");
+        let _ = m.update(Message::ScanPolled(m.visit, m.generation, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert!(m.no_networks_found());
+    }
+
+    #[test]
+    fn a_backend_that_cannot_say_when_a_scan_finished_never_yields_the_claim() {
+        let (mut m, _backend) = viewing_with(vec![]);
+        let started = m.scan_started.unwrap();
+        // The baseline could not be read (the default refusal, an older daemon).
+        let _ = m.update(Message::Scanned(m.visit, None, Ok(())));
+        let _ = m.update(Message::ScanChecked(m.visit, started, Ok(stamp(9_000))));
+        assert!(m.looking, "a stamp with nothing to compare it to says nothing");
+        // A failed re-read says nothing either.
+        let _ = m.update(Message::ScanChecked(m.visit, started, Err(timed_out())));
+        assert!(m.looking);
+        let _ = m.update(Message::ScanChecked(m.visit, started + SCAN_BOUND, Err(timed_out())));
+        assert!(!m.looking, "it goes at the bound");
+        let _ = m.update(Message::ScanPolled(m.visit, m.generation, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert!(!says(network_page(&m, false), "No networks found"));
+    }
+
+    #[test]
+    fn the_stamp_compared_against_is_the_one_read_before_the_request_is_made() {
+        let (mut m, backend) = module();
+        *backend.last_scan.lock().unwrap() = stamp(5_000);
+        let sent = outputs(m.update(Message::Viewing(true)));
+        let before = sent.iter().find_map(|message| match message {
+            Message::Scanned(_, before, Ok(())) => Some(*before),
+            _ => None,
+        });
+        assert_eq!(before, Some(Some(stamp(5_000))), "read before the mock moved it on");
+        assert_eq!(*backend.last_scan.lock().unwrap(), stamp(6_000), "which the request then did");
+    }
+
+    #[test]
+    fn after_a_taken_scan_the_page_checks_again_until_the_adapter_says_it_is_done() {
+        let (mut m, backend) = module();
+        *backend.last_scan.lock().unwrap() = stamp(5_000);
+        let _ = outputs(m.update(Message::Viewing(true)));
+        let before = Some(stamp(5_000));
+        let sent = outputs(m.update(Message::Scanned(m.visit, before, Ok(()))));
+        assert!(matches!(sent[..], [Message::ScanChecked(_, _, Ok(Some(_)))]), "{sent:?}");
+        let [Message::ScanChecked(visit, at, read)] = <[Message; 1]>::try_from(sent).unwrap() else { panic!() };
+        let sent = outputs(m.update(Message::ScanChecked(visit, at, read)));
+        assert!(matches!(sent[..], [Message::ScanPolled(..)]), "moved on, so the list is read: {sent:?}");
+    }
+
+    fn nine_in_range() -> Vec<AccessPoint> {
+        (0..9u8).map(|n| ap(&format!("Net {n:02}"), Security::Open, 90 - n)).collect()
+    }
+
+    #[test]
+    fn six_networks_then_show_n_more_and_pressing_it_shows_the_rest() {
+        let (mut m, _backend) = viewing_with(nine_in_range());
+        let rows = |m: &NetworkModule<MockBackend>| m.network_rows(FontScale::default(), false, Instant::now()).len();
+        assert_eq!(rows(&m), 1 + 6 + 1, "the switch, six networks, and the row that shows the rest");
+        assert!(says(network_page(&m, false), "Show 3 more"));
+        assert!(says(network_page(&m, false), "Net 05") && !says(network_page(&m, false), "Net 06"));
+        let sent = pressing(network_page(&m, false), "Show 3 more");
+        assert!(matches!(sent[..], [Message::ShowMore]));
+        let _ = m.update(Message::ShowMore);
+        assert_eq!(rows(&m), 1 + 9, "all nine, and no more row");
+        assert!(says(network_page(&m, false), "Net 08") && !says(network_page(&m, false), "more"));
+        // Six or fewer has nothing to show more of.
+        let (m, _backend) = viewing_with(nine_in_range().into_iter().take(6).collect());
+        assert!(!says(network_page(&m, false), "more"));
+    }
+
+    #[test]
+    fn the_list_folds_back_to_six_when_the_page_is_left() {
+        let (mut m, _backend) = viewing_with(nine_in_range());
+        let _ = m.update(Message::ShowMore);
+        assert!(m.expanded);
+        let _ = m.update(Message::Viewing(false));
+        assert!(!m.expanded, "folded");
+        let _ = m.update(Message::Viewing(true));
+        assert!(says(network_page(&m, false), "Show 3 more"));
+    }
+
+    #[test]
+    fn the_connected_network_does_not_count_toward_the_six() {
+        let (mut m, _backend) = module();
+        let mut points = nine_in_range();
+        points.push(ap("Home-5G", Security::Wpa2Personal, 99));
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, Some("Home-5G")), points, vec![])));
+        assert!(says(network_page(&m, false), "Show 3 more"), "it is its own row above the run");
+    }
+
+    #[test]
+    fn saved_networks_is_the_first_row_under_the_title() {
+        let m = fixture(NetworkFixture::Connected);
+        let mut sim = simulator(network_page(&m, false));
+        let y = |sim: &mut iced_test::Simulator<'_, Message>, label: &str| crate::modules::testing::row_y(sim, label);
+        let saved = y(&mut sim, "Saved networks");
+        for below in ["Wi-Fi", "Home-5G", "voldemort-guest", "Cafe Slytherin"] {
+            let at = y(&mut sim, below);
+            assert!(saved < at, "Saved networks ({saved}) is above {below} ({at})");
+        }
+        // A row, a 24 gap, then the next list's first row.
+        let wifi = y(&mut sim, "Wi-Fi");
+        let wifi_only = {
+            let (mut m, _backend) = module();
+            let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![])));
+            let mut sim = simulator(network_page(&m, false));
+            y(&mut sim, "Wi-Fi")
+        };
+        let row = hyprforge_ui::density::setting_row_height(FontScale::default());
+        assert!(
+            (wifi - wifi_only - row - 24.0).abs() < 2.0,
+            "Saved networks pushes the switch down by a row and a 24 gap: {} against {}",
+            wifi - wifi_only,
+            wifi_only
+        );
+        // With Wi-Fi off it is still first, above the switch.
+        let m = fixture(NetworkFixture::Off);
+        let mut sim = simulator(network_page(&m, false));
+        assert!(y(&mut sim, "Saved networks") < y(&mut sim, "Wi-Fi"));
+        // With nothing saved there is no gap above the first row.
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![])));
+        let mut sim = simulator(network_page(&m, false));
+        assert!(y(&mut sim, "Wi-Fi") < 64.0, "the switch is the first row");
+    }
+
+    #[test]
+    fn a_network_that_cannot_be_joined_has_no_connect_to_offer_and_none_is_offered_while_one_connects() {
+        let layer_in = |m: &NetworkModule<MockBackend>| simulator(network_page(m, false)).find("Connect").is_ok();
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(
+            status(RadioState::On, None),
+            vec![ap("corp-wifi", Security::Enterprise, 80), ap("cafe", Security::Open, 60)],
+            vec![],
+        )));
+        assert!(layer_in(&m), "the open network has its layer");
+        let (mut only, _backend) = module();
+        let _ = only.update(loaded_message(loaded(
+            status(RadioState::On, None),
+            vec![ap("corp-wifi", Security::Enterprise, 80)],
+            vec![],
+        )));
+        assert!(!layer_in(&only), "an enterprise network has none");
+        // While one connects, no other can start.
+        let _ = m.update(Message::RowClicked(Ssid::new("cafe")));
+        assert!(!layer_in(&m));
     }
 }

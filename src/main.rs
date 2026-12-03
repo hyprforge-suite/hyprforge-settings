@@ -4771,6 +4771,124 @@ mod network_page_tests {
             }
         });
     }
+
+    // --- the list's own pictures: the verb under the pointer, the columns ---------
+
+    /// The Network page at 1100 × 760 with Home-5G in use and two others in
+    /// range, as the pictures draw it.
+    fn on_the_page(app: &mut App) {
+        app.network.render_fixture_state(NetworkFixture::Connected);
+        app.place = Place::Page(Page::Network);
+    }
+
+    const SIZE: iced::Size = iced::Size::new(1100.0, 760.0);
+
+    /// Where `label` is laid out in the window: its centre and bounds. Found
+    /// in the tree, which holds a row's Connect whether the pointer is on it
+    /// or not.
+    fn bounds_of(app: &App, label: &str) -> iced::Rectangle {
+        let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), SIZE, app.settings_view());
+        sim.find(label).unwrap_or_else(|_| panic!("something saying {label:?}")).bounds()
+    }
+
+    /// Whether `region` holds more than one colour: ink on a ground, as
+    /// against a ground alone.
+    fn inked(pixmap: &tiny_skia::Pixmap, region: iced::Rectangle) -> bool {
+        let (x0, y0) = (region.x.floor().max(0.0) as u32, region.y.floor().max(0.0) as u32);
+        let (x1, y1) = ((region.x + region.width).ceil() as u32, (region.y + region.height).ceil() as u32);
+        let first = pixmap.pixel(x0, y0).expect("inside the picture");
+        (y0..y1).any(|y| (x0..x1).any(|x| pixmap.pixel(x, y) != Some(first)))
+    }
+
+    #[test]
+    fn a_networks_connect_shows_only_under_the_pointer() {
+        app_in(|app| {
+            on_the_page(app);
+            // Where voldemort-guest's Connect is laid out: the first "Connect"
+            // in the tree, because the rows above it (the connected network's
+            // link) have none and voldemort-guest is the strongest of the rest.
+            let row = bounds_of(app, "voldemort-guest");
+            let verb = bounds_of(app, "Connect");
+            assert!((verb.center_y() - row.center_y()).abs() < 4.0, "on voldemort-guest's own row");
+            let region = verb.expand(2.0);
+            let over = |y: f32| render::pixels_at(app, SIZE.width, SIZE.height, 1.0, Some(iced::Point::new(row.x + 120.0, y)));
+            let clear = render::pixels(app, SIZE.width, SIZE.height, 1.0);
+            assert!(!inked(&clear, region), "nothing is drawn where Connect would be while the pointer is elsewhere");
+            assert!(inked(&over(row.center_y()), region), "Connect is drawn with the pointer on the row");
+            // On another row, or above the page, it is not.
+            let other = bounds_of(app, "Cafe Slytherin");
+            assert!(!inked(&over(other.center_y()), region), "the pointer on another row shows that row's Connect, not this one's");
+            assert!(!inked(&over(4.0), region));
+            // And the connected network's row, a link to its own page, has no Connect at all.
+            let home = bounds_of(app, "Home-5G");
+            let tinted = over(home.center_y());
+            assert!(!inked(&tinted, region));
+        });
+    }
+
+    #[test]
+    fn connect_on_a_row_does_what_pressing_the_row_does() {
+        app_in(|app| {
+            on_the_page(app);
+            let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), SIZE, app.settings_view());
+            let row = sim.find("voldemort-guest").unwrap().bounds();
+            let verb = sim.find("Connect").unwrap().bounds();
+            assert!((verb.center_y() - row.center_y()).abs() < 4.0, "on voldemort-guest's own row");
+            crate::modules::testing::press_at(&mut sim, verb.center());
+            let pressed_verb: Vec<Message> = sim.into_messages().collect();
+            let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), SIZE, app.settings_view());
+            crate::modules::testing::press_at(&mut sim, iced::Point::new(row.x + 40.0, row.center_y()));
+            let pressed_row: Vec<Message> = sim.into_messages().collect();
+            let named = |sent: &[Message]| match sent {
+                [Message::Network(NetworkMessage::RowClicked(ssid))] => Some(ssid.to_display_string()),
+                _ => None,
+            };
+            assert_eq!(named(&pressed_verb).as_deref(), Some("voldemort-guest"), "{pressed_verb:?}");
+            assert_eq!(named(&pressed_row), named(&pressed_verb), "the verb and the row are one press");
+        });
+    }
+
+    #[test]
+    fn the_lock_and_the_bars_line_up_in_their_own_columns_on_every_row() {
+        app_in(|app| {
+            on_the_page(app);
+            let clear = render::pixels(app, SIZE.width, SIZE.height, 1.0);
+            // The control zone: right of everything a label or hint says.
+            let (from, to) = (880u32, 1100u32);
+            // The columns of ink in a row's band, as runs of x with a gap of
+            // more than 8 between one run and the next.
+            let runs = |label: &str| -> Vec<(u32, u32)> {
+                let band = bounds_of(app, label);
+                // From a little above the label to a little below it: inside the
+                // row, clear of the hairlines between rows, and across the
+                // glyphs, which sit at the row's own middle.
+                let (y0, y1) = ((band.center_y() - 14.0) as u32, (band.center_y() + 24.0) as u32);
+                let ground = clear.pixel(to - 1, y0).unwrap();
+                let mut xs: Vec<u32> = (from..to)
+                    .filter(|&x| (y0..y1).any(|y| clear.pixel(x, y) != Some(ground)))
+                    .collect();
+                xs.dedup();
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                for x in xs {
+                    match runs.last_mut() {
+                        Some((_, end)) if x - *end <= 8 => *end = x,
+                        _ => runs.push((x, x)),
+                    }
+                }
+                runs
+            };
+            let connected = runs("Home-5G"); // lock, bars, chevron
+            let open = runs("voldemort-guest"); // bars
+            let secured = runs("Cafe Slytherin"); // lock, bars
+            assert_eq!(connected.len(), 3, "lock, bars, chevron: {connected:?}");
+            assert_eq!(secured.len(), 2, "lock and bars: {secured:?}");
+            assert_eq!(open.len(), 1, "an open network has bars and an empty place where the lock is: {open:?}");
+            assert_eq!(connected[0].0, secured[0].0, "the lock stands in one column");
+            assert_eq!(connected[1].0, secured[1].0, "the bars stand in one column…");
+            assert_eq!(open[0].0, secured[1].0, "…whether or not a lock is beside them");
+            assert!(open[0].1 <= connected[2].0, "and the chevron is its own column, after them");
+        });
+    }
 }
 
 #[cfg(test)]
@@ -4824,13 +4942,33 @@ mod render {
     /// One screen of `app`, drawn offscreen through the software renderer at
     /// `size` logical pixels and `scale`, to `$SHOTS/settings-<name>.png`.
     fn draw(app: &App, shots: &str, name: &str, w: f32, h: f32, scale: f32) {
-        let pixmap = pixels(app, w, h, scale);
+        draw_at(app, shots, name, w, h, scale, None);
+    }
+
+    /// As [`draw`], with the pointer at `cursor` (logical pixels).
+    fn draw_at(app: &App, shots: &str, name: &str, w: f32, h: f32, scale: f32, cursor: Option<iced::Point>) {
+        let pixmap = pixels_at(app, w, h, scale, cursor);
         pixmap.save_png(std::path::Path::new(shots).join(format!("settings-{name}.png"))).unwrap();
+    }
+
+    /// Where `label` is laid out in a window of `w` × `h` logical pixels.
+    fn label_bounds(app: &App, w: f32, h: f32, label: &str) -> Rectangle {
+        let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), Size::new(w, h), app.settings_view());
+        sim.find(label).unwrap_or_else(|_| panic!("something saying {label:?}")).bounds()
     }
 
     /// One screen of `app`, drawn offscreen through the software renderer,
     /// as RGBA.
     pub(super) fn pixels(app: &App, w: f32, h: f32, scale: f32) -> tiny_skia::Pixmap {
+        pixels_at(app, w, h, scale, None)
+    }
+
+    /// As [`pixels`], with the pointer at `cursor` (logical pixels): what is
+    /// shown only under it — a row's tint, a verb that waits for the pointer —
+    /// is drawn. The pointer is on the window for the redraw event and for the
+    /// draw, as it is in a real one.
+    pub(super) fn pixels_at(app: &App, w: f32, h: f32, scale: f32, cursor: Option<iced::Point>) -> tiny_skia::Pixmap {
+        let cursor = cursor.map_or(iced::mouse::Cursor::Unavailable, iced::mouse::Cursor::Available);
         let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
         let theme = hyprforge_ui::theme::active();
         let font = iced::Font::with_name(Box::leak(theme.font.clone().into_boxed_str()));
@@ -4843,12 +4981,12 @@ mod render {
         // render was faded — enabled or not.
         let _ = ui.update(
             &[iced::Event::Window(window::Event::RedrawRequested(std::time::Instant::now()))],
-            iced::mouse::Cursor::Unavailable,
+            cursor,
             &mut renderer,
             &mut iced_runtime::core::clipboard::Null,
             &mut Vec::new(),
         );
-        ui.draw(&mut renderer, &app.theme(window::Id::unique()), &Style { text_color: Color::WHITE }, iced::mouse::Cursor::Unavailable);
+        ui.draw(&mut renderer, &app.theme(window::Id::unique()), &Style { text_color: Color::WHITE }, cursor);
         let iced::Renderer::Secondary(mut skia) = renderer else { unreachable!() };
         let mut pixmap = tiny_skia::Pixmap::new(pw, ph).unwrap();
         let mut mask = tiny_skia::Mask::new(pw, ph).unwrap();
@@ -5004,6 +5142,30 @@ mod render {
                 app.network.render_fixture_state(state);
                 draw(&app, &shots, &format!("page-network-{name}"), 1280.0, 800.0, 1.6);
                 draw(&app, &shots, &format!("page-network-{name}-mock"), 1100.0, 760.0, 1.0);
+            }
+            // The list while the page is open: the pointer on a network (its
+            // Connect shows), looking for networks, nothing found, and a run
+            // longer than six.
+            {
+                use crate::modules::network::ListFixture;
+                app.place = Place::Page(Page::Network);
+                app.network.render_fixture();
+                for (name, w, h, scale) in [("", 1280.0, 800.0, 1.6), ("-mock", 1100.0, 760.0, 1.0)] {
+                    let row = label_bounds(&app, w, h, "voldemort-guest");
+                    let at = iced::Point::new(row.x + 120.0, row.center_y());
+                    draw_at(&app, &shots, &format!("page-network-hover{name}"), w, h, scale, Some(at));
+                }
+                for (name, which) in [
+                    ("looking", ListFixture::Looking),
+                    ("nothing-found", ListFixture::NothingFound),
+                    ("many", ListFixture::Many),
+                ] {
+                    app.network.render_fixture_list(which);
+                    draw(&app, &shots, &format!("page-network-{name}"), 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("page-network-{name}-mock"), 1100.0, 760.0, 1.0);
+                    app.network.render_fixture_leave();
+                }
+                app.network.render_fixture();
             }
             // Joining a network, in the dialog over the page: ten characters
             // typed (dots only — and a fixed, invented string, never a real

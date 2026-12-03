@@ -31,8 +31,13 @@ use hyprforge_core::hlconfig::Setting;
 use hyprforge_core::lua_setup::{Placement, SetupError};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use super::reveal::{self, Highlighted};
+use crate::places::Page;
+use crate::staged::{Staged, UNDO_WINDOW};
+use crate::states::Reading;
 use hyprforge_core::hlconfig::import::{Discovered, Live};
 use hyprforge_core::hlconfig::{Invalid, Settings, Value};
+use hyprforge_input::devices::Plugged;
 use hyprforge_core::lua_setup::{HyprConfig, SetupPlan};
 use hyprforge_ui::density::ControlWidth;
 use iced::widget::{checkbox, column, container, row};
@@ -136,6 +141,14 @@ pub trait Catalogued: 'static {
     fn discover() -> Installed {
         Installed::default()
     }
+
+    /// Whether this catalogue's rows depend on what is plugged in, so the
+    /// page reads the device list each time it is opened.
+    const READS_DEVICES: bool = false;
+
+    /// Whether a slider shows no number beside it (see
+    /// [`RowContext::plain_sliders`]).
+    const PLAIN_SLIDERS: bool = false;
 }
 
 /// What a module's [`Catalogued::discover`] found. Named `Installed` to
@@ -149,20 +162,38 @@ pub struct Installed {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// A control whose value is complete the moment it changes — a
-    /// checkbox or a dropdown. Applied immediately, the way every settings
-    /// app behaves.
+    /// A control whose value is complete the moment it changes — a switch
+    /// or a dropdown. Held in the page's draft until Apply: nothing is
+    /// written when a control is touched.
     Set(&'static str, Value),
-    /// A character typed into a text or number field. Held as a draft, not
-    /// applied: applying per keystroke would reload Hyprland once per
-    /// character.
+    /// A character typed into a text or number field, or a slider being
+    /// dragged. Held as text until it parses: applying per keystroke would
+    /// reload Hyprland once per character.
     DraftChanged(&'static str, String),
-    /// Enter in a single field, or the Apply button for all of them.
+    /// Enter in a field, or a slider let go: what was typed moves into the
+    /// draft if it parses. Writes nothing.
+    ParseDrafts,
+    /// The Apply button: what was typed moves into the draft, and the draft
+    /// is written.
     ApplyDrafts,
     DiscardDrafts,
     /// Stop writing this key at all, giving it back to Hyprland and the
-    /// user's own config.
+    /// user's own config. Held until Apply, like any other change.
     Reset(&'static str),
+    /// The bar's Undo, after an Apply.
+    Undo,
+    /// The window for the Apply numbered so has passed.
+    UndoExpired(u64),
+    /// The page is on screen (`true`) or has been left: what is plugged in
+    /// is read each time it opens.
+    Viewing(bool),
+    /// What is plugged in, or why it could not be read.
+    PluggedRead(Result<Plugged, String>),
+    /// A link row: the shell opens the page.
+    Open(Page),
+    /// Outline the row of this key for a moment — a search result opened it.
+    Highlight(&'static str),
+    HighlightEnded(std::time::Instant),
     FilterChanged(String),
     /// Open or close a group's **More** — its rarely changed settings.
     MoreToggled(&'static str),
@@ -192,13 +223,47 @@ pub struct Candidate {
     pub selected: bool,
 }
 
+/// Why an Apply did not take, for the one row a composed page draws at its top.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Failure {
+    /// The file could not be written, or would not be written over.
+    Unsaved(String),
+    /// Written, and Hyprland would not take it: the file has been put back.
+    Refused(String),
+    /// Written, Hyprland would not take it, **and the previous settings could
+    /// not be written back**: the file holds what was refused, and the page
+    /// says that is what is stored, because it is.
+    Unrestored(String),
+}
+
+/// Copies what `draft` changed from `old` into `new`, key by key: a key the
+/// draft set, a key the draft let go of. What the page's person changed,
+/// laid over a file that something else has since written.
+pub(crate) fn replay_settings(old: &Settings, draft: &Settings, new: &mut Settings) {
+    let keys: std::collections::BTreeSet<&String> = old.values.keys().chain(draft.values.keys()).collect();
+    for key in keys {
+        if old.values.get(key) != draft.values.get(key) {
+            match draft.values.get(key) {
+                Some(value) => {
+                    new.values.insert(key.clone(), value.clone());
+                }
+                None => {
+                    new.values.remove(key);
+                }
+            }
+        }
+    }
+}
+
 pub struct CatalogScreen<M: Catalogued> {
-    // Crate-visible: the Input and System modules' tests drive this
-    // screen directly, which is where its behaviour is described.
-    pub(crate) settings: Settings,
+    /// What the page shows (`draft`) against what was last written
+    /// (`applied`). Nothing is written when a control is touched: Apply
+    /// writes the draft, and only a write that succeeds moves it into
+    /// `applied`.
+    pub(crate) staged: Staged<Settings>,
     /// In-progress text for the fields that can't be committed per
     /// keystroke. Keyed by catalog key; absent means "showing the stored
-    /// value".
+    /// value". A layer above `staged`: it parses into the draft.
     pub(crate) drafts: BTreeMap<&'static str, String>,
     /// Per-key reason the draft can't be applied, so a bad number is
     /// reported next to the field that holds it rather than as one vague
@@ -237,25 +302,84 @@ pub struct CatalogScreen<M: Catalogued> {
     /// Kept so pickers can be rebuilt when the settings change — the
     /// variant list depends on the chosen layout.
     pub(crate) installed: Installed,
+    /// What is plugged in. `Silent` is "could not tell", and hides nothing.
+    pub(crate) plugged: Reading<Plugged>,
+    /// A page of this module is on screen.
+    pub(crate) viewing: bool,
+    /// The row a search result just opened on.
+    pub(crate) highlight: Option<Highlighted<&'static str>>,
+    /// An Apply that has been written to the file and is waiting to hear
+    /// whether Hyprland took it. While it is, a second Apply or Undo does
+    /// nothing: a second reload would race the first.
+    writing: Option<Settings>,
+    /// The store changed while a write was waiting to be heard back. Taking it
+    /// then would be undone by the answer (`applied_ok(written)` puts `applied`
+    /// back to what was written, without the outside write), so it waits for
+    /// the answer and is read after it.
+    reload_held: bool,
+    /// What the last Apply that did not take said.
+    pub(crate) failure: Option<Failure>,
+    /// What the bar says after a successful Apply.
+    saved_words: &'static str,
     module: PhantomData<M>,
 }
 
+/// What the bar says after an Apply that reached Hyprland.
+const SAVED: &str = "Saved";
+/// …and after one that could only be written, because Hyprland setup is not
+/// finished: the file is right and nothing is running it yet.
+const SAVED_FOR_LATER: &str = "Saved. Hyprland won't use it until setup is finished";
+/// An Apply the file refused.
+pub(crate) const NOT_SAVED: &str = "Couldn't save your keyboard and mouse settings";
+/// An Apply Hyprland refused.
+pub(crate) const NOT_ACCEPTED: &str = "Hyprland didn't accept these settings";
+/// An Apply Hyprland refused, whose undoing the file refused too.
+pub(crate) const NOT_PUT_BACK: &str = "Couldn't put your previous settings back";
+
 impl<M: Catalogued> CatalogScreen<M> {
+    /// What the page shows: the draft.
+    #[cfg(test)]
+    pub(crate) fn settings(&self) -> &Settings {
+        self.staged.draft()
+    }
+
     /// Reads the store again, after something other than this page wrote
-    /// it — Set up's lock-restore item writes `system.toml`. Without it the
-    /// page's next save writes the whole file from memory and drops what
-    /// was added underneath it.
+    /// it — Set up's lock-restore item writes `system.toml`.
+    ///
+    /// The file as read becomes what is stored, and what the page has
+    /// changed is **replayed on top** ([`Staged::rebase`]), so the page's next
+    /// Apply writes the other writer's keys as well as its own.
+    ///
+    /// **Held while a write waits for Hyprland's answer**, and read after it:
+    /// the answer would otherwise put `applied` back to what was written,
+    /// without the outside key, and a later Discard and Apply would write the
+    /// file without it.
+    ///
+    /// A file that now will not read is the unreadable page and nothing can be
+    /// written over it. What was waiting is **kept**, hidden — the bar does not
+    /// sit over the unreadable row (`has_changes`), nor an Undo offer — and
+    /// comes back, rebased on the file, when it reads again.
+    ///
+    /// step 15: a key written outside *and* changed in the draft goes with the
+    /// draft (`replay_settings`): the person's own change wins silently.
+    /// `settings-staged.md` step 15 has Set up refuse to apply over a page with
+    /// changes waiting, and name it, which makes that case rare; until it lands
+    /// the draft is the later choice.
     pub fn reload_store(&mut self) {
+        if self.writing.is_some() {
+            self.reload_held = true;
+            return;
+        }
         match hyprforge_core::hlconfig::storage::load(&M::toml_path()) {
             Ok(settings) => {
                 self.invalid = settings.validate(M::catalog());
-                self.settings = settings;
                 self.store_unreadable = None;
+                self.staged.rebase(settings, replay_settings);
             }
             Err(e) => {
-                self.settings = Settings::default();
                 self.invalid = Vec::new();
                 self.store_unreadable = Some(e.to_string());
+                self.staged.withdraw_offer();
             }
         }
     }
@@ -284,7 +408,7 @@ impl<M: Catalogued> CatalogScreen<M> {
         );
         (
             CatalogScreen::<M> {
-                settings,
+                staged: Staged::new(settings),
                 drafts: BTreeMap::new(),
                 draft_errors: BTreeMap::new(),
                 filter: String::new(),
@@ -299,6 +423,13 @@ impl<M: Catalogued> CatalogScreen<M> {
                 live: BTreeMap::new(),
                 choices: BTreeMap::new(),
                 installed: Installed::default(),
+                plugged: Reading::Pending,
+                viewing: false,
+                highlight: None,
+                writing: None,
+                reload_held: false,
+                failure: None,
+                saved_words: SAVED,
                 module: PhantomData,
             },
             // Read what's actually running, so unowned rows show the truth
@@ -308,6 +439,14 @@ impl<M: Catalogued> CatalogScreen<M> {
             Task::batch([
                 Task::perform(read_live::<M>(), Message::LiveLoaded),
                 Task::perform(read_choices::<M>(), Message::ChoicesLoaded),
+                // Once at startup too, so a search before either page is
+                // opened does not offer a touchpad's rows on a machine with
+                // none. Opening a page asks again.
+                if M::READS_DEVICES {
+                    Task::perform(read_plugged(), Message::PluggedRead)
+                } else {
+                    Task::none()
+                },
             ]),
         )
     }
@@ -315,7 +454,7 @@ impl<M: Catalogued> CatalogScreen<M> {
     /// Writes the canonical TOML. Nothing irreversible may run unless this
     /// returned `Ok` — the ordering rule that exists because doing it the
     /// other way round cost a real user 37 hand-written binds.
-    fn persist(&mut self) -> Result<(), String> {
+    fn persist(&mut self, settings: &Settings) -> Result<(), String> {
         if let Some(reason) = &self.store_unreadable {
             let message = format!(
                 "Not saving — your {} couldn't be read, and overwriting it would \
@@ -325,31 +464,37 @@ impl<M: Catalogued> CatalogScreen<M> {
             self.error = Some(message.clone());
             return Err(message);
         }
-        hyprforge_core::hlconfig::storage::save(
-            &M::toml_path(),
-            &self.settings,
-        )
-        .map_err(|e| {
+        hyprforge_core::hlconfig::storage::save(&M::toml_path(), settings).map_err(|e| {
             self.error = Some(e.to_string());
             e.to_string()
         })
     }
 
-    fn save_and_maybe_reload(&mut self) -> Task<Message> {
-        if self.persist().is_err() {
+    /// Writes `settings` and asks Hyprland to take them: the whole of Apply
+    /// and of Undo, which differ only in which settings they pass.
+    ///
+    /// Nothing counts as applied until Hyprland has answered
+    /// ([`Message::Reloaded`]), and a refusal puts the stored file back, so
+    /// what `staged.applied()` says is what is on disk and what is running.
+    fn write(&mut self, settings: Settings) -> Task<Message> {
+        if self.writing.is_some() {
             return Task::none();
         }
-        self.invalid = self.settings.validate(M::catalog());
+        if let Err(why) = self.persist(&settings) {
+            self.staged.applied_err();
+            self.failure = Some(Failure::Unsaved(why));
+            return Task::none();
+        }
+        self.invalid = settings.validate(M::catalog());
         // Without a Lua config there's nothing to source the generated file
         // from, so reloading would be a no-op dressed up as success. The
         // TOML is still saved, and takes effect once setup is resolved.
         if !matches!(self.config, HyprConfig::Lua(_)) {
             self.error = None;
-            self.status = Some(
-                "Saved. Settings take effect once Hyprland setup is finished — see above."
-                    .to_string(),
-            );
-            return Task::none();
+            self.failure = None;
+            self.saved_words = SAVED_FOR_LATER;
+            let generation = self.staged.applied_ok(settings, None);
+            return undo_expires(generation);
         }
         // The require line is installed automatically on open; this only
         // retries if that attempt failed.
@@ -358,28 +503,126 @@ impl<M: Catalogued> CatalogScreen<M> {
                 Ok(plan) => self.setup_plan = plan,
                 Err(e) => {
                     self.error = Some(e.to_string());
+                    self.take_back(settings, Failure::Refused(e.to_string()));
                     return Task::none();
                 }
             }
         }
-        Task::perform(regenerate_and_reload::<M>(self.settings.clone()), Message::Reloaded)
+        self.writing = Some(settings.clone());
+        Task::perform(regenerate_and_reload::<M>(settings), Message::Reloaded)
     }
 
-    /// Parses every pending draft into the store. All-or-nothing per field:
-    /// a field that doesn't parse keeps its draft and its error, and the
-    /// ones that do parse are still applied, so one typo doesn't discard
-    /// everything else the user typed.
-    fn apply_drafts(&mut self) -> Task<Message> {
-        let applied = apply_drafts(
-            &mut self.settings,
-            M::catalog(),
-            &mut self.drafts,
-            &mut self.draft_errors,
-        );
-        match applied {
-            true => self.save_and_maybe_reload(),
-            false => Task::none(),
+    /// What follows Hyprland refusing `written`: the settings from before the
+    /// Apply are written back over the file, so a refused value is not re-read
+    /// as the stored state at the next start, and `said` is the row.
+    ///
+    /// The file is **read first**. Unreadable now (something else made it so
+    /// while the write waited) it is not written over: the unreadable row
+    /// says so. Readable, only this Apply's own change is undone in it, so an
+    /// outside key written meanwhile stays. And when the write back itself
+    /// fails, the file is read again and believed: unreadable is the
+    /// unreadable row; readable is what is stored, with the settings from
+    /// before the Apply left as the waiting draft — Apply is the way to put
+    /// them back.
+    fn take_back(&mut self, written: Settings, said: Failure) {
+        let path = M::toml_path();
+        let before = self.staged.applied().clone();
+        let on_disk = match hyprforge_core::hlconfig::storage::load(&path) {
+            Ok(on_disk) => on_disk,
+            Err(e) => {
+                self.staged.applied_err();
+                self.store_unreadable = Some(e.to_string());
+                self.staged.withdraw_offer();
+                self.failure = Some(said);
+                return;
+            }
+        };
+        let mut restore = on_disk;
+        replay_settings(&written, &before, &mut restore);
+        match hyprforge_core::hlconfig::storage::save(&path, &restore) {
+            Ok(()) => {
+                self.staged.applied_err();
+                if restore != before {
+                    self.staged.rebase(restore, replay_settings);
+                }
+                self.failure = Some(said);
+            }
+            Err(e) => {
+                // Said by variant, never with a value: nothing typed is logged.
+                tracing::warn!(error = %e, "could not put the previous settings back after a refused apply");
+                self.failure = Some(Failure::Unrestored(e.to_string()));
+                match hyprforge_core::hlconfig::storage::load(&path) {
+                    Ok(file) => {
+                        // What is there is what is stored; what the person had
+                        // before the Apply is what waits.
+                        let mut back = file.clone();
+                        replay_settings(&written, &before, &mut back);
+                        self.invalid = file.validate(M::catalog());
+                        self.store_unreadable = None;
+                        self.staged.rebase(file, |_, _, new| *new = back);
+                    }
+                    Err(e) => {
+                        self.staged.applied_err();
+                        self.store_unreadable = Some(e.to_string());
+                        self.staged.withdraw_offer();
+                    }
+                }
+            }
         }
+    }
+
+    /// Runs the reload that was held while a write waited, now that it has
+    /// been heard.
+    fn run_held_reload(&mut self) {
+        if std::mem::take(&mut self.reload_held) {
+            self.reload_store();
+        }
+    }
+
+    /// Moves what was typed into the draft, where it parses, and says which
+    /// fields did not. Returns whether any did.
+    fn parse_drafts(&mut self) -> bool {
+        if self.drafts.is_empty() {
+            self.draft_errors.clear();
+            return false;
+        }
+        let (drafts, errors) = (&mut self.drafts, &mut self.draft_errors);
+        let mut moved = false;
+        self.staged.edit(|settings| moved = apply_drafts(settings, M::catalog(), drafts, errors));
+        moved
+    }
+
+    /// Whether anything on this page differs from what is stored: a changed
+    /// setting, or text typed and not yet taken.
+    fn has_changes(&self) -> bool {
+        // Not over an unreadable file: its row says what is wrong, and nothing
+        // can be applied. What was waiting is kept for when it reads again.
+        self.store_unreadable.is_none() && (self.staged.is_dirty() || !self.drafts.is_empty())
+    }
+
+    /// Whether a key waiting to be applied — a staged difference or typed text —
+    /// satisfies `is`: which page a change is on, for the dot on a link.
+    pub(crate) fn any_change_where(&self, is: impl Fn(&str) -> bool) -> bool {
+        self.has_changes() && self.changes().iter().any(|(key, _)| is(key))
+    }
+
+    /// The keys that differ, with what they would become: the bar's count
+    /// and its preview.
+    fn changes(&self) -> Vec<(String, String)> {
+        let mut keys: BTreeMap<String, String> = BTreeMap::new();
+        let (draft, applied) = (&self.staged.draft().values, &self.staged.applied().values);
+        for (key, value) in draft {
+            if applied.get(key) != Some(value) {
+                keys.insert(key.clone(), super::setting_rows::render_for_edit(value));
+            }
+        }
+        for key in applied.keys().filter(|k| !draft.contains_key(*k)) {
+            keys.insert(key.clone(), "not set".to_string());
+        }
+        for (key, text) in &self.drafts {
+            keys.insert((*key).to_string(), text.clone());
+        }
+        keys.into_iter().collect()
     }
 
     /// Whether a setting is shown, for the text currently in the filter
@@ -393,7 +636,8 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
     type Message = Message;
 
     /// Import reads Hyprland's own config into this page, so it sits on
-    /// the title row — where the other Hyprland pages keep it.
+    /// the title row — where the other Hyprland pages keep it. (Advanced's;
+    /// Keyboard and mouse's two pages have no header action.)
     fn header_actions(&self, _scale: FontScale) -> Option<Element<'_, Message>> {
         Some(secondary_button("Import from Hyprland").on_press(Message::ImportOpen).into())
     }
@@ -403,57 +647,134 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
     /// the picked row and any whose key extends it — `follow_mouse`
     /// keeps `follow_mouse_threshold` beside it — which is a short list
     /// with the right row in it, not a wrong one.
+    ///
+    /// Advanced's. Keyboard and mouse places each key on a page of its own
+    /// ([`CatalogScreen::placed_search_entries`]).
     fn search_entries(&self) -> Vec<crate::module::SearchEntry<Message>> {
-        M::catalog()
-            .settings
-            .iter()
-            .map(|setting| crate::module::SearchEntry {
-                label: setting.label,
-                key: setting.key,
-                value: self.settings.get(setting.key).map(crate::module::value_text),
-                shown: self.settings.get(setting.key).and_then(|v| super::setting_rows::shown_value(setting, v)),
-                reveal: vec![Message::FilterChanged(setting.key.to_string())],
-            })
-            .collect()
+        self.entries_for(M::catalog().settings.iter(), |setting| vec![Message::FilterChanged(setting.key.to_string())])
     }
 
     fn pending(&self) -> Option<crate::module::Pending<Message>> {
-        (!self.drafts.is_empty()).then(|| crate::module::Pending {
-            summary: hyprforge_ui::widgets::pending_label(self.drafts.len()),
-            preview: crate::module::drafts_preview(self.drafts.iter().map(|(k, v)| (*k, v.as_str()))),
+        if !self.has_changes() {
+            return None;
+        }
+        let changes = self.changes();
+        Some(crate::module::Pending {
+            summary: hyprforge_ui::widgets::pending_label(changes.len()),
+            // The line it will write is config: said only to someone who asked
+            // to see config names.
+            preview: crate::prefs::show_config_names()
+                .then(|| crate::module::drafts_preview(changes.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
+                .flatten(),
             apply: Message::ApplyDrafts,
             discard: Some(Message::DiscardDrafts),
         })
     }
 
+    /// "Saved", and Undo while it is on offer. The bar shows this only when
+    /// nothing is waiting.
+    fn applied(&self) -> Option<crate::module::Applied<Message>> {
+        let offer = self.staged.offer()?;
+        Some(crate::module::Applied {
+            summary: self.saved_words.to_string(),
+            undo: offer.refused.is_none().then_some(Message::Undo),
+            why_not: offer.refused.map(str::to_string),
+        })
+    }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Set(key, value) => {
-                self.settings.set(key, value);
+                self.staged.edit(|s| s.set(key, value));
                 self.status = None;
                 // Some pickers depend on other settings — the keyboard
                 // variants offered depend on the chosen layout.
                 self.rebuild_choices();
-                self.save_and_maybe_reload()
+                Task::none()
             }
             Message::DraftChanged(key, raw) => {
                 self.drafts.insert(key, raw);
                 self.draft_errors.remove(key);
                 Task::none()
             }
-            Message::ApplyDrafts => self.apply_drafts(),
+            Message::ParseDrafts => {
+                self.parse_drafts();
+                self.rebuild_choices();
+                Task::none()
+            }
+            Message::ApplyDrafts => {
+                // One bad field does not stop the good ones: they move into
+                // the draft and are written, the bad one keeps its text and
+                // its reason, and the page stays waiting.
+                self.parse_drafts();
+                self.rebuild_choices();
+                if !self.staged.is_dirty() {
+                    return Task::none();
+                }
+                let settings = self.staged.to_apply();
+                self.write(settings)
+            }
             Message::DiscardDrafts => {
+                self.staged.discard();
                 self.drafts.clear();
                 self.draft_errors.clear();
+                self.failure = None;
+                self.rebuild_choices();
                 Task::none()
             }
             Message::Reset(key) => {
-                self.settings.clear(key);
+                self.staged.edit(|s| s.clear(key));
                 self.drafts.remove(key);
                 self.draft_errors.remove(key);
                 self.status = None;
-                self.save_and_maybe_reload()
+                self.rebuild_choices();
+                Task::none()
+            }
+            Message::Undo => {
+                // No busy check of its own: an Undo is offered only while nothing
+                // has been edited since the Apply (an edit withdraws the offer, and
+                // an Apply needs an edit), and `Staged::take_undo` refuses a second
+                // press while the first is being written.
+                // `None` while another Undo is being written, or when there
+                // is nothing to take back: a second press does nothing.
+                match self.staged.take_undo() {
+                    Some(previous) => {
+                        self.rebuild_choices();
+                        self.write(previous)
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::UndoExpired(generation) => {
+                self.staged.expire(generation);
+                Task::none()
+            }
+            Message::Viewing(on) => {
+                let opened = on && !self.viewing;
+                self.viewing = on;
+                if opened && M::READS_DEVICES {
+                    Task::perform(read_plugged(), Message::PluggedRead)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::PluggedRead(read) => {
+                self.plugged = match read {
+                    Ok(plugged) => Reading::Ready(plugged),
+                    // Could not tell: every device row stays drawn.
+                    Err(why) => {
+                        tracing::debug!(reason = %why, "could not read what input devices are plugged in");
+                        Reading::Silent
+                    }
+                };
+                Task::none()
+            }
+            // The shell opens the page; there is nothing to change here.
+            Message::Open(_) => Task::none(),
+            Message::Highlight(key) => reveal::start(&mut self.highlight, key, Message::HighlightEnded),
+            Message::HighlightEnded(at) => {
+                reveal::end(&mut self.highlight, at);
+                Task::none()
             }
             Message::FilterChanged(q) => {
                 self.filter = q;
@@ -504,7 +825,7 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                     ));
                 }
                 self.import_review = Some(ImportState::Ready(
-                    hyprforge_core::hlconfig::import::candidates_from_config(&found, M::catalog(), &self.settings)
+                    hyprforge_core::hlconfig::import::candidates_from_config(&found, M::catalog(), self.staged.draft())
                         .into_iter()
                         // Anything already owned starts unticked: the user
                         // came here to adopt what they haven't got, and
@@ -526,6 +847,9 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                 }
                 Task::none()
             }
+            // Import stays a verb: the review is the confirmation, so what
+            // was chosen is written now, over what is *stored* and not over
+            // whatever else is waiting on the page.
             Message::ImportConfirm => {
                 let chosen: Vec<Discovered> = match &self.import_review {
                     Some(ImportState::Ready(candidates)) => candidates
@@ -535,13 +859,23 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                         .collect(),
                     _ => Vec::new(),
                 };
+                // While a write is being heard back nothing can be written, and
+                // "Imported N" over nothing would be untrue: the review stays.
+                if self.writing.is_some() {
+                    return Task::none();
+                }
                 self.import_review = None;
                 if chosen.is_empty() {
                     return Task::none();
                 }
-                hyprforge_core::hlconfig::import::merge(&mut self.settings, &chosen);
+                // What is written is the import over what is *stored*: other
+                // changes waiting on the page are not this verb's to write.
+                // They stay in the draft, with the import beside them.
+                let mut written = self.staged.applied().clone();
+                hyprforge_core::hlconfig::import::merge(&mut written, &chosen);
+                self.staged.edit(|s| hyprforge_core::hlconfig::import::merge(s, &chosen));
                 self.status = Some(format!("Imported {} setting(s).", chosen.len()));
-                self.save_and_maybe_reload()
+                self.write(written)
             }
             Message::ImportCancel => {
                 self.import_review = None;
@@ -559,18 +893,32 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
             }
             Message::Reloaded(Ok(())) => {
                 self.error = None;
-                self.status = Some("Saved.".to_string());
+                self.failure = None;
+                self.saved_words = SAVED;
+                let Some(written) = self.writing.take() else {
+                    self.run_held_reload();
+                    return Task::none();
+                };
+                let generation = self.staged.applied_ok(written, None);
+                // After the answer, so an outside write that arrived meanwhile is
+                // taken on top of what was just stored.
+                self.run_held_reload();
                 // The reload just changed what's running, so the cached
                 // live values are stale. This matters most right after a
                 // Reset: the row falls back to the live value, and without
                 // re-reading it would show the value Hyprforge had been
                 // setting rather than the one the user's config just took
                 // back over.
-                Task::perform(read_live::<M>(), Message::LiveLoaded)
+                Task::batch([Task::perform(read_live::<M>(), Message::LiveLoaded), undo_expires(generation)])
             }
             Message::Reloaded(Err(e)) => {
                 self.status = None;
-                self.error = Some(e);
+                self.error = Some(e.clone());
+                match self.writing.take() {
+                    Some(written) => self.take_back(written, Failure::Refused(e)),
+                    None => self.failure = Some(Failure::Refused(e)),
+                }
+                self.run_held_reload();
                 Task::none()
             }
         }
@@ -697,12 +1045,31 @@ impl<M: Catalogued> CatalogScreen<M> {
     /// list is rebuilt whenever the layout could have changed rather than
     /// computed once.
     pub(crate) fn rebuild_choices(&mut self) {
-        self.choices = M::choices(&self.settings, &self.live, &self.installed);
+        self.choices = M::choices(self.staged.draft(), &self.live, &self.installed);
+    }
+
+    /// Search entries for `settings`, each revealed by `reveal`. They report
+    /// what is *applied*: the palette shows what is in effect, not a draft.
+    pub(crate) fn entries_for(
+        &self,
+        settings: impl Iterator<Item = &'static Setting>,
+        reveal: impl Fn(&'static Setting) -> Vec<Message>,
+    ) -> Vec<crate::module::SearchEntry<Message>> {
+        let applied = self.staged.applied();
+        settings
+            .map(|setting| crate::module::SearchEntry {
+                label: setting.label,
+                key: setting.key,
+                value: applied.get(setting.key).map(crate::module::value_text),
+                shown: applied.get(setting.key).and_then(|v| super::setting_rows::shown_value(setting, v)),
+                reveal: reveal(setting),
+            })
+            .collect()
     }
 
     pub(crate) fn rows(&self) -> RowContext<'_, Message> {
         RowContext {
-            settings: &self.settings,
+            settings: self.staged.draft(),
             live: &self.live,
             drafts: &self.drafts,
             draft_errors: &self.draft_errors,
@@ -710,7 +1077,11 @@ impl<M: Catalogued> CatalogScreen<M> {
             on_set: Message::Set,
             on_draft: Message::DraftChanged,
             on_reset: Message::Reset,
-            on_submit: Message::ApplyDrafts,
+            // Enter and a slider let go take what was typed into the draft;
+            // only the bar's Apply writes it.
+            on_submit: Message::ParseDrafts,
+            plain_sliders: M::PLAIN_SLIDERS,
+            show_reset: true,
         }
     }
 
@@ -723,7 +1094,7 @@ impl<M: Catalogued> CatalogScreen<M> {
         self.rows().row(setting, index, scale)
     }
 
-    fn import_view(&self, review: &ImportState, scale: FontScale) -> Element<'_, Message> {
+    pub(crate) fn import_view(&self, review: &ImportState, scale: FontScale) -> Element<'_, Message> {
         let body: Element<'_, Message> = match review {
             ImportState::Running => scaled_text("Reading your Hyprland config…", 13.0, scale).into(),
             ImportState::Ready(candidates) if candidates.is_empty() => column![
@@ -804,6 +1175,37 @@ async fn read_live<M: Catalogued>() -> Vec<Live> {
     })
     .await
     .unwrap_or_default()
+}
+
+/// What the shell goes to after this module has taken `message`.
+pub(crate) fn opens(message: &Message) -> Option<Page> {
+    match message {
+        Message::Open(page) => Some(*page),
+        _ => None,
+    }
+}
+
+/// Reads what is plugged in off the UI thread: a directory of small files.
+async fn read_plugged() -> Result<Plugged, String> {
+    match tokio::task::spawn_blocking(hyprforge_input::devices::plugged).await {
+        Ok(Ok(plugged)) => Ok(plugged),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The one-shot that ends an Undo offer: sleeps the window and answers with
+/// the generation of the apply it was started for, so a timer from an
+/// earlier apply withdraws nothing of a newer one. Never a standing
+/// subscription, which would tick for as long as the page lived.
+fn undo_expires(generation: u64) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(UNDO_WINDOW).await;
+            generation
+        },
+        Message::UndoExpired,
+    )
 }
 
 async fn regenerate_and_reload<M: Catalogued>(settings: Settings) -> Result<(), String> {

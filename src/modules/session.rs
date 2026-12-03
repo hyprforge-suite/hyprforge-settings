@@ -126,6 +126,12 @@ impl SessionModule {
         }
     }
 
+    /// How many touchpad gestures are set up, for Keyboard and mouse's link
+    /// to them.
+    pub(crate) fn gesture_count(&self) -> usize {
+        self.stored.gestures.gestures.len()
+    }
+
     /// Whether the stored settings would not parse.
     pub(crate) fn settings_unreadable(&self) -> bool {
         self.store_unreadable.is_some()

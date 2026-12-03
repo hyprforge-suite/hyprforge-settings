@@ -1,14 +1,14 @@
 # hyprforge-settings
 
 The Settings app for Hyprforge — an [iced](https://iced.rs) GUI of
-twenty-eight pages under Home and seven groups, in `src/places.rs`:
+twenty-nine pages under Home and seven groups, in `src/places.rs`:
 Connections (Network, Bluetooth, Sharing), Devices (Displays, Keyboard and
 mouse), Power (Battery and power, Sleep and hibernate), Desktop
 (Appearance, Wallpaper, Windows and tiling, Keyboard shortcuts, Tray), Apps
 (Default apps, Startup), People and privacy (Privacy) and System (Set up,
 Advanced), with sub-pages under Network (Saved networks, and Network details, the page of the network in use), Bluetooth (Bluetooth device, the page of one paired device), Sharing (More sharing settings), Displays (Night light), Sleep and hibernate (More sleep
 settings), Keyboard and mouse
-(Touchpad gestures), Appearance (Animations), Windows and tiling (Window
+(More keyboard and mouse settings, Touchpad gestures), Appearance (Animations), Windows and tiling (Window
 rules), Keyboard shortcuts (App shortcuts) and Startup (Environment
 variables). Settings opens on Home, a list of links; a group opens a list
 of its pages; a breadcrumb above each title is the way back, as are

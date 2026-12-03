@@ -20,6 +20,25 @@ use iced::Element;
 ///
 /// Never blocks editing: a module still saves to its own TOML and activates
 /// once setup is done (vision pillar #3: no dead ends).
+/// The first thing the notice says, as one sentence for a row of its own:
+/// what is wrong with the config, with nothing about the error above it or
+/// the port to Lua below. `None` for a Lua config.
+pub fn headline(config: &HyprConfig, subject: &str) -> Option<String> {
+    match config {
+        HyprConfig::Lua(_) => None,
+        HyprConfig::Missing => Some("No Hyprland config found, and Hyprforge couldn't create one automatically".to_string()),
+        HyprConfig::ConfOnly(_) => Some(conf_only_sentence(subject)),
+    }
+}
+
+fn conf_only_sentence(subject: &str) -> String {
+    format!(
+        "You're using Hyprland's hyprland.conf format. Hyprforge \
+         generates Lua {subject} and sources them with require(), which \
+         only the Lua config supports — so it won't modify your .conf."
+    )
+}
+
 pub fn setup_notice<'a, Message: 'a>(
     config: &HyprConfig,
     subject: &str,
@@ -35,15 +54,7 @@ pub fn setup_notice<'a, Message: 'a>(
             scale,
         )],
         HyprConfig::ConfOnly(path) => column![
-            scaled_text(
-                format!(
-                    "You're using Hyprland's hyprland.conf format. Hyprforge \
-                     generates Lua {subject} and sources them with require(), which \
-                     only the Lua config supports — so it won't modify your .conf."
-                ),
-                13.0,
-                scale,
-            ),
+            scaled_text(conf_only_sentence(subject), 13.0, scale),
             meta_text(path.display().to_string(), 12.0, scale),
             scaled_text(
                 "Hyprland switched its config language from hyprlang to Lua \

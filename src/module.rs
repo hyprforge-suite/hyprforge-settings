@@ -108,7 +108,6 @@ impl<M> Pending<M> {
 /// `undo` is `None` and `why_not` says why in words, so the bar never shows a
 /// button that would leave things half-undone.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // built by the pages as each is staged (`settings-staged.md` step 4 on)
 pub struct Applied<M> {
     /// What was saved — "Saved", with the page's own words after it.
     pub summary: String,

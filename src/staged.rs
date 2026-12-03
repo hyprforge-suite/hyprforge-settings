@@ -35,13 +35,12 @@
 // How a page uses this: its Undo expiry is a one-shot `Task` that sleeps
 // `UNDO_WINDOW` and answers with the generation `applied_ok` returned, then
 // calls `expire` — never a standing subscription, which would tick for as long
-// as the page lived. When the first page stages, this `allow(dead_code)` and
-// the shell's test-only `App::stub_applied` go.
+// as the page lived. Keyboard and mouse (`catalog_screen.rs`) is the first
+// page to do so.
 //
-// The pages that use this arrive one pass at a time (`settings-staged.md`
-// step 4 onward); until each lands, its half of this API has no caller but
-// the tests.
-#![allow(dead_code)]
+// The pages that use the rest of this arrive one pass at a time
+// (`settings-staged.md` step 4 onward); the two counting helpers below say
+// which are still waiting for theirs.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -215,28 +214,38 @@ impl<T: Clone + PartialEq> Staged<T> {
         }
     }
 
-    /// Someone else wrote the store (Set up, through the shell). Taken as
-    /// the new state of both sides when nothing is waiting; **refused while
-    /// the page has a draft**, giving `applied` back to the caller: dropping
-    /// the draft loses what the person chose, and keeping it over a changed
-    /// file would let a later Apply overwrite what the other writer added.
-    /// A reload that is taken withdraws the Undo offer: its `previous` is no
-    /// longer the file's previous.
-    pub fn reload(&mut self, applied: T) -> Result<(), T> {
-        if self.is_dirty() {
-            return Err(applied);
-        }
-        self.draft = applied.clone();
-        self.applied = applied;
+    /// The store changed under the page — Set up wrote a file, or what was
+    /// written could not be taken back — and `new_applied` is what is on disk
+    /// now. It becomes `applied`; the draft becomes it too, with what the
+    /// person had changed **replayed on top**: `replay(old_applied, draft,
+    /// new_draft)` copies the draft's own differences from the old stored
+    /// value into the new one. So an outside write survives the page's next
+    /// Apply, and so does every change waiting. (A reload that refused while a
+    /// draft waited left the page's next Apply writing the whole file from the
+    /// old draft over what the other writer added: that is what this is for.)
+    ///
+    /// Withdraws the Undo offer: its `previous` is no longer what the file
+    /// had before the apply it was for.
+    pub fn rebase(&mut self, new_applied: T, replay: impl FnOnce(&T, &T, &mut T)) {
+        let mut draft = new_applied.clone();
+        replay(&self.applied, &self.draft, &mut draft);
+        self.applied = new_applied;
+        self.draft = draft;
         self.undo = None;
         self.undoing = false;
-        Ok(())
+    }
+
+    /// Takes the Undo offer back, for a page whose bar must not offer one
+    /// (an unreadable file's row).
+    pub fn withdraw_offer(&mut self) {
+        self.undo = None;
     }
 }
 
 /// How many keys differ between two maps: present in one and not the other,
 /// or present in both with different values. What the bar counts for a page
 /// whose settings are a map.
+#[allow(dead_code)] // the map-shaped pages count with it as each stages (`settings-staged.md` steps 6–8)
 pub fn changed_keys<K: Ord, V: PartialEq>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> usize {
     let differing = a.iter().filter(|(key, value)| b.get(*key).is_none_or(|other| other != *value)).count();
     let only_in_b = b.keys().filter(|key| !a.contains_key(*key)).count();
@@ -246,6 +255,7 @@ pub fn changed_keys<K: Ord, V: PartialEq>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>
 /// How many entries differ between two lists: those that differ at the same
 /// position, plus the difference in length (an entry added or removed at the
 /// end is one change, not however many sit after a removal in the middle).
+#[allow(dead_code)] // the list-shaped pages count with it as each stages (`settings-staged.md` steps 10–12)
 pub fn changed_entries<T: PartialEq>(a: &[T], b: &[T]) -> usize {
     let at_same_place = a.iter().zip(b).filter(|(x, y)| x != y).count();
     at_same_place + a.len().abs_diff(b.len())
@@ -254,6 +264,55 @@ pub fn changed_entries<T: PartialEq>(a: &[T], b: &[T]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copies what `draft` changed from `old` into `new`, for a map.
+    fn replay(old: &BTreeMap<&'static str, i32>, draft: &BTreeMap<&'static str, i32>, new: &mut BTreeMap<&'static str, i32>) {
+        for key in old.keys().chain(draft.keys()) {
+            if old.get(key) != draft.get(key) {
+                match draft.get(key) {
+                    Some(v) => new.insert(key, *v),
+                    None => new.remove(key),
+                };
+            }
+        }
+    }
+
+    fn map(pairs: &[(&'static str, i32)]) -> BTreeMap<&'static str, i32> {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_rebase_keeps_what_another_writer_added_and_what_the_page_changed() {
+        let mut page = Staged::new(map(&[("a", 1)]));
+        page.edit(|m| {
+            m.insert("b", 2);
+            m.remove("a");
+        });
+        // Set up wrote `c` meanwhile.
+        page.rebase(map(&[("a", 1), ("c", 3)]), replay);
+        assert_eq!(page.applied(), &map(&[("a", 1), ("c", 3)]), "the file as read is what is stored");
+        assert_eq!(page.draft(), &map(&[("b", 2), ("c", 3)]), "the outside key and the page's own changes both stay");
+        assert!(page.is_dirty(), "and the changes still wait");
+    }
+
+    #[test]
+    fn a_rebase_of_a_clean_page_is_just_the_new_file() {
+        let mut page = Staged::new(map(&[("a", 1)]));
+        page.rebase(map(&[("a", 1), ("c", 3)]), replay);
+        assert_eq!(page.draft(), page.applied());
+        assert!(!page.is_dirty());
+    }
+
+    #[test]
+    fn a_rebase_withdraws_the_undo_offer_and_an_undo_in_flight() {
+        let mut page = Staged::new(1);
+        page.edit(|v| *v = 2);
+        page.applied_ok(2, None);
+        assert!(page.offer().is_some());
+        page.rebase(5, |_, _, _| {});
+        assert!(page.offer().is_none(), "its previous is not what the file had before");
+        assert_eq!(page.take_undo(), None);
+    }
 
     #[test]
     fn a_fresh_page_has_nothing_to_apply_and_nothing_to_undo() {
@@ -442,26 +501,6 @@ mod tests {
         assert_eq!(offer.refused, Some("the new picture would stay on DP-2 until you log in again"));
         assert!(page.take_undo().is_none(), "no button, and pressing nothing changes nothing");
         assert_eq!((page.draft(), page.applied()), (&2, &2));
-    }
-
-    #[test]
-    fn a_reload_from_another_writer_is_refused_while_the_page_has_a_draft() {
-        let mut page = Staged::new(vec![1]);
-        page.edit(|v| v.push(2));
-        let refused = page.reload(vec![1, 9]);
-        assert_eq!(refused, Err(vec![1, 9]), "handed back, so the caller can say which page is in the way");
-        assert_eq!(page.draft(), &vec![1, 2], "the draft survives");
-        assert_eq!(page.applied(), &vec![1], "and so does what it was compared to");
-    }
-
-    #[test]
-    fn a_reload_from_another_writer_withdraws_the_undo() {
-        let mut page = Staged::new(1);
-        page.edit(|v| *v = 2);
-        page.applied_ok(2, None);
-        assert_eq!(page.reload(7), Ok(()));
-        assert_eq!((page.applied(), page.draft()), (&7, &7));
-        assert!(page.offer().is_none(), "the previous is no longer the file's previous");
     }
 
     #[test]

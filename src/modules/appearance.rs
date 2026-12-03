@@ -298,6 +298,8 @@ impl AppearanceModule {
             on_draft: Message::DraftChanged,
             on_reset: Message::Reset,
             on_submit: Message::ApplyDrafts,
+            plain_sliders: false,
+            show_reset: true,
         }
     }
 

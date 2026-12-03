@@ -94,6 +94,17 @@ pub struct RowContext<'a, M> {
     pub on_reset: fn(&'static str) -> M,
     /// Sent when a text field is submitted with Enter.
     pub on_submit: M,
+    /// A slider over a bounded **float**, and the keyboard's two repeat
+    /// sliders, show no number beside them: the page says how far, not how
+    /// many (Keyboard and mouse's pointer speed). Any other integer keeps its
+    /// number, which is its meaning — a key's code, a gap in pixels — and so
+    /// does every slider on a page that has not asked.
+    pub plain_sliders: bool,
+    /// A row whose value is not the catalogue's default offers **Reset**
+    /// beside its control. Off on the pages drawn for people: a row is put
+    /// back by choosing its value, and a button that says "Reset" is a config
+    /// editor's. On for Fine-tuning and Advanced, the long tails.
+    pub show_reset: bool,
 }
 
 impl<'a, M: Clone + 'static> RowContext<'a, M> {
@@ -190,10 +201,27 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                     }, ControlWidth::M, scale)
                 }
             }
+            // A range too wide to slide a unit at a time, with a step chosen for
+            // it: the slider counts steps and the draft is steps times the step.
+            Kind::Int { min: Some(min), max: Some(max), .. } if coarse_step(key).is_some() => {
+                let step = coarse_step(key).unwrap_or(1) as f64;
+                let shown = self.shown_text(setting).trim().parse::<f64>().ok();
+                let value = shown.unwrap_or(current.as_float().unwrap_or(min as f64)).clamp(min as f64, max as f64);
+                value_slider(
+                    0.0..=((max as f64 / step).floor() as f32),
+                    (value / step).round() as f32,
+                    1.0,
+                    move |v| on_draft(key, (((v as f64 * step).round() as i64).max(min)).to_string()),
+                    Some(self.on_submit.clone()),
+                    if self.plain_sliders && no_number(key) { String::new() } else { format!("{}", value.round() as i64) },
+                    scale,
+                )
+            }
             Kind::Int { min: Some(min), max: Some(max), .. } if slides(min as f64, max as f64) => {
-                // A drag drafts, and letting go applies — the same as
-                // typing a number and pressing Enter. Writing on every
-                // step would rewrite the config once per pixel dragged.
+                // A drag drafts, and letting go takes the value into the page's
+                // draft — the same as typing a number and pressing Enter. The
+                // page's Apply is what writes: writing on every step would
+                // rewrite the config once per pixel dragged.
                 let shown = self.shown_text(setting).trim().parse::<f64>().ok();
                 let value = shown.unwrap_or(current.as_float().unwrap_or(min as f64));
                 value_slider(
@@ -202,7 +230,7 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                     1.0,
                     move |v| on_draft(key, (v.round() as i64).to_string()),
                     Some(self.on_submit.clone()),
-                    format!("{}", value.round() as i64),
+                    if self.plain_sliders && no_number(key) { String::new() } else { format!("{}", value.round() as i64) },
                     scale,
                 )
             }
@@ -216,7 +244,7 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                     step as f32,
                     move |v| on_draft(key, format_float(v as f64, step)),
                     Some(self.on_submit.clone()),
-                    format_float(value, step),
+                    if self.plain_sliders { String::new() } else { format_float(value, step) },
                     scale,
                 )
             }
@@ -304,7 +332,7 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
         }
         let hint: Option<Element<'a, M>> = said.then(|| hint.into());
 
-        let control: Element<'a, M> = if resettable(owned, setting, current) {
+        let control: Element<'a, M> = if self.show_reset && resettable(owned, setting, current) {
             row![control, secondary_button("Reset").on_press(on_reset(key))]
                 .spacing(spacing::SM)
                 .align_y(iced::Alignment::Center)
@@ -441,6 +469,29 @@ const HELP_BUBBLE_WIDTH: f32 = 420.0;
 /// drag is several units, and typing the number is the better control —
 /// a timeout in milliseconds wants a field, a gap in pixels a slider.
 const SLIDER_MAX_SPAN: f64 = 400.0;
+
+/// The step of a range that is too wide to slide a unit at a time but reads
+/// better slid than typed. Repeat delay runs 1 to 2000 ms: fifty-millisecond
+/// steps are forty places along the slider, each a delay a person can tell
+/// from its neighbours, and 600 — the default — is one of them.
+fn coarse_step(key: &str) -> Option<i64> {
+    match key {
+        "input:repeat_delay" => Some(50),
+        _ => None,
+    }
+}
+
+/// [`coarse_step`], for a test in another module.
+#[cfg(test)]
+pub(crate) fn coarse_step_for_test(key: &str) -> Option<i64> {
+    coarse_step(key)
+}
+
+/// Whole-number sliders the drawing shows with no number beside them (the
+/// keyboard's repeat), on a page that asked ([`RowContext::plain_sliders`]).
+fn no_number(key: &str) -> bool {
+    matches!(key, "input:repeat_rate" | "input:repeat_delay")
+}
 
 /// Whether a bounded number is better as a slider than a field.
 fn slides(min: f64, max: f64) -> bool {
@@ -604,6 +655,8 @@ fn choice_label(key: &str, value: &'static str) -> &'static str {
         ("input:scroll_method", "edge") => "Along the edge",
         ("input:scroll_method", "on_button_down") => "While holding a button",
         ("input:scroll_method", "no_scroll") => "Off",
+        ("input:accel_profile", "adaptive") => "Adaptive",
+        ("input:accel_profile", "flat") => "Flat",
         ("input:touchpad:tap_button_map", "lrm") => "Two fingers right-click",
         ("input:touchpad:tap_button_map", "lmr") => "Two fingers middle-click",
         ("master:new_status", "master") => "The main window",
@@ -804,6 +857,8 @@ mod tests {
             on_draft: Sent::Draft,
             on_reset: Sent::Reset,
             on_submit: Sent::Submit,
+            plain_sliders: false,
+            show_reset: true,
         };
         let mut sim = iced_test::Simulator::with_size(
             iced::Settings::default(),

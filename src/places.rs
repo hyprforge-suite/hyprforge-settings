@@ -122,6 +122,9 @@ pub enum Page {
     Displays,
     NightLight,
     KeyboardAndMouse,
+    /// The rest of the keyboard and the pointer, by device, ending in
+    /// Fine-tuning: generated from the catalogue (`placement.rs`).
+    MoreKeyboardAndMouse,
     TouchpadGestures,
     BatteryAndPower,
     SleepAndHibernate,
@@ -162,6 +165,7 @@ impl Page {
         Page::Displays,
         Page::NightLight,
         Page::KeyboardAndMouse,
+        Page::MoreKeyboardAndMouse,
         Page::TouchpadGestures,
         Page::BatteryAndPower,
         Page::SleepAndHibernate,
@@ -195,6 +199,7 @@ impl Page {
             Page::Displays => "Displays",
             Page::NightLight => "Night light",
             Page::KeyboardAndMouse => "Keyboard and mouse",
+            Page::MoreKeyboardAndMouse => "More keyboard and mouse settings",
             Page::TouchpadGestures => "Touchpad gestures",
             Page::BatteryAndPower => "Battery and power",
             Page::SleepAndHibernate => "Sleep and hibernate",
@@ -225,7 +230,7 @@ impl Page {
             Page::BluetoothDevice => Parent::Page(Page::Bluetooth),
             Page::NightLight => Parent::Page(Page::Displays),
             Page::MoreSleepSettings => Parent::Page(Page::SleepAndHibernate),
-            Page::TouchpadGestures => Parent::Page(Page::KeyboardAndMouse),
+            Page::TouchpadGestures | Page::MoreKeyboardAndMouse => Parent::Page(Page::KeyboardAndMouse),
             Page::BatteryAndPower | Page::SleepAndHibernate => Parent::Group(Group::Power),
             Page::Appearance
             | Page::Wallpaper
@@ -289,6 +294,10 @@ impl Page {
             Page::KeyboardAndMouse => &[
                 "keyboard-mouse", "input", "keyboard", "mouse", "touchpad", "pointer", "scroll", "layout",
             ],
+            Page::MoreKeyboardAndMouse => &[
+                "more-keyboard-and-mouse", "repeat", "caps lock", "compose", "num lock", "acceleration", "tablet",
+                "touchscreen", "focus follows mouse", "fine-tuning",
+            ],
             Page::TouchpadGestures => &["gestures", "swipe", "touchpad"],
             Page::BatteryAndPower => &["power", "battery", "charging", "power mode", "power saver", "performance"],
             Page::SleepAndHibernate => &["keep-awake", "keep awake", "sleep", "lid"],
@@ -326,7 +335,7 @@ impl Page {
             Page::Sharing | Page::MoreSharingSettings => Sign::Page(PageMark::ScreenSharing),
             Page::Displays => Sign::Page(PageMark::Display),
             Page::NightLight => Sign::Page(PageMark::NightLight),
-            Page::KeyboardAndMouse | Page::TouchpadGestures => Sign::Page(PageMark::Keyboard),
+            Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse | Page::TouchpadGestures => Sign::Page(PageMark::Keyboard),
             Page::BatteryAndPower => Sign::Battery,
             Page::SleepAndHibernate | Page::MoreSleepSettings => Sign::Mark(Mark::Moon),
             Page::Appearance => Sign::Page(PageMark::Appearance),
@@ -449,6 +458,7 @@ pub fn place_from_cli(name: &str) -> Option<Place> {
         "displays" | "monitors" => Page::Displays,
         "night-light" | "nightlight" => Page::NightLight,
         "keyboard-mouse" | "input" | "keyboard" | "mouse" => Page::KeyboardAndMouse,
+        "more-keyboard-and-mouse" => Page::MoreKeyboardAndMouse,
         "gestures" => Page::TouchpadGestures,
         "power" | "battery" => Page::BatteryAndPower,
         // `keep-awake` is the tray's name for it, and has been since
@@ -513,8 +523,8 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_eight_pages_and_each_is_listed_once() {
-        assert_eq!(Page::ALL.len(), 28);
+    fn there_are_twenty_nine_pages_and_each_is_listed_once() {
+        assert_eq!(Page::ALL.len(), 29);
         for (i, page) in Page::ALL.iter().enumerate() {
             assert!(!Page::ALL[i + 1..].contains(page), "{page:?} is listed twice");
         }
@@ -626,6 +636,7 @@ mod tests {
             (&["displays", "monitors"], Page::Displays),
             (&["night-light", "nightlight"], Page::NightLight),
             (&["keyboard-mouse", "input", "keyboard", "mouse"], Page::KeyboardAndMouse),
+            (&["more-keyboard-and-mouse"], Page::MoreKeyboardAndMouse),
             (&["gestures"], Page::TouchpadGestures),
             (&["power", "battery"], Page::BatteryAndPower),
             (&["keep-awake", "sleep"], Page::SleepAndHibernate),
@@ -672,7 +683,7 @@ mod tests {
         let mut names: Vec<&str> = vec![
             "network", "wifi", "wi-fi", "saved-networks", "bluetooth", "bt", "screen-sharing", "screensharing", "sharing",
             "more-sharing-settings", "displays", "monitors", "night-light", "nightlight", "keyboard-mouse", "input", "keyboard",
-            "mouse", "gestures", "power", "battery", "idle", "keep-awake", "idle-lock", "sleep",
+            "mouse", "more-keyboard-and-mouse", "gestures", "power", "battery", "idle", "keep-awake", "idle-lock", "sleep",
             "appearance", "theme", "animations", "wallpaper", "desktop", "windows", "workspaces",
             "windows-workspaces", "window-rules", "windowrules", "rules", "keybinds", "shortcuts",
             "app-shortcuts", "app-keys", "tray", "default-apps", "defaults", "applications", "session",

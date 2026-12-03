@@ -133,6 +133,10 @@ pub struct Facts {
     pub wallpaper: Option<WallpaperKind>,
     pub shortcuts: usize,
     pub default_browser: Option<String>,
+    /// The names of the keyboard layouts in use, in order — "English (US)",
+    /// not `us`; `None` until they are known, and when they cannot be
+    /// said (the XKB data would not read).
+    pub keyboard_layouts: Option<Vec<String>>,
     /// Pages whose settings file exists and would not parse.
     pub unreadable: Vec<Page>,
     /// Pages with changes not applied.
@@ -158,6 +162,7 @@ impl Facts {
             wallpaper: None,
             shortcuts: 0,
             default_browser: None,
+            keyboard_layouts: None,
             unreadable: Vec::new(),
             waiting: Vec::new(),
             settled: false,
@@ -251,7 +256,19 @@ pub fn health_phrase(health: &hyprforge_power::BatteryHealth) -> String {
     }
 }
 
-fn plural(n: u64, unit: &str) -> String {
+/// The keyboard row's state: the first layout by its name, with the others
+/// counted — "English (US)", "English (US) and German", "English (US) and
+/// 2 more". `None` for no layouts: nothing is said rather than a guess.
+pub fn keyboard_phrase(layouts: &[String]) -> Option<String> {
+    match layouts {
+        [] => None,
+        [one] => Some(one.clone()),
+        [first, second] => Some(format!("{first} and {second}")),
+        [first, rest @ ..] => Some(format!("{first} and {} more", rest.len())),
+    }
+}
+
+pub(crate) fn plural(n: u64, unit: &str) -> String {
     if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") }
 }
 
@@ -425,6 +442,7 @@ pub fn page_state(facts: &Facts, page: Page, home: bool) -> Option<PageState> {
         Page::KeyboardShortcuts if !home && facts.shortcuts > 0 => {
             PageState::plain(plural(facts.shortcuts as u64, "shortcut"))
         }
+        Page::KeyboardAndMouse if !home => facts.keyboard_layouts.as_deref().and_then(keyboard_phrase).and_then(PageState::plain),
         Page::DefaultApps if !home => facts.default_browser.as_ref().and_then(|b| PageState::plain(format!("{b} for the web"))),
         Page::SetUp if !home => facts.steps_left.and_then(setup_phrase).and_then(PageState::plain),
         _ => None,
@@ -567,6 +585,7 @@ mod tests {
             wallpaper: Some(WallpaperKind::One),
             shortcuts: 48,
             default_browser: Some("Firefox".into()),
+            keyboard_layouts: Some(vec!["English (US)".into()]),
             unreadable: vec![],
             waiting: vec![],
             settled: true,
@@ -892,11 +911,38 @@ mod tests {
         assert_eq!(says(Page::DefaultApps).as_deref(), Some("Firefox for the web"));
         assert_eq!(says(Page::SetUp).as_deref(), Some("2 steps left"));
         // "No state when nothing meaningful can be said."
-        for page in [Page::Sharing, Page::KeyboardAndMouse, Page::WindowsAndTiling, Page::Tray, Page::Startup, Page::Privacy, Page::Advanced] {
+        assert_eq!(says(Page::KeyboardAndMouse).as_deref(), Some("English (US)"));
+        for page in [Page::Sharing, Page::WindowsAndTiling, Page::Tray, Page::Startup, Page::Privacy, Page::Advanced] {
             assert_eq!(says(page), None, "{page:?}");
         }
         // Sleep says nothing while Keep awake is off.
         assert_eq!(says(Page::SleepAndHibernate), None);
+    }
+
+    #[test]
+    fn the_devices_page_says_the_keyboard_layout_in_plain_words() {
+        let layouts = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let table: &[(&[&str], Option<&str>)] = &[
+            (&[], None),
+            (&["English (US)"], Some("English (US)")),
+            (&["English (US)", "German"], Some("English (US) and German")),
+            (&["English (US)", "German", "French"], Some("English (US) and 2 more")),
+            (&["English (US)", "German", "French", "Czech"], Some("English (US) and 3 more")),
+        ];
+        for (names, phrase) in table {
+            assert_eq!(keyboard_phrase(&layouts(names)).as_deref(), *phrase, "{names:?}");
+        }
+        // Nothing is said until the layouts are known, and a settings file
+        // that will not read is said in the warning colour, never as a layout.
+        let mut facts = laptop();
+        facts.keyboard_layouts = None;
+        assert_eq!(page_state(&facts, Page::KeyboardAndMouse, false), None);
+        facts.keyboard_layouts = Some(layouts(&["English (US)"]));
+        facts.unreadable = vec![Page::KeyboardAndMouse];
+        assert_eq!(
+            page_state(&facts, Page::KeyboardAndMouse, false),
+            Some(PageState { text: COULDNT_READ.into(), tone: Tone::Warning })
+        );
     }
 
     #[test]

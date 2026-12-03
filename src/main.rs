@@ -3,6 +3,7 @@ mod ipc;
 mod look;
 mod module;
 mod modules;
+mod placement;
 mod places;
 mod prefs;
 mod search;
@@ -80,6 +81,7 @@ const SCREEN_NAMES: &[&str] = &[
     "displays",
     "power",
     "keyboard-mouse",
+    "more-keyboard-and-mouse",
     "default-apps",
     "network",
     "saved-networks",
@@ -719,7 +721,6 @@ async fn focus_self() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Monitors,
-    Input,
     DefaultApps,
     WindowsWorkspaces,
     Shortcuts,
@@ -743,9 +744,8 @@ impl Screen {
     /// Every screen, for tests that walk them. Kept honest by an
     /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
     #[cfg(test)]
-    const ALL: [Screen; 19] = [
+    const ALL: [Screen; 18] = [
         Screen::Monitors,
-        Screen::Input,
         Screen::DefaultApps,
         Screen::WindowsWorkspaces,
         Screen::Shortcuts,
@@ -769,7 +769,6 @@ impl Screen {
     fn host(self) -> Host {
         match self {
             Screen::Monitors => Host::Displays,
-            Screen::Input => Host::Input,
             Screen::DefaultApps => Host::DefaultApps,
             Screen::Shortcuts => Host::Shortcuts,
             Screen::WindowRules => Host::WindowRules,
@@ -871,6 +870,12 @@ enum Composed {
     /// The rest of screen sharing's settings: frame rate, the picker, the
     /// slower capture path.
     MoreSharingSettings,
+    /// The layout, the pointer's speed and the touchpad's few switches, and
+    /// the way to the rest.
+    KeyboardAndMouse,
+    /// Everything else about typing and pointing, by device, ending in
+    /// Fine-tuning: generated from the catalogue.
+    MoreKeyboardAndMouse,
 }
 
 impl Body {
@@ -890,6 +895,7 @@ impl Body {
             Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => Host::Network,
             Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => Host::Bluetooth,
             Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => Host::Desktop,
+            Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => Host::Input,
         }
     }
 }
@@ -907,7 +913,8 @@ fn body(page: Page) -> Body {
         Page::MoreSharingSettings => Body::Composed(Composed::MoreSharingSettings),
         Page::Displays => Body::Old(Screen::Monitors),
         Page::NightLight => Body::Old(Screen::NightLight),
-        Page::KeyboardAndMouse => Body::Old(Screen::Input),
+        Page::KeyboardAndMouse => Body::Composed(Composed::KeyboardAndMouse),
+        Page::MoreKeyboardAndMouse => Body::Composed(Composed::MoreKeyboardAndMouse),
         Page::TouchpadGestures => Body::Old(Screen::Gestures),
         Page::BatteryAndPower => Body::Composed(Composed::BatteryAndPower),
         Page::SleepAndHibernate => Body::Composed(Composed::SleepAndHibernate),
@@ -1027,6 +1034,8 @@ struct App {
     started: std::time::Instant,
     search_query: String,
     search_id: Id,
+    /// The shell's one scroll area, so a search result can bring its row into view.
+    scroll_id: Id,
     font_scale: FontScale,
     /// The app's own preferences; [`prefs`] holds the copy rows read.
     prefs: prefs::Prefs,
@@ -1053,11 +1062,6 @@ struct App {
     /// around one: no module has a real dialog yet.
     #[cfg(test)]
     stub_dialog: dialog::stub::StubDialog,
-    /// What a page that has just applied would say, for the tests and the
-    /// pictures of the bar after an Apply: no module stages yet, so none
-    /// can answer `applied()` for real.
-    #[cfg(test)]
-    stub_applied: Option<(Page, Applied<Message>)>,
 }
 
 /// What each module that does something only while its page is open is told
@@ -1074,6 +1078,9 @@ struct ViewingMessages {
     /// Either Bluetooth page: the pairing dialog is drawn over both, and a
     /// question already drawn is refused when neither is on screen.
     bluetooth_pages: modules::bluetooth::Message,
+    /// Either of the keyboard and mouse pages: what is plugged in is read
+    /// each time one opens.
+    input: modules::input::Message,
 }
 
 fn viewing_messages(place: Place) -> ViewingMessages {
@@ -1087,6 +1094,10 @@ fn viewing_messages(place: Place) -> ViewingMessages {
         bluetooth_pages: modules::bluetooth::Message::Shown(matches!(
             place,
             Place::Page(Page::Bluetooth | Page::BluetoothDevice)
+        )),
+        input: modules::input::Message::Viewing(matches!(
+            place,
+            Place::Page(Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse)
         )),
     }
 }
@@ -1108,7 +1119,7 @@ impl App {
         let (displays, displays_task) = DisplaysModule::new();
         let (window_rules, window_rules_task) = WindowRulesModule::new();
         let (shortcuts, shortcuts_task) = ShortcutsModule::new();
-        let (input, input_task) = InputModule::new();
+        let (mut input, input_task) = InputModule::new();
         let (mut network, network_task) =
             NetworkModule::new(std::sync::Arc::new(LazyNetworkManagerBackend::new()));
         let (mut bluetooth, bluetooth_task) =
@@ -1137,6 +1148,7 @@ impl App {
             network.update(viewing.network).map(Message::Network),
             bluetooth.update(viewing.bluetooth).map(Message::Bluetooth),
             bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
+            input.update(viewing.input).map(Message::Input),
         ]);
         let (mut appearance, appearance_task) = AppearanceModule::new();
         let (mut desktop, desktop_task) = DesktopModule::new();
@@ -1177,6 +1189,7 @@ impl App {
                 started: std::time::Instant::now(),
                 search_query: INITIAL_SEARCH.get().cloned().unwrap_or_default(),
                 search_id: Id::unique(),
+                scroll_id: Id::unique(),
                 font_scale: FontScale(hyprforge_ui::theme::active().font_scale),
                 prefs: prefs::load(),
                 prefs_error: None,
@@ -1188,8 +1201,6 @@ impl App {
                 close_asked: false,
                 #[cfg(test)]
                 stub_dialog: dialog::stub::StubDialog::default(),
-                #[cfg(test)]
-                stub_applied: None,
             },
             Task::batch([
                 window::open(main_window_settings()).1.map(Message::WindowOpened),
@@ -1257,6 +1268,25 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let (before, reveals) = (self.place, matches!(message, Message::Reveal(..)));
+        let task = self.update_dialog_aware(message);
+        // The one scroll area is the shell's, whatever page is in it, and a
+        // search result that scrolled it to the foot of a long page would leave
+        // the next page opened there too. Every change of place starts at the
+        // top. A reveal decides its own offset (`Message::Reveal`).
+        if !reveals && self.place != before {
+            Task::batch([task, self.scroll_to(0.0)])
+        } else {
+            task
+        }
+    }
+
+    /// Scrolls the shell's scroll area to a fraction of the way down it.
+    fn scroll_to(&self, y: f32) -> Task<Message> {
+        operation::snap_to(self.scroll_id.clone(), iced::widget::scrollable::RelativeOffset { x: 0.0, y })
+    }
+
+    fn update_dialog_aware(&mut self, message: Message) -> Task<Message> {
         // A dialog that this message closes leaves the row it came from
         // outlined, the way a search result's row is: iced cannot give focus
         // back to a row, and the outline is how a person sees where they are.
@@ -1342,8 +1372,12 @@ impl App {
                 self.sidebar_overlay = false;
                 self.open_tabs();
                 self.search_query.clear();
-                let mut tasks = Vec::with_capacity(messages.len() + 1);
+                let mut tasks = Vec::with_capacity(messages.len() + 2);
                 tasks.push(self.sync_viewing());
+                // A long page does not show a row that is far down it: scroll
+                // to where it is. Pages that are short do not ask.
+                // The row's own place, or the top: never the offset the last page left.
+                tasks.push(self.scroll_to(reveal_scroll(page, &messages, &self.input.plugged).unwrap_or(0.0)));
                 for message in messages {
                     tasks.push(self.update(message));
                 }
@@ -1464,7 +1498,14 @@ impl App {
                 let task = self.displays.update(msg).map(Message::Displays);
                 Task::batch([task, self.sync_revert_popup()])
             }
-            Message::Input(msg) => self.input.update(msg).map(Message::Input),
+            Message::Input(msg) => {
+                let opens = modules::catalog_screen::opens(&msg);
+                let task = self.input.update(msg).map(Message::Input);
+                match opens {
+                    Some(page) => Task::batch([task, self.update(Message::Go(Place::Page(page)))]),
+                    None => task,
+                }
+            }
             Message::Network(msg) => {
                 let opens = modules::network::opens(&msg);
                 let task = self.network.update(msg).map(Message::Network);
@@ -1758,12 +1799,6 @@ impl App {
 
     /// What the active page has just saved, mapped into the app's messages.
     fn applied(&self) -> Option<Applied<Message>> {
-        #[cfg(test)]
-        if let (Some((page, applied)), Place::Page(here)) = (&self.stub_applied, self.place) {
-            if *page == here {
-                return Some(applied.clone());
-            }
-        }
         self.applied_of(self.host()?)
     }
 
@@ -1874,6 +1909,7 @@ impl App {
             self.network.update(viewing.network).map(Message::Network),
             self.bluetooth.update(viewing.bluetooth).map(Message::Bluetooth),
             self.bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
+            self.input.update(viewing.input).map(Message::Input),
         ])
     }
 
@@ -1907,13 +1943,9 @@ impl App {
     fn search_entries(&self) -> Vec<(Page, SearchEntry<Message>)> {
         let tag = |page: Page| move |e: SearchEntry<Message>| (page, e);
         let mut all: Vec<(Page, SearchEntry<Message>)> = Vec::new();
-        all.extend(
-            self.input
-                .search_entries()
-                .into_iter()
-                .map(|e| e.map(Message::Input))
-                .map(tag(Page::KeyboardAndMouse)),
-        );
+        // Each input setting is found on the page that draws it: the first
+        // view's few and the More page's rest are told apart by the tables.
+        all.extend(self.input.placed_search_entries().into_iter().map(|(page, e)| (page, e.map(Message::Input))));
         all.extend(
             self.appearance
                 .search_entries()
@@ -2116,6 +2148,9 @@ impl App {
             // Sharing has nothing typed into a dialog: the picker's name is
             // one short value that is the row's whole setting, typed in the row.
             Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => None,
+            // Keyboard and mouse asks nothing in a dialog yet: a typed value
+            // is one short number in its row.
+            Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => None,
             Body::Composed(Composed::Network) => self
                 .network
                 .dialog(scale, self.prefs.show_config_names)
@@ -2150,8 +2185,17 @@ impl App {
     }
 
     /// Every page with changes waiting, in the order the sidebar lists them.
+    ///
+    /// A sub-page that shares its parent's draft is not named beside it: one
+    /// draft is one thing waiting, and "Keyboard and mouse and More keyboard
+    /// and mouse settings have changes" says it twice.
     fn waiting_pages(&self) -> Vec<Page> {
-        Page::ALL.iter().copied().filter(|p| self.has_pending(*p)).collect()
+        let waiting: Vec<Page> = Page::ALL.iter().copied().filter(|p| self.has_pending(*p)).collect();
+        waiting
+            .iter()
+            .copied()
+            .filter(|p| !(shares_its_parents_draft(*p) && matches!(p.parent(), crate::places::Parent::Page(parent) if waiting.contains(&parent))))
+            .collect()
     }
 
     /// The main window was asked to close. With nothing waiting it closes, as
@@ -2326,6 +2370,7 @@ impl App {
             column![top, Space::new().height(Length::Fixed(scale.apply(24.0))), content].width(Length::Fill).into(),
             scale,
         ))
+        .id(self.scroll_id.clone())
         .width(Length::Fill)
         .height(Length::Fill);
 
@@ -2448,6 +2493,12 @@ impl App {
             // Night light drafts in the same map, and they are not these.
             Body::Composed(Composed::Sharing) => return self.desktop.sharing_pending(false),
             Body::Composed(Composed::MoreSharingSettings) => return self.desktop.sharing_pending(true),
+            // One draft under both pages, one Apply for both: a change on
+            // either lights both (the first page's link to the second says
+            // so too).
+            Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => {
+                return self.input.pending().is_some();
+            }
         };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
@@ -2493,13 +2544,17 @@ impl App {
             Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => {
                 return self.desktop.unreadable_in(modules::desktop::Tab::ScreenSharing);
             }
+            // `input.toml`, which both pages read: when it will not parse
+            // each is one row saying so, and the group page and Home say so.
+            Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => {
+                return self.input.store_unreadable.is_some();
+            }
         };
         if let Some(tab) = screen.desktop_tab() {
             return self.desktop.unreadable_in(tab);
         }
         match screen.host() {
             Host::Appearance => self.appearance.settings_unreadable(),
-            Host::Input => self.input.store_unreadable.is_some(),
             Host::System => self.system.store_unreadable.is_some(),
             Host::Session => self.session.settings_unreadable(),
             Host::WindowRules => self.window_rules.settings_unreadable(),
@@ -2523,6 +2578,7 @@ impl App {
             wallpaper: self.desktop.wallpaper_kind(),
             shortcuts: self.shortcuts.shortcut_count(),
             default_browser: self.default_apps.default_browser(),
+            keyboard_layouts: self.input.keyboard_layout_names(),
             unreadable: Page::ALL.iter().copied().filter(|p| self.page_unreadable(*p)).collect(),
             waiting: Page::ALL.iter().copied().filter(|p| self.has_pending(*p)).collect(),
             settled: false,
@@ -2649,6 +2705,16 @@ impl App {
                     .desktop
                     .more_sharing_page(scale, self.prefs.show_config_names, std::time::Instant::now())
                     .map(Message::Desktop);
+            }
+            // The module draws the links at the top, the gap and the rows.
+            Body::Composed(Composed::KeyboardAndMouse) => {
+                return self
+                    .input
+                    .keyboard_and_mouse_page(scale, self.session.gesture_count(), std::time::Instant::now())
+                    .map(Message::Input);
+            }
+            Body::Composed(Composed::MoreKeyboardAndMouse) => {
+                return self.input.more_page(scale, std::time::Instant::now()).map(Message::Input);
             }
             Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
         };
@@ -2882,6 +2948,25 @@ impl App {
 /// steps) is not in the list and so does not stop anyone leaving.
 fn close_needs_asking(waiting: &[Page]) -> bool {
     !waiting.is_empty()
+}
+
+/// Whether `page` edits the draft its parent does — one Apply, one bar — so a
+/// change on either is one change.
+fn shares_its_parents_draft(page: Page) -> bool {
+    page == Page::MoreKeyboardAndMouse
+}
+
+/// How far down the shell's scroll area to go to bring a revealed setting into
+/// view, as a fraction of it: only for the keyboard and mouse pages, whose
+/// rows are a long list, and only when the reveal names a row on that page.
+fn reveal_scroll(page: Page, messages: &[Message], plugged: &states::Reading<hyprforge_input::devices::Plugged>) -> Option<f32> {
+    if !matches!(page, Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse) {
+        return None;
+    }
+    messages.iter().find_map(|m| match m {
+        Message::Input(modules::input::Message::Highlight(key)) => placement::reveal_fraction(page, key, plugged),
+        _ => None,
+    })
 }
 
 /// What the closing question says: which pages have changes that are not
@@ -3185,7 +3270,7 @@ mod cli_tests {
             // Compile-time: a new `Screen` variant has to be added to
             // `ALL` and to this match before the suite builds.
             match screen {
-                Screen::Monitors | Screen::Input | Screen::DefaultApps
+                Screen::Monitors | Screen::DefaultApps
                 | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
                 | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
                 | Screen::Gestures | Screen::Permissions | Screen::System | Screen::Appearance
@@ -3195,7 +3280,7 @@ mod cli_tests {
             let times = drawn.iter().filter(|d| **d == screen).count();
             assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
         }
-        assert_eq!(Screen::ALL.len(), 19);
+        assert_eq!(Screen::ALL.len(), 18);
     }
 
     /// Every old screen can be reached from the sidebar in two clicks: a
@@ -5869,16 +5954,305 @@ mod sharing_page_tests {
 }
 
 #[cfg(test)]
+mod keyboard_page_tests {
+    //! Keyboard and mouse and More keyboard and mouse settings in the shell:
+    //! which module draws them, where their dot goes, what the search finds
+    //! and where it takes you.
+    use super::*;
+    use crate::modules::input::Message as InputMessage;
+    use crate::places::Parent;
+    use crate::states::{PageState, Reading};
+    use hyprforge_core::hlconfig::Value;
+
+    fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            app.main_window = Some(window::Id::unique());
+            f(&mut app)
+        })
+    }
+
+    fn change(app: &mut App) {
+        let _ = app.update(Message::Input(InputMessage::Set("input:numlock_by_default", Value::Bool(true))));
+    }
+
+    #[test]
+    fn the_two_pages_are_the_shells_own_over_the_input_module() {
+        assert_eq!(body(Page::KeyboardAndMouse), Body::Composed(Composed::KeyboardAndMouse));
+        assert_eq!(body(Page::MoreKeyboardAndMouse), Body::Composed(Composed::MoreKeyboardAndMouse));
+        assert_eq!(body(Page::KeyboardAndMouse).host(), Host::Input);
+        assert_eq!(body(Page::MoreKeyboardAndMouse).host(), Host::Input);
+        assert_eq!(Page::MoreKeyboardAndMouse.parent(), Parent::Page(Page::KeyboardAndMouse));
+        assert_eq!(Page::KeyboardAndMouse.children(), vec![Page::MoreKeyboardAndMouse, Page::TouchpadGestures]);
+        for name in ["keyboard-mouse", "input", "keyboard", "mouse"] {
+            assert_eq!(place_from_cli(name), Some(Place::Page(Page::KeyboardAndMouse)), "--screen {name}");
+        }
+        assert_eq!(place_from_cli("more-keyboard-and-mouse"), Some(Place::Page(Page::MoreKeyboardAndMouse)));
+        assert!(SCREEN_NAMES.contains(&"more-keyboard-and-mouse"));
+    }
+
+    #[test]
+    fn a_link_opens_the_page_and_back_returns_to_keyboard_and_mouse() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::KeyboardAndMouse)));
+            let _ = app.update(Message::Input(InputMessage::Open(Page::MoreKeyboardAndMouse)));
+            assert_eq!(app.place, Place::Page(Page::MoreKeyboardAndMouse));
+            assert_eq!(
+                Place::Page(Page::MoreKeyboardAndMouse).crumbs(),
+                vec![Place::Group(Group::Devices), Place::Page(Page::KeyboardAndMouse)]
+            );
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Page(Page::KeyboardAndMouse));
+            let _ = app.update(Message::Input(InputMessage::Open(Page::TouchpadGestures)));
+            assert_eq!(app.place, Place::Page(Page::TouchpadGestures));
+        });
+    }
+
+    /// What is plugged in is read when either page is opened, and not when
+    /// moving between them.
+    #[test]
+    fn opening_either_page_reads_what_is_plugged_in_and_leaving_stops_asking() {
+        app_in(|app| {
+            assert!(!app.input.viewing);
+            let _ = app.update(Message::Go(Place::Page(Page::KeyboardAndMouse)));
+            assert!(app.input.viewing);
+            let _ = app.update(Message::Go(Place::Page(Page::MoreKeyboardAndMouse)));
+            assert!(app.input.viewing, "moving between its two pages is still being on it");
+            let _ = app.update(Message::Go(Place::Page(Page::Displays)));
+            assert!(!app.input.viewing);
+        });
+    }
+
+    #[test]
+    fn a_waiting_change_on_the_more_page_shows_the_dot_on_its_link_on_keyboard_and_mouse_and_on_devices() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::MoreKeyboardAndMouse)));
+            assert!(!app.has_pending(Page::MoreKeyboardAndMouse) && app.waiting_groups().is_empty());
+            change(app);
+            // The page itself, the page that links to it, and the group.
+            assert!(app.has_pending(Page::MoreKeyboardAndMouse));
+            assert!(app.has_pending(Page::KeyboardAndMouse), "one draft under both pages");
+            assert!(crate::states::waiting_under(&app.facts(), Page::KeyboardAndMouse));
+            assert_eq!(app.waiting_groups(), vec![Group::Devices]);
+            // From elsewhere too: the draft is not lost by leaving.
+            let _ = app.update(Message::Go(Place::Group(Group::Devices)));
+            let rows = states::group_rows(&app.facts(), &Group::Devices.pages());
+            assert!(rows.iter().find(|r| r.opens == Page::KeyboardAndMouse).unwrap().waiting, "its row on Devices");
+            // One bar for both pages, counting the one change.
+            let on_more = {
+                let _ = app.update(Message::Go(Place::Page(Page::MoreKeyboardAndMouse)));
+                app.pending().expect("the bar").summary
+            };
+            let _ = app.update(Message::Go(Place::Page(Page::KeyboardAndMouse)));
+            assert_eq!(app.pending().expect("the bar").summary, on_more);
+            assert_eq!(on_more, "1 pending change");
+            // Discarding takes the draft back, and the dots go with it.
+            let _ = app.update(Message::Input(InputMessage::DiscardDrafts));
+            assert!(!app.has_pending(Page::KeyboardAndMouse) && app.waiting_groups().is_empty());
+        });
+    }
+
+    #[test]
+    fn an_unreadable_input_file_makes_both_pages_and_the_devices_row_say_so() {
+        app_in(|app| {
+            let path = hyprforge_core::paths::input_toml_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "= = =").unwrap();
+            app.input.reload_store();
+            assert!(app.page_unreadable(Page::KeyboardAndMouse) && app.page_unreadable(Page::MoreKeyboardAndMouse));
+            let rows = states::group_rows(&app.facts(), &Group::Devices.pages());
+            let row = rows.iter().find(|r| r.opens == Page::KeyboardAndMouse).unwrap();
+            assert_eq!(row.state, Some(PageState { text: states::COULDNT_READ.into(), tone: states::Tone::Warning }));
+        });
+    }
+
+    #[test]
+    fn the_devices_row_says_the_layout_by_its_name_once_it_is_known() {
+        app_in(|app| {
+            app.input.render_fixture(crate::modules::input::InputFixture::Laptop);
+            let rows = states::group_rows(&app.facts(), &Group::Devices.pages());
+            let row = rows.iter().find(|r| r.opens == Page::KeyboardAndMouse).unwrap();
+            assert_eq!(row.state.as_ref().map(|s| s.text.as_str()), Some("English (US)"));
+            // What is stored, not a draft: a layout list chosen and not applied
+            // is not what the row says until it is.
+            let _ = app.update(Message::Input(InputMessage::Set("input:kb_layout", Value::Text("us,de".into()))));
+            assert_eq!(app.facts().keyboard_layouts, Some(vec!["English (US)".to_string()]), "what is stored, not a draft");
+        });
+    }
+
+    #[test]
+    fn every_input_setting_is_found_by_its_words_and_opens_on_the_page_it_is_drawn_on() {
+        use crate::modules::input::InputFixture;
+        app_in(|app| {
+            // Everything plugged in, so every row is on a page; the keys the
+            // tables place are each found once, on their own page.
+            app.input.render_fixture(InputFixture::EveryDevice);
+            let entries: Vec<_> = app
+                .search_entries()
+                .into_iter()
+                .filter(|(_, e)| e.key.starts_with("input:") && e.reveal.iter().any(|m| matches!(m, Message::Input(InputMessage::Highlight(_)))))
+                .collect();
+            assert_eq!(entries.len(), hyprforge_input::catalog::SETTINGS.len(), "one entry for each of the ~60 options");
+            for setting in hyprforge_input::catalog::SETTINGS {
+                let (page, entry) = entries.iter().find(|(_, e)| e.key == setting.key).expect(setting.key);
+                let expected = placement::input_place(setting.key, &app.input.plugged).page;
+                assert_eq!(*page, expected, "{} is drawn on {expected:?}", setting.key);
+                assert!(matches!(*page, Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse));
+
+                // Found by its words…
+                let _ = app.update(Message::SearchChanged(setting.label.into()));
+                let found = app.results();
+                assert!(
+                    found.settings.iter().chain(found.keys.iter()).any(|(_, e)| e.key == setting.key),
+                    "{:?} is found by its label",
+                    setting.label
+                );
+                // …and picking it opens the page and outlines the row.
+                let _ = app.update(Message::SearchChanged(String::new()));
+                let _ = app.update(Message::Go(Place::Home));
+                let _ = app.update(Message::Reveal(*page, entry.reveal.clone()));
+                assert_eq!(app.place, Place::Page(*page), "{}", setting.key);
+                assert!(
+                    modules::reveal::is_outlined(&app.input.highlight, setting.key, std::time::Instant::now()),
+                    "{} is outlined",
+                    setting.key
+                );
+            }
+        });
+    }
+
+    fn says(app: &App, text: &str) -> bool {
+        let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), Size::new(1100.0, 760.0), app.settings_view());
+        sim.find(text).is_ok()
+    }
+
+    /// One draft is one thing waiting: the closing question names the page it
+    /// belongs to, and not that page and its sub-page as if there were two.
+    #[test]
+    fn a_draft_under_both_keyboard_pages_is_named_once_in_the_closing_question() {
+        app_in(|app| {
+            let main = app.main_window.unwrap();
+            change(app);
+            assert!(app.has_pending(Page::KeyboardAndMouse) && app.has_pending(Page::MoreKeyboardAndMouse));
+            assert_eq!(app.waiting_pages(), vec![Page::KeyboardAndMouse]);
+            let _ = app.update(Message::CloseRequested(main));
+            assert!(says(app, "Keyboard and mouse has changes that aren't applied."));
+            assert!(!says(app, "Keyboard and mouse and More keyboard and mouse settings have changes that aren't applied."));
+            // Another page's draft is still named beside it.
+            let _ = app.update(Message::CloseKeep);
+            let _ = app.update(Message::Session(crate::modules::session::Message::Added(crate::modules::session::Tab::Autostart)));
+            let _ = app.update(Message::Session(crate::modules::session::Message::Changed(0, crate::modules::session::Field::Command, "waybar".into())));
+            assert_eq!(app.waiting_pages(), vec![Page::KeyboardAndMouse, Page::Startup]);
+        });
+    }
+
+    /// Search brings the row into view: the shell scrolls to where it is on a
+    /// long page, and leaves the title where it is for a row at the top.
+    #[test]
+    fn revealing_a_row_far_down_the_long_page_scrolls_to_it_and_one_at_the_top_does_not_push_the_title_off() {
+        let plugged = Reading::Ready(hyprforge_input::devices::Plugged { keyboard: true, mouse: true, touchpad: true, ..Default::default() });
+        let reveal = |page, key: &'static str| reveal_scroll(page, &[Message::Input(InputMessage::Highlight(key))], &plugged);
+        let last = hyprforge_input::catalog::SETTINGS.iter().map(|s| s.key).rfind(|k| placement::input_place(k, &plugged).section == Some(placement::Section::FineTuning)).unwrap();
+        let foot = reveal(Page::MoreKeyboardAndMouse, last).expect("a row on the page");
+        assert!(foot > 0.95, "the foot row is at the foot: {foot}");
+        let middle = reveal(Page::MoreKeyboardAndMouse, "input:follow_mouse").unwrap();
+        assert!(middle > 0.0 && middle < foot, "{middle}");
+        assert_eq!(reveal(Page::MoreKeyboardAndMouse, "input:kb_variant"), Some(0.0), "the first row: the scroll stays at the top");
+        assert_eq!(reveal(Page::KeyboardAndMouse, "input:kb_layout"), Some(0.0));
+        assert_eq!(reveal(Page::KeyboardAndMouse, "input:repeat_rate"), None, "not a row of that page");
+        assert_eq!(reveal(Page::Sharing, "input:kb_layout"), None, "other pages are not scrolled");
+        app_in(|app| {
+            let task = app.update(Message::Reveal(
+                Page::MoreKeyboardAndMouse,
+                vec![Message::Input(InputMessage::Highlight(last))],
+            ));
+            assert!(task.units() > 1, "the scroll is one of the tasks, beside the page's own");
+            assert_eq!(app.place, Place::Page(Page::MoreKeyboardAndMouse));
+        });
+    }
+
+    /// iced keeps a scroll offset on the one scroll area the shell has, so after
+    /// a reveal at the foot of a long page the next page would open at its foot.
+    /// Every change of place carries a snap to the top; staying put does not.
+    #[test]
+    fn a_change_of_place_snaps_the_scroll_area_to_the_top_and_staying_put_does_not() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::KeyboardAndMouse)));
+            let last = hyprforge_input::catalog::SETTINGS.iter().map(|s| s.key).rfind(|k| {
+                placement::input_place(k, &app.input.plugged).section == Some(placement::Section::FineTuning)
+            }).unwrap();
+            let _ = app.update(Message::Reveal(Page::MoreKeyboardAndMouse, vec![Message::Input(InputMessage::Highlight(last))]));
+            let stayed = app.update(Message::Go(Place::Page(Page::MoreKeyboardAndMouse))).units();
+            let moved = app.update(Message::Go(Place::Page(Page::KeyboardAndMouse))).units();
+            assert_eq!(moved, stayed + 1, "leaving the page after a reveal at its foot adds the snap to the top");
+            let back = app.update(Message::Back).units();
+            let there = app.update(Message::Go(Place::Group(Group::Devices))).units();
+            assert!(back > there, "and so does Back: {back} against {there}");
+            let home = app.update(Message::Go(Place::Home)).units();
+            let again = app.update(Message::Go(Place::Home)).units();
+            assert_eq!(home, again + 1, "and any other place");
+            // A reveal always scrolls: to its row, or to the top, never leaving what the last page had.
+            let top = app.update(Message::Reveal(Page::KeyboardAndMouse, vec![])).units();
+            assert!(top >= 1);
+        });
+    }
+
+    #[test]
+    fn the_two_composed_pages_have_no_header_action_and_advanced_keeps_its_import() {
+        app_in(|app| {
+            for page in [Page::KeyboardAndMouse, Page::MoreKeyboardAndMouse] {
+                app.place = Place::Page(page);
+                assert!(app.header_actions(FontScale::default()).is_none(), "{page:?}");
+            }
+            app.place = Place::Page(Page::Advanced);
+            assert!(app.header_actions(FontScale::default()).is_some(), "Import from Hyprland is Advanced's");
+        });
+    }
+
+    #[test]
+    fn a_setting_for_a_device_that_is_not_there_is_not_found() {
+        app_in(|app| {
+            app.input.render_fixture(crate::modules::input::InputFixture::Laptop);
+            let keys: Vec<&str> = app.input.placed_search_entries().iter().map(|(_, e)| e.key).collect();
+            assert!(keys.contains(&"input:touchpad:tap_to_click"));
+            assert!(!keys.contains(&"input:touchdevice:enabled") && !keys.contains(&"input:tablet:relative_input"));
+            // Could not tell: nothing is withheld.
+            app.input.plugged = Reading::Silent;
+            let keys: Vec<&str> = app.input.placed_search_entries().iter().map(|(_, e)| e.key).collect();
+            assert!(keys.contains(&"input:touchdevice:enabled"));
+        });
+    }
+
+    #[test]
+    fn the_search_reports_what_is_applied_and_not_what_is_waiting() {
+        app_in(|app| {
+            let entry = |app: &App| {
+                app.input
+                    .placed_search_entries()
+                    .into_iter()
+                    .find(|(_, e)| e.key == "input:repeat_rate")
+                    .map(|(_, e)| e.value)
+                    .unwrap()
+            };
+            let _ = app.update(Message::Input(InputMessage::Set("input:repeat_rate", Value::Int(40))));
+            assert_eq!(entry(app), None, "a draft is not in effect");
+        });
+    }
+}
+
+#[cfg(test)]
 mod staged_shell_tests {
     //! What the shell does around a page that stages: which bar the foot
     //! draws, that a draft survives leaving its page, who asks before the
-    //! window closes. No module is on `Staged` yet, so the "after an Apply"
-    //! half is driven through `App::stub_applied`, and the drafts are the
-    //! ones the pages already hold.
+    //! window closes. The "after an Apply" half is driven through Keyboard and
+    //! mouse, the first page on `Staged`; the other drafts are the ones the
+    //! pages already hold.
     use super::*;
     use crate::module::{bar_for, Bar};
     use crate::modules::desktop::{Field as DesktopField, Message as DesktopMessage};
+    use crate::modules::input::Message as InputMessage;
     use crate::modules::session::{Field, Message as SessionMessage, Tab};
+    use hyprforge_core::hlconfig::Value;
     use iced_test::Simulator;
 
     fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
@@ -5895,12 +6269,19 @@ mod staged_shell_tests {
         let _ = app.update(Message::Session(SessionMessage::Changed(0, Field::Command, "waybar".into())));
     }
 
-    fn saved(undo: bool) -> Applied<Message> {
-        Applied {
-            summary: "Saved".into(),
-            undo: undo.then_some(Message::Noop),
-            why_not: (!undo).then(|| "Undo would leave the picture on DP-2 until you log in again".into()),
-        }
+    /// A draft on Keyboard and mouse, the way its own switch makes one.
+    fn draft_on_keyboard(app: &mut App) {
+        let _ = app.update(Message::Input(InputMessage::Set("input:numlock_by_default", Value::Bool(true))));
+    }
+
+    /// Applies what is waiting on Keyboard and mouse as a running Hyprland
+    /// would: written, then taken. Nothing is run: the reload is a task the
+    /// test never starts, and its answer is fed by hand.
+    fn apply_on_keyboard(app: &mut App) {
+        app.input.config = hyprforge_core::lua_setup::HyprConfig::Lua(std::path::PathBuf::from("hyprland.lua"));
+        app.input.setup_plan = hyprforge_core::lua_setup::SetupPlan::AlreadyPresent;
+        let _ = app.update(Message::Input(InputMessage::ApplyDrafts));
+        let _ = app.update(Message::Input(InputMessage::Reloaded(Ok(()))));
     }
 
     fn says(app: &App, text: &str) -> bool {
@@ -5916,22 +6297,34 @@ mod staged_shell_tests {
         assert_eq!(bar_for(None::<&str>, Some("a")), Bar::Undo("a"));
         assert_eq!(bar_for::<&str, &str>(None, None), Bar::Nothing);
 
-        // And the window draws what the table says.
+        // And the window draws what the table says, from a page that really
+        // stages.
         app_in(|app| {
-            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
-            // Where Undo is refused, the reason is the bar: a sentence, no button.
-            app.stub_applied = Some((Page::Startup, saved(false)));
-            assert!(says(app, "Saved") && !says(app, "Undo"));
-            assert!(says(app, "Undo would leave the picture on DP-2 until you log in again"));
+            let _ = app.update(Message::Go(Place::Page(Page::KeyboardAndMouse)));
+            assert!(app.pending().is_none() && app.applied().is_none(), "a page nobody has touched has no bar");
+            assert!(!says(app, "Apply") && !says(app, "Undo"));
 
-            app.stub_applied = Some((Page::Startup, saved(true)));
+            draft_on_keyboard(app);
+            assert!(says(app, "Apply"), "a change waiting shows the pending bar");
+
+            apply_on_keyboard(app);
             assert!(app.pending().is_none());
             assert!(says(app, "Saved") && says(app, "Undo"), "an offered Undo shows the Undo bar");
             assert!(!says(app, "Apply"));
 
-            draft_on_startup(app);
+            // Edited again: the new change is the bar, and the offer for the
+            // Apply before it steps aside.
+            let _ = app.update(Message::Input(InputMessage::Set("input:repeat_rate", Value::Int(40))));
             assert!(says(app, "Apply"), "a draft shows the pending bar");
             assert!(!says(app, "Undo") && !says(app, "Saved"), "and the offer for the earlier Apply steps aside");
+            let _ = app.update(Message::Input(InputMessage::DiscardDrafts));
+
+            // Where Undo is refused, the reason is the bar: a sentence, no button.
+            app.input.staged.edit(|s| s.set("input:repeat_rate", Value::Int(41)));
+            let written = app.input.staged.to_apply();
+            app.input.staged.applied_ok(written, Some("Undo would leave the picture on DP-2 until you log in again"));
+            assert!(says(app, "Saved") && !says(app, "Undo"));
+            assert!(says(app, "Undo would leave the picture on DP-2 until you log in again"));
         });
     }
 
@@ -6183,6 +6576,24 @@ mod render {
     /// is drawn. The pointer is on the window for the redraw event and for the
     /// draw, as it is in a real one.
     pub(super) fn pixels_at(app: &App, w: f32, h: f32, scale: f32, cursor: Option<iced::Point>) -> tiny_skia::Pixmap {
+        pixels_with(app, w, h, scale, cursor, &[])
+    }
+
+    /// As [`pixels`], with the shell's scroll area `scroll`ed a fraction of the
+    /// way down (the `Id` is its own): the window as it is once a search has
+    /// brought a far-down row into view, not a crop of a taller one.
+    pub(super) fn pixels_scrolled(app: &App, w: f32, h: f32, scale: f32, scroll: &[(Id, f32)]) -> tiny_skia::Pixmap {
+        pixels_with(app, w, h, scale, None, scroll)
+    }
+
+    fn pixels_with(
+        app: &App,
+        w: f32,
+        h: f32,
+        scale: f32,
+        cursor: Option<iced::Point>,
+        scroll: &[(Id, f32)],
+    ) -> tiny_skia::Pixmap {
         let cursor = cursor.map_or(iced::mouse::Cursor::Unavailable, iced::mouse::Cursor::Available);
         let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
         let theme = hyprforge_ui::theme::active();
@@ -6190,6 +6601,13 @@ mod render {
         let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(font, iced::Pixels(theme.font_size)));
         let size = Size::new(w, h);
         let mut ui = UserInterface::build(app.settings_view(), size, Cache::default(), &mut renderer);
+        for (id, y) in scroll.iter().cloned() {
+            let mut snap = iced_runtime::core::widget::operation::scrollable::snap_to::<()>(
+                id,
+                iced::widget::scrollable::RelativeOffset { x: None, y: Some(y) },
+            );
+            ui.operate(&renderer, &mut snap);
+        }
         // One redraw event before drawing, as a window always has:
         // a button learns its status from that event and draws as
         // *disabled* until it has seen one, so every button in a
@@ -6241,47 +6659,37 @@ mod render {
     }
 
     /// The foot bar in each state the staged-changes design has: waiting
-    /// changes, after an Apply with Undo, with Undo refused, after an Undo
-    /// (nothing left to say), and a save that failed — on Sharing, the one page
-    /// that stages today, and narrow. `App::stub_applied` stands in for the
-    /// "Saved" answer no page gives yet.
+    /// changes, after an Apply with Undo, after an Undo (nothing left to say),
+    /// and a save that failed — on Keyboard and mouse, the first page that
+    /// stages, and narrow.
     ///
-    /// Drawn at the end of `render_every_screen`, which is the one manual-tier
-    /// test of this crate's pictures.
+    /// Drawn by `render_editors`, one of this crate's manual-tier render tests.
     fn draw_the_foot_bar_states(shots: &str) {
         {
-            use crate::modules::desktop::SharingFixture;
+            use crate::modules::input::{InputFixture, Message as InputMessage};
             hyprforge_ui::theme::init(fixture_theme());
             let (mut app, _) = App::new();
-            app.place = Place::Page(Page::Sharing);
+            app.place = Place::Page(Page::KeyboardAndMouse);
             app.open_tabs();
-            let saved = |undo: Option<Message>, why: Option<&str>| Applied {
-                summary: "Saved".into(),
-                undo,
-                why_not: why.map(str::to_string),
-            };
-            let states: [(&str, SharingFixture, Option<Applied<Message>>); 5] = [
-                ("draft", SharingFixture::Draft, None),
-                ("saved-undo", SharingFixture::Plain, Some(saved(Some(Message::Noop), None))),
-                (
-                    "saved-no-undo",
-                    SharingFixture::Plain,
-                    Some(saved(None, Some("Undo would leave the new picture on DP-2 until you log in again"))),
-                ),
+            let states = [
+                ("draft", InputFixture::Draft),
+                ("saved-undo", InputFixture::AfterApply),
                 // After an Undo is applied there is no further offer: the page, bar-less.
-                ("after-undo", SharingFixture::Plain, None),
-                ("save-failed", SharingFixture::SaveFailed, None),
+                ("after-undo", InputFixture::AfterApply),
+                ("save-failed", InputFixture::NotSaved),
             ];
-            for (name, fixture, applied) in states {
-                app.desktop.render_fixture_sharing(fixture);
-                app.stub_applied = applied.map(|a| (Page::Sharing, a));
+            for (name, fixture) in states {
+                app.input.render_fixture(fixture);
+                if name == "after-undo" {
+                    let _ = app.update(Message::Input(InputMessage::Undo));
+                    let _ = app.update(Message::Input(InputMessage::Reloaded(Ok(()))));
+                }
                 draw(&app, shots, &format!("x0-{name}"), 1100.0, 760.0, 1.0);
                 draw(&app, shots, &format!("x0-{name}-narrow"), 640.0, 700.0, 1.0);
                 draw(&app, shots, &format!("x0-{name}-wide-scaled"), 1280.0, 800.0, 1.6);
             }
             // And the question closing asks, over a page with a draft.
-            app.stub_applied = None;
-            app.desktop.render_fixture_sharing(SharingFixture::Draft);
+            app.input.render_fixture(InputFixture::Draft);
             app.main_window = Some(window::Id::unique());
             let main = app.main_window.unwrap();
             let _ = app.update(Message::CloseRequested(main));
@@ -6296,11 +6704,13 @@ mod render {
         }
     }
 
-    #[test]
-    #[ignore = "manual: draws every place to $SHOTS; a tool, never run automatically"]
-    fn render_every_screen() {
+    /// The App every render starts from, in an empty config home: invented
+    /// fixtures standing for every service that would have answered. `f`
+    /// draws a section of the pictures to `$SHOTS`; without `$SHOTS` set the
+    /// test says so and draws nothing.
+    fn rendered(test: &str, f: impl FnOnce(&mut App, &str)) {
         let Ok(shots) = std::env::var("SHOTS") else {
-            eprintln!("HYPRFORGE-SKIP: render_every_screen draws only with $SHOTS set");
+            eprintln!("HYPRFORGE-SKIP: {test} draws only with $SHOTS set");
             return;
         };
         // Nothing from this machine: an empty config home (the modules
@@ -6310,6 +6720,8 @@ mod render {
         crate::modules::with_temp_env(|_dir| {
             hyprforge_ui::theme::init(fixture_theme());
             let (mut app, _) = App::new();
+            // The Devices row and both keyboard pages draw from this: a laptop.
+            app.input.render_fixture(crate::modules::input::InputFixture::Laptop);
             // As if the window had been open a while: the list is drawn from
             // the fixtures below and not held back for the bound.
             app.started -= HOME_SETTLES_BY;
@@ -6358,6 +6770,15 @@ mod render {
             // list is drawn from them, not held back for the bound.
             assert!(app.facts().answered(), "the fixtures leave a service unanswered");
 
+            f(&mut app, &shots);
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws every place to $SHOTS; a tool, never run automatically"]
+    fn render_places() {
+        rendered("render_places", |app, shots| {
+             // (the sidebar collapsed to its icons for four of them)
             // Every place, at the window's own size on this screen's scale,
             // and again at the approved pictures' size, 1100 x 760 at 1,
             // as `-mock`, so a render can be laid over `s01`..`s11`.
@@ -6398,11 +6819,18 @@ mod render {
                         _ => {}
                     }
                     let name = format!("{}{}", slug(place), if collapsed { "-collapsed" } else { "" });
-                    draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                    draw(app, shots, &name, 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
                 }
             }
             app.prefs.sidebar_collapsed = false;
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws Sharing and More sharing settings to $SHOTS; a tool, never run automatically"]
+    fn render_sharing() {
+        rendered("render_sharing", |app, shots| {
             // Sharing and More sharing settings in every state their pictures
             // cover — and the two that say more with config names shown.
             {
@@ -6429,13 +6857,86 @@ mod render {
                         app.open_tabs();
                         app.desktop.render_fixture_sharing(state);
                         let name = if names { format!("{name}-names") } else { name.to_string() };
-                        draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
-                        draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                        draw(app, shots, &name, 1280.0, 800.0, 1.6);
+                        draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
                     }
                 }
                 app.prefs.show_config_names = false;
                 app.desktop.render_fixture_sharing(SharingFixture::Plain);
             }
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws Keyboard and mouse and More keyboard and mouse settings to $SHOTS; a tool, never run automatically"]
+    fn render_keyboard_and_mouse() {
+        rendered("render_keyboard_and_mouse", |app, shots| {
+            use crate::modules::input::InputFixture;
+            // A state of each page its pictures cover: a laptop's touchpad, a
+            // desk's none, the device list that could not be read, a change
+            // waiting, "Saved" with Undo and with Undo refused, a file that will
+            // not read, each way an Apply can fail, a config Hyprland cannot
+            // take, and everything plugged in. At the window's own scale, at the
+            // approved pictures' size as `-mock`, and narrow.
+            let pictures = [
+                ("page-keyboard-and-mouse", Page::KeyboardAndMouse, InputFixture::Laptop),
+                ("page-keyboard-and-mouse-desktop", Page::KeyboardAndMouse, InputFixture::Desk),
+                ("page-keyboard-and-mouse-could-not-tell", Page::KeyboardAndMouse, InputFixture::CouldNotTell),
+                ("page-keyboard-and-mouse-draft", Page::KeyboardAndMouse, InputFixture::Draft),
+                ("page-keyboard-and-mouse-after-apply", Page::KeyboardAndMouse, InputFixture::AfterApply),
+                ("page-keyboard-and-mouse-undo-refused", Page::KeyboardAndMouse, InputFixture::UndoRefused),
+                ("page-keyboard-and-mouse-unreadable", Page::KeyboardAndMouse, InputFixture::Unreadable),
+                ("page-keyboard-and-mouse-not-saved", Page::KeyboardAndMouse, InputFixture::NotSaved),
+                ("page-keyboard-and-mouse-not-accepted", Page::KeyboardAndMouse, InputFixture::NotAccepted),
+                ("page-keyboard-and-mouse-not-put-back", Page::KeyboardAndMouse, InputFixture::NotPutBack),
+                ("page-keyboard-and-mouse-setup-required", Page::KeyboardAndMouse, InputFixture::NoLua),
+                ("page-more-keyboard-and-mouse", Page::MoreKeyboardAndMouse, InputFixture::Laptop),
+                ("page-more-keyboard-and-mouse-desktop", Page::MoreKeyboardAndMouse, InputFixture::Desk),
+                ("page-more-keyboard-and-mouse-every-device", Page::MoreKeyboardAndMouse, InputFixture::EveryDevice),
+                ("page-more-keyboard-and-mouse-unreadable", Page::MoreKeyboardAndMouse, InputFixture::Unreadable),
+            ];
+            // Two gestures set, as the picture has it: the link says so.
+            for _ in 0..2 {
+                let _ = app.session.update(modules::session::Message::Added(modules::session::Tab::Gestures));
+            }
+            for (name, page, fixture) in pictures {
+                app.place = Place::Page(page);
+                app.open_tabs();
+                app.input.render_fixture(fixture);
+                draw(app, shots, name, 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, &format!("{name}-narrow"), 640.0, 700.0, 1.0);
+            }
+            // The long page scrolled: the real window, scrolled by the shell's own
+            // scroll area to the middle and to the foot — what a search result
+            // that reveals a row far down it shows.
+            app.place = Place::Page(Page::MoreKeyboardAndMouse);
+            app.input.render_fixture(InputFixture::EveryDevice);
+            for (name, at) in [("page-more-keyboard-and-mouse-scrolled", 0.5), ("page-more-keyboard-and-mouse-scrolled-foot", 1.0)] {
+                let id = app.scroll_id.clone();
+                let pixmap = pixels_scrolled(app, 1100.0, 760.0, 1.0, &[(id, at)]);
+                pixmap.save_png(std::path::Path::new(shots).join(format!("settings-{name}-mock.png"))).unwrap();
+            }
+            // A long page opened after a search result scrolled another to its
+            // foot: the shell snaps to the top on every change of place, the same
+            // operation in the same order, and the page is at its top.
+            {
+                let id = app.scroll_id.clone();
+                let pixmap = pixels_scrolled(app, 1100.0, 760.0, 1.0, &[(id.clone(), 1.0), (id, 0.0)]);
+                pixmap.save_png(std::path::Path::new(shots).join("settings-page-more-keyboard-and-mouse-after-a-reveal-at-the-foot-mock.png")).unwrap();
+            }
+            // And Devices, the group page that says the layout.
+            app.input.render_fixture(InputFixture::Laptop);
+            app.place = Place::Group(Group::Devices);
+            draw(app, shots, "group-devices", 1280.0, 800.0, 1.6);
+            draw(app, shots, "group-devices-mock", 1100.0, 760.0, 1.0);
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws the Network and Bluetooth pages to $SHOTS; a tool, never run automatically"]
+    fn render_networks() {
+        rendered("render_networks", |app, shots| {
             // The Network page in the other states its pictures cover: the
             // radio off, a switch on the computer turning it off, NetworkManager
             // not running, and a desktop on a cable.
@@ -6447,8 +6948,8 @@ mod render {
                 ("wired-only", NetworkFixture::WiredOnly),
             ] {
                 app.network.render_fixture_state(state);
-                draw(&app, &shots, &format!("page-network-{name}"), 1280.0, 800.0, 1.6);
-                draw(&app, &shots, &format!("page-network-{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, &format!("page-network-{name}"), 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("page-network-{name}-mock"), 1100.0, 760.0, 1.0);
             }
             // The list while the page is open: the pointer on a network (its
             // Connect shows), looking for networks, nothing found, and a run
@@ -6458,9 +6959,9 @@ mod render {
                 app.place = Place::Page(Page::Network);
                 app.network.render_fixture();
                 for (name, w, h, scale) in [("", 1280.0, 800.0, 1.6), ("-mock", 1100.0, 760.0, 1.0)] {
-                    let row = label_bounds(&app, w, h, "voldemort-guest");
+                    let row = label_bounds(app, w, h, "voldemort-guest");
                     let at = iced::Point::new(row.x + 120.0, row.center_y());
-                    draw_at(&app, &shots, &format!("page-network-hover{name}"), w, h, scale, Some(at));
+                    draw_at(app, shots, &format!("page-network-hover{name}"), w, h, scale, Some(at));
                 }
                 for (name, which) in [
                     ("looking", ListFixture::Looking),
@@ -6468,8 +6969,8 @@ mod render {
                     ("many", ListFixture::Many),
                 ] {
                     app.network.render_fixture_list(which);
-                    draw(&app, &shots, &format!("page-network-{name}"), 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("page-network-{name}-mock"), 1100.0, 760.0, 1.0);
+                    draw(app, shots, &format!("page-network-{name}"), 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("page-network-{name}-mock"), 1100.0, 760.0, 1.0);
                     app.network.render_fixture_leave();
                 }
                 app.network.render_fixture();
@@ -6497,12 +6998,12 @@ mod render {
                     if let Some(answer) = pressed {
                         app.network.render_fixture_join_pressed(answer);
                     }
-                    draw(&app, &shots, name, 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                    draw(app, shots, name, 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
                 }
                 app.network.render_fixture_joining(typed);
                 app.window_width = 600.0;
-                draw(&app, &shots, "page-network-joining-narrow", 600.0, 760.0, 1.0);
+                draw(app, shots, "page-network-joining-narrow", 600.0, 760.0, 1.0);
                 app.window_width = 1000.0;
                 app.network.render_fixture();
             }
@@ -6523,8 +7024,8 @@ mod render {
                         app.network.render_fixture_state(*state);
                     }
                     app.place = Place::Page(page);
-                    draw(&app, &shots, name, 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                    draw(app, shots, name, 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
                 }
             }
             app.network.render_fixture();
@@ -6543,8 +7044,8 @@ mod render {
             ] {
                 app.place = Place::Page(Page::Bluetooth);
                 app.bluetooth.render_fixture_open(state);
-                draw(&app, &shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
-                draw(&app, &shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
                 app.bluetooth.render_fixture_leave();
             }
             // Pairing, in the dialog over the page: a code to compare, a code
@@ -6562,8 +7063,8 @@ mod render {
                     app.place = Place::Page(Page::Bluetooth);
                     app.bluetooth.render_fixture_pairing(which);
                     assert!(app.dialog_open(), "{name}: the dialog is open");
-                    draw(&app, &shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
+                    draw(app, shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
                     app.bluetooth.render_fixture_leave();
                 }
                 // Asked while the person is on Home: the band at the foot, and
@@ -6574,14 +7075,14 @@ mod render {
                 ] {
                     app.place = place;
                     app.bluetooth.render_fixture_pairing(which);
-                    draw(&app, &shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
+                    draw(app, shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
                     app.bluetooth.render_fixture_leave();
                 }
                 app.place = Place::Page(Page::Bluetooth);
                 app.bluetooth.render_fixture_pairing(PairingFixture::Confirm);
                 app.window_width = 600.0;
-                draw(&app, &shots, "page-bluetooth-pairing-narrow", 600.0, 760.0, 1.0);
+                draw(app, shots, "page-bluetooth-pairing-narrow", 600.0, 760.0, 1.0);
                 app.window_width = 1000.0;
                 app.bluetooth.render_fixture_leave();
             }
@@ -6594,8 +7095,8 @@ mod render {
                 app.bluetooth.render_fixture_device();
                 app.bluetooth.render_fixture_state(then);
                 app.place = Place::Page(Page::BluetoothDevice);
-                draw(&app, &shots, name, 1280.0, 800.0, 1.6);
-                draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, name, 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
             }
             // The device's page with the adapter off (no Connect to press), and
             // after the adapter went: the shell takes the page back, to the
@@ -6603,24 +7104,31 @@ mod render {
             app.bluetooth.render_fixture_device();
             app.bluetooth.render_fixture_state(BluetoothFixture::Off);
             app.place = Place::Page(Page::BluetoothDevice);
-            draw(&app, &shots, "page-bluetooth-device-adapter-off", 1280.0, 800.0, 1.6);
-            draw(&app, &shots, "page-bluetooth-device-adapter-off-mock", 1100.0, 760.0, 1.0);
+            draw(app, shots, "page-bluetooth-device-adapter-off", 1280.0, 800.0, 1.6);
+            draw(app, shots, "page-bluetooth-device-adapter-off-mock", 1100.0, 760.0, 1.0);
             app.bluetooth.render_fixture_device();
             app.bluetooth.render_fixture_state(BluetoothFixture::NoAdapter);
             let _ = app.update(Message::Bluetooth(modules::bluetooth::Message::OutlineEnded(std::time::Instant::now())));
             assert_eq!(app.place, Place::Page(Page::Bluetooth));
-            draw(&app, &shots, "page-bluetooth-device-after-no-adapter", 1280.0, 800.0, 1.6);
-            draw(&app, &shots, "page-bluetooth-device-after-no-adapter-mock", 1100.0, 760.0, 1.0);
+            draw(app, shots, "page-bluetooth-device-after-no-adapter", 1280.0, 800.0, 1.6);
+            draw(app, shots, "page-bluetooth-device-after-no-adapter-mock", 1100.0, 760.0, 1.0);
             app.bluetooth.render_fixture();
             app.place = Place::Home;
 
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws Home, Power, the narrow shapes and search to $SHOTS; a tool, never run automatically"]
+    fn render_home_power_and_narrow() {
+        rendered("render_home_power_and_narrow", |app, shots| {
             // Home with Keep awake held, a group's page and the sidebar
             // with changes waiting on one page, and Home as it is drawn
             // before any service has answered.
             app.power.render_fixture(true);
             app.place = Place::Home;
-            draw(&app, &shots, "home-kept-awake", 1280.0, 800.0, 1.6);
-            draw(&app, &shots, "home-kept-awake-mock", 1100.0, 760.0, 1.0);
+            draw(app, shots, "home-kept-awake", 1280.0, 800.0, 1.6);
+            draw(app, shots, "home-kept-awake-mock", 1100.0, 760.0, 1.0);
             // Battery and power in each state the pictures cover: charging,
             // held at a charge limit, no battery (titled Power mode), and
             // UPower not running. On battery is the page's own render.
@@ -6639,15 +7147,15 @@ mod render {
                     ("history-read-failed", HistoryReadFailed),
                 ] {
                     app.power.render_fixture_battery(state);
-                    draw(&app, &shots, &format!("page-battery-and-power-{name}"), 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("page-battery-and-power-{name}-mock"), 1100.0, 760.0, 1.0);
+                    draw(app, shots, &format!("page-battery-and-power-{name}"), 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("page-battery-and-power-{name}-mock"), 1100.0, 760.0, 1.0);
                 }
                 app.power.render_fixture(false);
                 // The same day under a twelve-hour clock format.
                 app.power.render_fixture_battery(OnBattery);
                 app.power.render_fixture_clock("%I:%M %p");
-                draw(&app, &shots, "page-battery-and-power-12-hour", 1280.0, 800.0, 1.6);
-                draw(&app, &shots, "page-battery-and-power-12-hour-mock", 1100.0, 760.0, 1.0);
+                draw(app, shots, "page-battery-and-power-12-hour", 1280.0, 800.0, 1.6);
+                draw(app, shots, "page-battery-and-power-12-hour-mock", 1100.0, 760.0, 1.0);
                 app.power.render_fixture_clock("%H:%M");
             }
             // Sleep and hibernate with Keep awake on, the screen switch under
@@ -6663,8 +7171,8 @@ mod render {
                 for collapsed in [false, true] {
                     app.prefs.sidebar_collapsed = collapsed;
                     let name = format!("page-sleep-and-hibernate-{name}{}", if collapsed { "-collapsed" } else { "" });
-                    draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                    draw(app, shots, &name, 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
                 }
             }
             app.prefs.sidebar_collapsed = false;
@@ -6675,8 +7183,8 @@ mod render {
                 let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
                 for place in [Place::Home, Place::Group(Group::Apps), Place::Page(Page::Startup)] {
                     app.place = place;
-                    draw(&app, &shots, &format!("{}-changes-waiting", slug(place)), 1280.0, 800.0, 1.6);
-                    draw(&app, &shots, &format!("{}-changes-waiting-mock", slug(place)), 1100.0, 760.0, 1.0);
+                    draw(app, shots, &format!("{}-changes-waiting", slug(place)), 1280.0, 800.0, 1.6);
+                    draw(app, shots, &format!("{}-changes-waiting-mock", slug(place)), 1100.0, 760.0, 1.0);
                 }
             }
             // The narrow shapes: the rail at 860 (laid beside s11), the
@@ -6700,7 +7208,7 @@ mod render {
                         }
                         app.sidebar_overlay = overlay;
                         let name = format!("narrow-{}-{label}{}", width as u32, if overlay { "-sidebar-over" } else { "" });
-                        draw(&app, &shots, &name, width, 760.0, 1.0);
+                        draw(app, shots, &name, width, 760.0, 1.0);
                     }
                 }
             }
@@ -6713,14 +7221,14 @@ mod render {
             for (place, name) in [(Place::Home, "home"), (Place::Page(Page::Startup), "startup-draft")] {
                 app.place = place;
                 app.open_tabs();
-                draw(&app, &shots, &format!("notice-{name}"), 1280.0, 800.0, 1.6);
-                draw(&app, &shots, &format!("notice-{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, &format!("notice-{name}"), 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("notice-{name}-mock"), 1100.0, 760.0, 1.0);
             }
             app.sidebar_notice = Notice::None;
             app.place = Place::Home;
             {
                 let (fresh, _) = App::new();
-                draw(&fresh, &shots, "home-first-draw", 1100.0, 760.0, 1.0);
+                draw(&fresh, shots, "home-first-draw", 1100.0, 760.0, 1.0);
             }
 
             // Results in place of a page: a word with page and setting
@@ -6731,13 +7239,20 @@ mod render {
                 app.place = Place::Page(Page::Network);
                 app.search_query = query.into();
                 app.prefs.show_config_names = names;
-                draw(&app, &shots, name, 1280.0, 800.0, 1.6);
-                draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, name, 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
             }
             app.search_query.clear();
             app.prefs.show_config_names = false;
             app.place = Place::Home;
 
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws the editors, dialogs and the foot bar to $SHOTS; a tool, never run automatically"]
+    fn render_editors() {
+        rendered("render_editors", |_, shots| {
             // The editors and forms the places above do not open, filled
             // with invented data (voldemort, Home-5G, a Dell U2723QE) fed
             // through each module's own `update`, never a service: the
@@ -6752,7 +7267,7 @@ mod render {
                 app.place = Place::Page(page);
                 app.open_tabs();
                 set(&mut app);
-                draw(&app, &shots, name, size.0, size.1, 1.6);
+                draw(&app, shots, name, size.0, size.1, 1.6);
             };
             // Tall, so a page that scrolls in a window is in the picture
             // from top to bottom. The least width the window is allowed
@@ -6799,12 +7314,12 @@ mod render {
                 let _ = app.update(Message::Stub(crate::dialog::stub::StubMessage::Typed("GTK_THEME".into())));
                 for (name, width) in [("dialog-stub", 1100.0_f32), ("dialog-stub-narrow", 600.0)] {
                     app.window_width = width;
-                    draw(&app, &shots, name, width, 760.0, 1.0);
+                    draw(&app, shots, name, width, 760.0, 1.0);
                 }
                 let _ = app.update(Message::DialogKey(hyprforge_ui::widgets::DialogKey::Cancel));
                 app.window_width = 600.0;
                 app.sidebar_overlay = true;
-                draw(&app, &shots, "sidebar-over-dimmed-page", 600.0, 760.0, 1.0);
+                draw(&app, shots, "sidebar-over-dimmed-page", 600.0, 760.0, 1.0);
             }
             // One finished entry per Session list, stored (not saved) by
             // the module's fixture, which also clears what this machine's
@@ -6821,7 +7336,7 @@ mod render {
                     editor(page, &format!("session-{label}"), normal, &|a| a.session.render_fixture(tab, fields));
                 }
             }
-            draw_the_foot_bar_states(&shots);
+            draw_the_foot_bar_states(shots);
         });
     }
 }

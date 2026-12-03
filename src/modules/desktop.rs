@@ -16,15 +16,19 @@
 //! than saying "Saved." at all four.
 
 use std::path::Path;
+use std::time::Instant;
 use hyprforge_tray::Prefs as TrayPrefs;
 use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::theme::{spacing, FontScale};
 use hyprforge_ui::widgets::{
-    divider, dropdown, hero_card, hint_text,
+    config_line, divider, dropdown, hero_card, hint_text,
     text_field, meta_text, primary_button, scaled_text, secondary_button, section,
-    section_label, setting_list, setting_row, toggle, Tint,
+    section_label, setting_list, setting_row, toggle, LinkRow, SettingRow, Tint,
 };
-use crate::module::SettingsModule;
+use crate::module::{SearchEntry, SettingsModule};
+use crate::modules::lists::{stacked, warning_hint};
+use crate::modules::reveal;
+use crate::places::Page;
 use hyprforge_ecosystem::apply::{self, Applied};
 use hyprforge_ecosystem::{idle, import, portal, sunset, wallpaper};
 use iced::widget::{checkbox, column, container, row, Space};
@@ -80,10 +84,18 @@ impl Field {
             | Field::OnTimeout
             | Field::OnResume
             | Field::IgnoreInhibit => Tab::Idle,
-            Field::MaxFps | Field::PickerBinary | Field::AllowToken | Field::ForceShm => {
-                Tab::ScreenSharing
-            }
+            Field::MaxFps
+            | Field::PickerBinary
+            | Field::AllowToken
+            | Field::ForceShm
+            | Field::CursorMode => Tab::ScreenSharing,
         }
+    }
+
+    /// Whether this Sharing field is drawn on More sharing settings rather
+    /// than on Sharing: the dot and the page a draft belongs to.
+    fn on_more_sharing(self) -> bool {
+        matches!(self, Field::MaxFps | Field::PickerBinary | Field::ForceShm)
     }
 }
 
@@ -107,6 +119,7 @@ pub enum Field {
     PickerBinary,
     AllowToken,
     ForceShm,
+    CursorMode,
 }
 
 /// One thing found in a daemon's own config file, offered for adoption.
@@ -243,10 +256,23 @@ pub enum Message {
     Commit,
     RestartIdle,
     Applied(Tab, Result<Applied, String>),
+    /// A Sharing value typed or chosen: a draft until Apply, never a save.
     PortalChanged(Field, String),
     PortalToggled(Field, bool),
     PortalCursorMode(portal::CursorMode),
+    /// Restart screen sharing — only ever from the user pressing Restart.
+    /// Runs off the window's thread; see [`DesktopModule::update`].
     RestartPortal,
+    /// How the restart ended.
+    PortalRestarted(Result<(), String>),
+    /// Take back what Sharing's rows were changed to, before Apply.
+    DiscardSharing,
+    /// Open More sharing settings: what [`opens`] tells the shell to go to.
+    OpenMore,
+    /// Outline a row for a moment: what a search result for it sends.
+    Highlight(Row),
+    /// The timer for the outline drawn at this moment ran out.
+    OutlineEnded(Instant),
     AdoptOpen,
     AdoptToggle(usize, bool),
     AdoptConfirm,
@@ -267,6 +293,36 @@ pub enum Message {
 pub struct Loaded {
     pub images: Vec<String>,
     pub monitors: Vec<String>,
+}
+
+/// The states Sharing's pictures cover.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SharingFixture {
+    Plain,
+    /// A switch changed and not applied: the Apply bar, the dot.
+    Draft,
+    /// A row on More sharing settings changed and not applied.
+    MoreDraft,
+    /// Applied; the portal still runs on the old settings.
+    AfterApply,
+    RestartFailed,
+    /// An apply that did not write: the choices still wait.
+    SaveFailed,
+    /// Written, but not handed to the portal's config.
+    ApplyFailed,
+    /// `screen-sharing.toml` will not parse.
+    Unreadable,
+}
+
+/// A row of the two Sharing pages the search can bring into view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    AllowToken,
+    Pointer,
+    FrameRate,
+    Picker,
+    SlowCapture,
 }
 
 pub struct DesktopModule {
@@ -317,6 +373,40 @@ pub struct DesktopModule {
     /// `Err` (a file that exists and would not parse) renders no checkbox
     /// at all rather than guessing a value.
     tray_prefs: Result<TrayPrefs, String>,
+    /// `screen-sharing.toml` exists and will not parse, and why: the first
+    /// line of the reason. `Some` replaces Sharing's rows with one that says
+    /// so — a file that will not read is never "nothing configured".
+    sharing_unreadable: Option<String>,
+    /// Sharing's own save or apply failed, and why. Kept apart from `error`,
+    /// which is the old pages' banner and says things about every tab.
+    sharing_error: Option<String>,
+    /// The store was written but handing it to the portal's config failed.
+    sharing_apply_error: Option<String>,
+    /// Import's own problems, for the Sharing page that has no banner.
+    import_problem: Option<String>,
+    /// A restart of screen sharing is running. The busy guard: a second
+    /// press while it runs does nothing.
+    portal_restarting: bool,
+    /// Why the last restart failed, shown on its row until the next press.
+    portal_restart_failed: Option<String>,
+    /// What restarts screen sharing. `apply::restart_portal` — `systemctl`
+    /// — and nothing else outside a test, which hands in a stand-in so that
+    /// what a press asks can be checked without touching this machine's
+    /// session.
+    restarter: fn() -> Result<(), String>,
+    /// How long the restart may take before the row stops saying
+    /// "Restarting…" and says it could not.
+    restart_bound: std::time::Duration,
+    /// The row a search result brought into view, and when.
+    highlight: Option<reveal::Highlighted<Row>>,
+}
+
+/// One tab's stored settings, as they were before an Apply.
+enum Stored {
+    Wallpaper(wallpaper::Settings),
+    NightLight(sunset::Settings),
+    Idle(idle::Settings),
+    ScreenSharing(portal::Settings),
 }
 
 /// The tab whose save adopted them, the daemon config, and the line
@@ -341,6 +431,74 @@ impl DesktopModule {
         }];
         self.images = vec![format!("{DIR}/Eye.png"), format!("{DIR}/Snake.png")];
         self.drafts.clear();
+    }
+
+    /// What the offscreen render shows of Sharing, in each state its pictures
+    /// cover. Settings are the portal's own defaults, so nothing from this
+    /// machine is drawn; nothing is saved and nothing is asked of the portal.
+    #[cfg(test)]
+    pub(crate) fn render_fixture_sharing(&mut self, state: SharingFixture) {
+        self.portal = portal::Settings::default();
+        self.drafts.retain(|(_, field), _| field.tab() != Tab::ScreenSharing);
+        self.unreadable_tabs.retain(|tab| *tab != Tab::ScreenSharing);
+        self.sharing_unreadable = None;
+        self.sharing_error = None;
+        self.sharing_apply_error = None;
+        self.import_problem = None;
+        self.portal_needs_restart = false;
+        self.portal_restarting = false;
+        self.portal_restart_failed = None;
+        self.highlight = None;
+        self.adopt = None;
+        self.tab = Tab::ScreenSharing;
+        match state {
+            SharingFixture::Plain => {}
+            SharingFixture::Draft => {
+                self.set_sharing_draft(Field::AllowToken, "true".into());
+            }
+            SharingFixture::MoreDraft => {
+                self.set_sharing_draft(Field::MaxFps, "60".into());
+                self.set_sharing_draft(Field::ForceShm, "true".into());
+            }
+            SharingFixture::AfterApply => {
+                self.portal.allow_token_by_default = true;
+                self.portal_needs_restart = true;
+            }
+            SharingFixture::RestartFailed => {
+                self.portal.allow_token_by_default = true;
+                self.portal_needs_restart = true;
+                self.portal_restart_failed = Some("Unit xdg-desktop-portal-hyprland.service not found.".into());
+            }
+            SharingFixture::ApplyFailed => {
+                self.portal.allow_token_by_default = true;
+                self.sharing_apply_error = Some("couldn't write xdph.conf: Permission denied".into());
+            }
+            SharingFixture::SaveFailed => {
+                // What a failed Apply leaves: the stored value put back and
+                // the choice still waiting, so the switch reads On beside a
+                // bar that still offers Apply.
+                self.set_sharing_draft(Field::AllowToken, "true".into());
+                self.sharing_error = Some("couldn't write screen-sharing.toml: Permission denied".into());
+            }
+            SharingFixture::Unreadable => {
+                self.sharing_unreadable = Some("TOML parse error at line 1, column 8".into());
+                self.unreadable_tabs.push(Tab::ScreenSharing);
+            }
+        }
+    }
+
+    /// Hands the module a stand-in for what restarts screen sharing, so a
+    /// test can see what a press asked without the session being touched.
+    #[cfg(test)]
+    pub(crate) fn set_restarter(&mut self, restarter: fn() -> Result<(), String>) {
+        self.restarter = restarter;
+    }
+
+    /// Shortens how long a restart may take, for a test of what happens when
+    /// it takes longer.
+    #[cfg(test)]
+    pub(crate) fn set_restart_bound(&mut self, bound: std::time::Duration) {
+        self.restart_bound = bound;
     }
 
     /// Which tab this module draws now. For the shell's tests: nothing else
@@ -372,6 +530,7 @@ impl DesktopModule {
         note(Tab::Idle, &unreadable, before);
         let before = unreadable.len();
         let portal = load_or_note(&portal_toml(), &mut unreadable);
+        let sharing_unreadable = (unreadable.len() > before).then(|| first_line(&unreadable[before..].join("; ")));
         note(Tab::ScreenSharing, &unreadable, before);
         // A missing tray.toml is first run and loads as defaults; a file
         // that exists and will not parse is reported in this screen's own
@@ -401,6 +560,15 @@ impl DesktopModule {
                 store_unreadable: (!unreadable.is_empty()).then(|| unreadable.join("; ")),
                 unreadable_tabs,
                 tray_prefs,
+                sharing_unreadable,
+                sharing_error: None,
+                sharing_apply_error: None,
+                import_problem: None,
+                portal_restarting: false,
+                portal_restart_failed: None,
+                restarter: apply::restart_portal,
+                restart_bound: hyprforge_core::command::TIMEOUT + std::time::Duration::from_secs(2),
+                highlight: None,
             },
             Task::perform(load_system(), Message::Loaded),
         )
@@ -457,6 +625,13 @@ impl DesktopModule {
         self.drafts.keys().any(|(_, field)| field.tab() == tab)
     }
 
+    /// Whether Sharing (`more`: More sharing settings) has a row changed and
+    /// not applied. By the fields on each page, so a Wallpaper draft is never
+    /// Sharing's dot and a frame rate draft is More sharing settings' own.
+    pub(crate) fn sharing_pending(&self, more: bool) -> bool {
+        self.drafts.keys().any(|(_, field)| field.tab() == Tab::ScreenSharing && field.on_more_sharing() == more)
+    }
+
     /// One picture on every screen, or a picture per screen — nothing when
     /// no wallpaper is set, or when the file would not read.
     pub(crate) fn wallpaper_kind(&self) -> Option<crate::states::WallpaperKind> {
@@ -484,16 +659,24 @@ impl DesktopModule {
     /// ordering rule that exists because doing it the other way round
     /// cost a real user 37 hand-written binds.
     fn save(&mut self, tab: Tab) -> Task<Message> {
+        if self.write_store(tab) { self.apply_task(tab) } else { Task::none() }
+    }
+
+    /// The first half of [`save`](Self::save): writes the tab's TOML, and
+    /// says whether it was written. A `false` has already been told to the
+    /// person, on the page that tab says things on.
+    fn write_store(&mut self, tab: Tab) -> bool {
         if let Some(reason) = self.store_unreadable.clone() {
             self.forget_retire(tab);
-            self.error = Some(format!(
-                "Not saving — a settings file couldn't be read, and overwriting \
-                 it would lose whatever is in it. ({reason})"
-            ));
-            return Task::none();
+            self.fail(
+                tab,
+                format!(
+                    "Not saving — a settings file couldn't be read, and overwriting \
+                     it would lose whatever is in it. ({reason})"
+                ),
+            );
+            return false;
         }
-        let hypr = hyprforge_core::paths::hypr_config_dir();
-        let generated_dir = hyprforge_core::paths::hypr_hyprforge_dir();
         let result = match tab {
             Tab::Wallpaper => hyprforge_ecosystem::storage::save(&wallpaper_toml(), &self.wallpapers),
             Tab::NightLight => hyprforge_ecosystem::storage::save(&sunset_toml(), &self.sunset),
@@ -509,11 +692,19 @@ impl DesktopModule {
             crate::look::republish();
         }
         if let Err(e) = result {
-            self.error = Some(e.to_string());
+            self.fail(tab, e.to_string());
             self.forget_retire(tab);
-            return Task::none();
+            return false;
         }
         self.status = None;
+        true
+    }
+
+    /// The second half of [`save`](Self::save): hands the written store to
+    /// its daemon, off the window's thread.
+    fn apply_task(&self, tab: Tab) -> Task<Message> {
+        let hypr = hyprforge_core::paths::hypr_config_dir();
+        let generated_dir = hyprforge_core::paths::hypr_hyprforge_dir();
         match tab {
             Tab::Wallpaper => {
                 let settings = self.wallpapers.clone();
@@ -547,6 +738,27 @@ impl DesktopModule {
                     move |r| Message::Applied(tab, r),
                 )
             }
+        }
+    }
+
+    /// Says a save or apply of `tab` failed, where that tab says things:
+    /// Sharing on its own page, the other three in the banner their old
+    /// pages draw.
+    fn fail(&mut self, tab: Tab, reason: String) {
+        if tab == Tab::ScreenSharing {
+            self.sharing_error = Some(reason);
+        } else {
+            self.error = Some(reason);
+        }
+    }
+
+    /// Says Import went wrong, where its tab says things: under Sharing's
+    /// Import row, or in the old pages' banner.
+    fn import_failed(&mut self, tab: Tab, reason: String) {
+        if tab == Tab::ScreenSharing {
+            self.import_problem = Some(reason);
+        } else {
+            self.error = Some(reason);
         }
     }
 
@@ -715,8 +927,9 @@ impl DesktopModule {
             "{}.hyprforge.bak",
             path.extension().and_then(|e| e.to_str()).unwrap_or("conf")
         ));
+        let tab = self.tab;
         if std::fs::read_to_string(&backup).is_err() {
-            self.error = Some(format!(
+            self.import_failed(tab, format!(
                 "Imported, but {} still has the original settings in it —                  there's no backup at {}, and this won't comment them out                  without one. hypridle and friends will see both copies                  until you remove them by hand.",
                 path.display(),
                 backup.display()
@@ -724,7 +937,7 @@ impl DesktopModule {
             return;
         }
         let Ok(contents) = std::fs::read_to_string(path) else {
-            self.error = Some(format!("Imported, but couldn't re-read {}.", path.display()));
+            self.import_failed(tab, format!("Imported, but couldn't re-read {}.", path.display()));
             return;
         };
         let note = format!(
@@ -734,36 +947,86 @@ impl DesktopModule {
         );
         let retired = hyprforge_core::hyprlang::retire(&contents, ranges, &note);
         if let Err(e) = hyprforge_paths::write_atomic(path, &retired) {
-            self.error = Some(format!("Imported, but couldn't update {}: {e}", path.display()));
+            self.import_failed(tab, format!("Imported, but couldn't update {}: {e}", path.display()));
         }
     }
 
-    /// Parses every pending draft into the store, then saves.
+    /// Parses the open tab's pending drafts into the store, then saves it.
+    ///
+    /// Only this tab's: the drafts of all four tabs share one map, but each
+    /// page's Apply is that page's. Another tab's drafts stay drafts, with
+    /// their dot, until its own page is applied — an Apply on Sharing that
+    /// also rewrote the wallpaper (and told hyprpaper) would be changes
+    /// nobody was looking at.
     ///
     /// A field that doesn't parse keeps what was typed and reports it;
     /// the ones that do parse still apply, so one typo doesn't discard
     /// everything else.
+    ///
+    /// If the write fails, the store goes back to what it was and the drafts
+    /// come back: nothing was saved, so the page must go on showing the
+    /// choices as waiting, with the failure, and Apply must be pressable
+    /// again. Applying a draft into the store before the write, and dropping
+    /// it, would show an unsaved value as the stored one.
     fn commit(&mut self) -> Task<Message> {
-        let pending: Vec<((usize, Field), String)> =
-            self.drafts.iter().map(|(k, v)| (*k, v.clone())).collect();
+        let tab = self.tab;
+        let pending: Vec<((usize, Field), String)> = self
+            .drafts
+            .iter()
+            .filter(|((_, field), _)| field.tab() == tab)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        if pending.is_empty() {
+            return Task::none();
+        }
+        // A new try starts without the last one's failure on the page: it
+        // comes back, with its own reason, if this one fails too.
+        if tab == Tab::ScreenSharing {
+            self.sharing_error = None;
+            self.sharing_apply_error = None;
+        }
+        let before = self.stored(tab);
+        let mut taken: Vec<((usize, Field), String)> = Vec::new();
         let mut bad = Vec::new();
-        let mut touched = Vec::new();
         for ((index, field), raw) in pending {
             if self.apply_draft(index, field, &raw) {
                 self.drafts.remove(&(index, field));
-                if !touched.contains(&field.tab()) {
-                    touched.push(field.tab());
-                }
+                taken.push(((index, field), raw));
             } else {
                 bad.push(raw.trim().to_string());
             }
         }
         self.error = (!bad.is_empty())
             .then(|| format!("Couldn't read: {}. Everything else was saved.", bad.join(", ")));
-        // Every tab that changed, not just the one on screen. Typing in
-        // Wallpaper, switching to Idle and pressing Apply would otherwise
-        // leave the wallpaper edit in memory and never written.
-        Task::batch(touched.into_iter().map(|tab| self.save(tab)).collect::<Vec<_>>())
+        if taken.is_empty() {
+            return Task::none();
+        }
+        if self.write_store(tab) {
+            self.apply_task(tab)
+        } else {
+            self.restore(before);
+            self.drafts.extend(taken);
+            Task::none()
+        }
+    }
+
+    /// A copy of one tab's stored settings, to put back if a save fails.
+    fn stored(&self, tab: Tab) -> Stored {
+        match tab {
+            Tab::Wallpaper => Stored::Wallpaper(self.wallpapers.clone()),
+            Tab::NightLight => Stored::NightLight(self.sunset.clone()),
+            Tab::Idle => Stored::Idle(self.idle.clone()),
+            Tab::ScreenSharing => Stored::ScreenSharing(self.portal.clone()),
+        }
+    }
+
+    fn restore(&mut self, stored: Stored) {
+        match stored {
+            Stored::Wallpaper(v) => self.wallpapers = v,
+            Stored::NightLight(v) => self.sunset = v,
+            Stored::Idle(v) => self.idle = v,
+            Stored::ScreenSharing(v) => self.portal = v,
+        }
     }
 
     /// Drops the drafts belonging to a removed row, and shifts the ones
@@ -810,6 +1073,29 @@ impl DesktopModule {
                 self.portal.custom_picker_binary = text;
                 true
             }
+            // The switches and the pointer hold their draft as the word the
+            // stored value is spelled with, so Apply reads it back the same
+            // way whichever page it was changed on.
+            Field::AllowToken | Field::ForceShm => {
+                let on = match text.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return false,
+                };
+                if field == Field::AllowToken {
+                    self.portal.allow_token_by_default = on;
+                } else {
+                    self.portal.force_shm = on;
+                }
+                true
+            }
+            Field::CursorMode => match cursor_from_word(&text) {
+                Some(mode) => {
+                    self.portal.cursor_mode = mode;
+                    true
+                }
+                None => false,
+            },
             Field::Monitor | Field::Path => {
                 let Some(e) = self.wallpapers.entries.get_mut(index) else {
                     return true;
@@ -904,16 +1190,22 @@ impl DesktopModule {
 impl SettingsModule for DesktopModule {
     type Message = Message;
 
-    /// No preview and no Discard: these drafts are fields of a listener
-    /// or a wallpaper entry rather than keys with a line of their own,
-    /// and this page has never been able to take them back — offering a
-    /// Discard here would be a new feature wearing an old button.
+    /// No preview. Discard only while a Sharing page is open and has
+    /// changes: its rows are single values a draft can be dropped from. The
+    /// other tabs' drafts sit beside rows added or removed at once (a
+    /// wallpaper entry, a listener), which dropping drafts would not take
+    /// back — a Discard there would say more than it does.
     fn pending(&self) -> Option<crate::module::Pending<Message>> {
-        (!self.drafts.is_empty()).then(|| crate::module::Pending {
-            summary: hyprforge_ui::widgets::pending_label(self.drafts.len()),
+        // The open tab's drafts only: the bar speaks for the page on screen,
+        // and Apply writes just that page's (`commit`). Sharing and More
+        // sharing settings are one tab, so they are counted together.
+        let waiting = self.drafts.keys().filter(|(_, field)| field.tab() == self.tab).count();
+        (waiting > 0).then(|| crate::module::Pending {
+            summary: hyprforge_ui::widgets::pending_label(waiting),
             preview: None,
             apply: Message::Commit,
-            discard: None,
+            discard: (self.tab == Tab::ScreenSharing && self.has_pending(Tab::ScreenSharing))
+                .then_some(Message::DiscardSharing),
         })
     }
 
@@ -1067,36 +1359,60 @@ impl SettingsModule for DesktopModule {
                 }
                 Task::none()
             }
+            // Every Sharing row waits for Apply: a change here is a draft and
+            // nothing on disk moves. (Before the redesign the two switches
+            // and the pointer saved at once, and only the typed fields
+            // waited.)
             Message::PortalChanged(field, value) => {
-                self.drafts.insert((0, field), value);
+                self.set_sharing_draft(field, value);
                 Task::none()
             }
             Message::PortalToggled(field, on) => {
-                match field {
-                    Field::AllowToken => self.portal.allow_token_by_default = on,
-                    Field::ForceShm => self.portal.force_shm = on,
-                    _ => return Task::none(),
+                if matches!(field, Field::AllowToken | Field::ForceShm) {
+                    self.set_sharing_draft(field, on.to_string());
                 }
-                self.save(Tab::ScreenSharing)
+                Task::none()
             }
             Message::PortalCursorMode(mode) => {
-                self.portal.cursor_mode = mode;
-                self.save(Tab::ScreenSharing)
+                self.set_sharing_draft(Field::CursorMode, cursor_word(mode).to_string());
+                Task::none()
+            }
+            Message::DiscardSharing => {
+                self.drafts.retain(|(_, field), _| field.tab() != Tab::ScreenSharing);
+                self.sharing_error = None;
+                self.sharing_apply_error = None;
+                Task::none()
             }
             Message::RestartPortal => {
-                match apply::restart_portal() {
+                // Started by a press and nothing else: with no restart owed
+                // there is no row to press, so a stray message is not one.
+                if self.portal_restarting || !self.portal_needs_restart {
+                    return Task::none();
+                }
+                self.portal_restarting = true;
+                self.portal_restart_failed = None;
+                Task::perform(restarted(self.restarter, self.restart_bound), Message::PortalRestarted)
+            }
+            Message::PortalRestarted(result) => {
+                self.portal_restarting = false;
+                match result {
                     Ok(()) => {
                         self.portal_needs_restart = false;
-                        self.status =
-                            Some("Screen sharing restarted — your settings are live.".into());
-                        self.error = None;
+                        self.portal_restart_failed = None;
                     }
-                    Err(e) => self.error = Some(format!("Couldn't restart screen sharing: {e}")),
+                    Err(reason) => self.portal_restart_failed = Some(reason),
                 }
+                Task::none()
+            }
+            Message::OpenMore => Task::none(),
+            Message::Highlight(row) => reveal::start(&mut self.highlight, row, Message::OutlineEnded),
+            Message::OutlineEnded(at) => {
+                reveal::end(&mut self.highlight, at);
                 Task::none()
             }
             Message::AdoptOpen => {
                 self.status = None;
+                self.import_problem = None;
                 match self.read_daemon_config() {
                     Ok(review) => {
                         self.adopt = Some(review);
@@ -1104,7 +1420,8 @@ impl SettingsModule for DesktopModule {
                     }
                     Err(e) => {
                         self.adopt = None;
-                        self.error = Some(e);
+                        let tab = self.tab;
+                        self.import_failed(tab, e);
                     }
                 }
                 Task::none()
@@ -1119,6 +1436,7 @@ impl SettingsModule for DesktopModule {
             }
             Message::AdoptCancel => {
                 self.adopt = None;
+                self.import_problem = None;
                 Task::none()
             }
             Message::AdoptConfirm => self.adopt_confirmed(),
@@ -1166,8 +1484,24 @@ impl SettingsModule for DesktopModule {
                 }
                 self.idle_needs_restart =
                     tab == Tab::Idle && applied == Applied::NeedsRestart;
-                self.portal_needs_restart =
-                    tab == Tab::ScreenSharing && applied == Applied::NeedsRestart;
+                // Only a Sharing apply says whether screen sharing is owed a
+                // restart: an apply of Wallpaper, a minute later, must not
+                // take the row away while screen sharing still runs on the
+                // old settings. The row stays until the restart is done or
+                // the app closes. "Couldn't tell whether it is running" is
+                // owed one too: it may be running on the old settings, and
+                // the row is what lets anyone do something about that.
+                if tab == Tab::ScreenSharing {
+                    self.sharing_error = None;
+                    self.sharing_apply_error = None;
+                    self.portal_needs_restart =
+                        matches!(applied, Applied::NeedsRestart | Applied::DaemonUnknown);
+                    // What is left to say is the Restart row, drawn from the
+                    // flag above. The sentences below are the old pages'
+                    // banner, and a banner on Wallpaper about screen
+                    // sharing's daemon would be somebody else's news.
+                    return Task::none();
+                }
                 match applied {
                     // Refusals are an error, not a status: the setting is
                     // saved but the screen did not change, and calling
@@ -1182,20 +1516,12 @@ impl SettingsModule for DesktopModule {
                         ));
                     }
                     Applied::Live => self.status = Some("Saved and applied.".into()),
-                    // Named per tab. Two daemons reach this now and they
-                    // are restarted differently — one is `hl.exec_cmd`,
-                    // the other a systemd unit — so "restart it below"
-                    // has to be about the one the user is looking at.
+                    // Only hypridle reaches here: screen sharing's restart is a
+                    // row of its own page, and returned above.
                     Applied::NeedsRestart => {
                         self.status = Some(
-                            match tab {
-                                Tab::ScreenSharing =>
-                                    "Saved. The portal only reads this when it starts — \
-                                     restart it below to apply.",
-                                _ => "Saved. hypridle has no way to be told — \
-                                      restart it below to apply.",
-                            }
-                            .into(),
+                            "Saved. hypridle has no way to be told — restart it below to apply."
+                                .into(),
                         )
                     }
                     Applied::DaemonNotRunning => {
@@ -1224,7 +1550,13 @@ impl SettingsModule for DesktopModule {
                 // originals are still the only copy that works.
                 self.forget_retire(tab);
                 self.status = None;
-                self.error = Some(e);
+                // For Sharing the store was written, and what failed is
+                // handing it to the portal's config: saved, not applied.
+                if tab == Tab::ScreenSharing {
+                    self.sharing_apply_error = Some(e);
+                } else {
+                    self.fail(tab, e);
+                }
                 Task::none()
             }
         }
@@ -1296,7 +1628,9 @@ impl SettingsModule for DesktopModule {
             Tab::Wallpaper => content.push(self.wallpaper_view(scale)),
             Tab::NightLight => content.push(self.sunset_view(scale)),
             Tab::Idle => self.idle_view(content, scale),
-            Tab::ScreenSharing => content.push(self.portal_view(scale)),
+            // Drawn by the shell's two Sharing pages (`sharing_page`,
+            // `more_sharing_page`), never by this whole-module view.
+            Tab::ScreenSharing => content,
         };
 
         // No scrollable of its own: the shell owns the page's one scroll
@@ -1505,110 +1839,340 @@ impl DesktopModule {
         section("Import", scale, body)
     }
 
-    fn portal_view(&self, scale: FontScale) -> Element<'_, Message> {
-        let mut page = column![intro("What happens when an app asks to capture your screen. These are \
-             read by xdg-desktop-portal-hyprland, which is what Firefox, Chrome \
-             and Discord actually talk to.",
-            scale,
-        )]
-        .spacing(spacing::MD);
+    // --- Sharing ---------------------------------------------------------
+    //
+    // Two pages of the shell's own, Sharing and More sharing settings, drawn
+    // from this module's rows. Every row on both waits for Apply — they are
+    // drafts in the one map the other pages' drafts are in, told apart by
+    // their field — and the one Apply bar applies them with whatever else is
+    // waiting. Applying never restarts screen sharing: a restart ends a share
+    // that is running, so it is a row the person presses.
 
-        for (index, problem) in self.portal.invalid() {
-            let _ = index;
-            page = page.push(scaled_text(problem, 13.0, scale).color(hyprforge_ui::theme::warning()));
+    /// A Sharing field as the store holds it, spelled the way its draft is,
+    /// so that "the draft is what is stored" is a comparison of two strings.
+    fn stored_text(&self, field: Field) -> String {
+        match field {
+            Field::AllowToken => self.portal.allow_token_by_default.to_string(),
+            Field::ForceShm => self.portal.force_shm.to_string(),
+            Field::CursorMode => cursor_word(self.portal.cursor_mode).to_string(),
+            Field::MaxFps => FrameRate::new(self.portal.max_fps).text(),
+            Field::PickerBinary => self.portal.custom_picker_binary.trim().to_string(),
+            _ => String::new(),
         }
+    }
 
-        let mut rows: Vec<Element<'_, Message>> = Vec::new();
-        // Empty means "whatever the portal does by default", which is a
-        // real choice and has to be reachable — so the placeholder says
-        // the number rather than leaving the user to guess what blank does.
-        rows.push(setting_row(
-            rows.len(),
-            "Maximum frame rate",
-            Some(
-                hint_text(
-                    "0 means no limit. Lowering it is the usual fix for a share that \
-                     stutters or heats the machine up.",
-                    scale,
-                )
-                .into(),
-            ),
-            text_field(
-                &format!("{} (the portal's default)", portal::DEFAULT_MAX_FPS),
-                &self.draft(
-                    0,
-                    Field::MaxFps,
-                    self.portal.max_fps.map(|f| f.to_string()).unwrap_or_default(),
-                ),
-                ControlWidth::M,
-                scale,
-            )
-            .on_input(move |v| Message::PortalChanged(Field::MaxFps, v)),
-            scale,
-        ));
-        rows.push(setting_row(
-            rows.len(),
-            "Share picker",
-            None,
-            text_field(
-                portal::DEFAULT_PICKER,
-                &self.draft(0, Field::PickerBinary, &self.portal.custom_picker_binary),
-                ControlWidth::L,
-                scale,
-            )
-            .on_input(move |v| Message::PortalChanged(Field::PickerBinary, v)),
-            scale,
-        ));
-        rows.push(setting_row(
-            rows.len(),
-            "Pointer in the stream",
-            None,
-            dropdown(
-                portal::CursorMode::ALL,
-                Some(self.portal.cursor_mode),
-                Message::PortalCursorMode,
-                ControlWidth::M,
-                scale,
-            ),
-            scale,
-        ));
-        rows.push(setting_row(
-            rows.len(),
-            "Remember my choice, so apps stop asking every time",
-            None,
-            toggle(self.portal.allow_token_by_default, scale)
-                .on_toggle(|v| Message::PortalToggled(Field::AllowToken, v)),
-            scale,
-        ));
-        rows.push(setting_row(
-            rows.len(),
-            "Use the slower, more compatible capture path",
-            Some(
-                hint_text(
-                    "Try this if screen sharing comes out black — it's the documented \
-                     way around buffer allocation failing on machines with two GPUs.",
-                    scale,
-                )
-                .into(),
-            ),
-            toggle(self.portal.force_shm, scale).on_toggle(|v| Message::PortalToggled(Field::ForceShm, v)),
-            scale,
-        ));
-        page = page.push(setting_list(rows));
+    /// A Sharing row's draft, or what is stored when there is none.
+    fn shown_text(&self, field: Field) -> String {
+        self.drafts.get(&(0, field)).cloned().unwrap_or_else(|| self.stored_text(field))
+    }
 
-        if self.portal_needs_restart {
-            page = page.push(restart_card(
-                "Saved. The portal only reads this when it starts, so it's still \
-                 using the old settings.",
-                // Said before they press it, not after. Restarting mid-call
-                // is exactly when someone would regret finding out.
-                "Restarting it will end any screen share that's running right now.",
-                secondary_button("Restart the portal").on_press(Message::RestartPortal),
-                scale,
-            ));
+    /// Records a Sharing row's new value as a draft — or, when it is what is
+    /// stored already, takes the draft away: a switch pressed twice is not a
+    /// change, and an Apply bar for it would be a claim about nothing.
+    fn set_sharing_draft(&mut self, field: Field, raw: String) {
+        if field.tab() != Tab::ScreenSharing {
+            return;
         }
+        let stored = self.stored_text(field);
+        let unchanged = if field == Field::PickerBinary { raw.trim() == stored } else { raw == stored };
+        if unchanged {
+            self.drafts.remove(&(0, field));
+        } else {
+            self.drafts.insert((0, field), raw);
+        }
+    }
 
-        page.into()
+    fn flag(&self, field: Field) -> bool {
+        self.shown_text(field) == "true"
+    }
+
+    fn pointer(&self) -> Pointer {
+        Pointer(cursor_from_word(&self.shown_text(Field::CursorMode)).unwrap_or(self.portal.cursor_mode))
+    }
+
+    fn frame_rate(&self) -> FrameRate {
+        FrameRate::from_text(&self.shown_text(Field::MaxFps)).unwrap_or(FrameRate::new(self.portal.max_fps))
+    }
+
+    /// What the library says is wrong with the value a row shows, as
+    /// sentences. Asked of that one value alone: `invalid()` does not say
+    /// which field a problem is about, and a settings struct holding only
+    /// this row's value can have no problem but this row's.
+    fn sharing_problems(&self, row: Row) -> Vec<String> {
+        let only = match row {
+            Row::FrameRate => portal::Settings { max_fps: self.frame_rate().stored(), ..Default::default() },
+            Row::Picker => portal::Settings {
+                custom_picker_binary: self.shown_text(Field::PickerBinary),
+                ..Default::default()
+            },
+            _ => return Vec::new(),
+        };
+        only.invalid().into_iter().map(|(_, problem)| sentence(&problem)).collect()
+    }
+
+    /// One Sharing row: its label, the lines under it and its control. The
+    /// config key is a mono line, only while config names are shown.
+    #[allow(clippy::too_many_arguments)]
+    fn sharing_row<'a>(
+        &self,
+        row: Row,
+        label: &'static str,
+        note: Option<&'static str>,
+        key: &'static str,
+        control: Element<'a, Message>,
+        scale: FontScale,
+        names: bool,
+        now: Instant,
+    ) -> Element<'a, Message> {
+        let mut lines: Vec<Element<'a, Message>> = Vec::new();
+        if let Some(note) = note {
+            lines.push(hint_text(note, scale).into());
+        }
+        for problem in self.sharing_problems(row) {
+            lines.push(warning_hint(&problem, scale));
+        }
+        if names {
+            lines.push(config_line(key, scale).into());
+        }
+        let mut line = SettingRow::new(label, scale).control(control);
+        if let Some(hint) = stacked(lines) {
+            line = line.hint(hint);
+        }
+        reveal::outline(line.into(), reveal::is_outlined(&self.highlight, row, now))
+    }
+
+    /// Sharing's two everyday choices.
+    pub(crate) fn sharing_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
+        let remember = toggle(self.flag(Field::AllowToken), scale)
+            .on_toggle(|on| Message::PortalToggled(Field::AllowToken, on))
+            .into();
+        let pointer = dropdown(
+            Pointer::ALL,
+            Some(self.pointer()),
+            |chosen: Pointer| Message::PortalCursorMode(chosen.0),
+            ControlWidth::M,
+            scale,
+        );
+        vec![
+            self.sharing_row(Row::AllowToken, ALLOW_TOKEN, None, KEY_ALLOW_TOKEN, remember, scale, names, now),
+            self.sharing_row(Row::Pointer, POINTER, None, KEY_POINTER, pointer, scale, names, now),
+        ]
+    }
+
+    /// What More sharing settings holds: the frame rate, the program that
+    /// asks what to share, and the slower capture path.
+    pub(crate) fn more_sharing_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
+        let frame = dropdown(
+            FrameRate::choices(self.frame_rate()),
+            Some(self.frame_rate()),
+            |chosen: FrameRate| Message::PortalChanged(Field::MaxFps, chosen.text()),
+            ControlWidth::M,
+            scale,
+        );
+        // The placeholder is the program the portal runs when nothing is
+        // named: an empty field is a real choice, and says what it means.
+        let picker = text_field(
+            portal::DEFAULT_PICKER,
+            &self.shown_text(Field::PickerBinary),
+            ControlWidth::L,
+            scale,
+        )
+        .on_input(|typed| Message::PortalChanged(Field::PickerBinary, typed))
+        .into();
+        let slow = toggle(self.flag(Field::ForceShm), scale)
+            .on_toggle(|on| Message::PortalToggled(Field::ForceShm, on))
+            .into();
+        vec![
+            self.sharing_row(Row::FrameRate, FRAME_RATE, None, KEY_FRAME_RATE, frame, scale, names, now),
+            self.sharing_row(Row::Picker, PICKER, None, KEY_PICKER, picker, scale, names, now),
+            self.sharing_row(Row::SlowCapture, SLOW_CAPTURE, Some(SLOW_CAPTURE_NOTE), KEY_SLOW_CAPTURE, slow, scale, names, now),
+        ]
+    }
+
+    /// "Screen sharing is still using the old settings", while it is — and
+    /// what pressing Restart costs, said before it is pressed. The row stays
+    /// across leaving the page and coming back: the flag it is drawn from
+    /// lives here, until the restart is done or the app closes.
+    fn restart_row(&self, scale: FontScale, names: bool) -> Option<Element<'_, Message>> {
+        if !self.portal_needs_restart {
+            return None;
+        }
+        let mut lines: Vec<Element<'_, Message>> = Vec::new();
+        match &self.portal_restart_failed {
+            Some(reason) => {
+                lines.push(warning_hint(RESTART_FAILED, scale));
+                if names {
+                    lines.push(config_line(first_line(reason), scale).into());
+                }
+            }
+            None => lines.push(hint_text(RESTART_COST, scale).into()),
+        }
+        let verb = secondary_button(if self.portal_restarting { "Restarting\u{2026}" } else { "Restart" })
+            .on_press_maybe((!self.portal_restarting).then_some(Message::RestartPortal));
+        let mut line = SettingRow::new(RESTART_LABEL, scale).control(verb);
+        if let Some(hint) = stacked(lines) {
+            line = line.hint(hint);
+        }
+        Some(line.into())
+    }
+
+    /// The one row a failed save or apply leaves at the top of both pages.
+    fn save_failed_row(&self, scale: FontScale, names: bool) -> Option<Element<'_, Message>> {
+        // Not written, or written and not handed to the portal's config: two
+        // different things to be told, and the first one wins.
+        let (said, reason) = match (&self.sharing_error, &self.sharing_apply_error) {
+            (Some(reason), _) => (SAVE_FAILED, reason),
+            (None, Some(reason)) => (APPLY_FAILED, reason),
+            (None, None) => return None,
+        };
+        let mut line = SettingRow::new(said, scale);
+        if names {
+            line = line.hint(config_line(first_line(reason), scale));
+        }
+        Some(setting_list(vec![line.into()]).into())
+    }
+
+    /// The row that replaces every row when `screen-sharing.toml` will not
+    /// read: saying so, with the reason underneath. Nothing is drawn that
+    /// could be changed, so nothing can be applied over the file.
+    fn unreadable_row(&self, scale: FontScale) -> Option<Element<'_, Message>> {
+        let why = self.sharing_unreadable.as_ref()?;
+        let line = SettingRow::new(UNREADABLE, scale).hint(hint_text(why.clone(), scale));
+        Some(setting_list(vec![line.into()]).into())
+    }
+
+    /// "Import from this daemon's own config", as before, and the review it
+    /// opens. Only while `xdph.conf` is there to read, and never over an
+    /// unreadable store (which Apply would refuse to write to anyway).
+    fn import_block(&self, scale: FontScale) -> Option<Element<'_, Message>> {
+        let mut block = column![].spacing(spacing::SM);
+        let mut drawn = false;
+        if let Some(review) = self.adopt.as_ref().filter(|r| r.tab == Tab::ScreenSharing) {
+            block = block.push(self.adopt_view(review, scale));
+            drawn = true;
+        } else {
+            let path = Self::daemon_config_path(Tab::ScreenSharing);
+            if path.is_file() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config").to_string();
+                block = block.push(
+                    row![
+                        secondary_button("Import from this daemon's own config").on_press(Message::AdoptOpen),
+                        meta_text(format!("Reads what you wrote by hand in {name}"), 12.0, scale),
+                    ]
+                    .spacing(spacing::MD)
+                    .align_y(iced::Alignment::Center),
+                );
+                drawn = true;
+            }
+        }
+        if let Some(problem) = &self.import_problem {
+            block = block.push(warning_hint(problem, scale));
+            drawn = true;
+        }
+        drawn.then(|| block.into())
+    }
+
+    /// Sharing: the link to the rest at the top, the two everyday choices,
+    /// and after an Apply the row that restarts screen sharing — each its own
+    /// list, a gap apart.
+    pub(crate) fn sharing_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
+        let mut blocks: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(unreadable) = self.unreadable_row(scale) {
+            blocks.push(unreadable);
+            return stacked_lists(blocks, scale);
+        }
+        blocks.extend(self.save_failed_row(scale, names));
+        blocks.push(
+            setting_list(vec![LinkRow::new(Page::MoreSharingSettings.title(), Message::OpenMore, scale)
+                .waiting(self.sharing_pending(true))
+                .into()])
+            .into(),
+        );
+        blocks.push(setting_list(self.sharing_rows(scale, names, now)).into());
+        if let Some(restart) = self.restart_row(scale, names) {
+            blocks.push(setting_list(vec![restart]).into());
+        }
+        blocks.extend(self.import_block(scale));
+        stacked_lists(blocks, scale)
+    }
+
+    /// More sharing settings: the frame rate, the picker and the slower
+    /// capture path, under the same failed-save row and the same restart row
+    /// as Sharing — an Apply from either page is owed the same restart.
+    pub(crate) fn more_sharing_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
+        let mut blocks: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(unreadable) = self.unreadable_row(scale) {
+            blocks.push(unreadable);
+            return stacked_lists(blocks, scale);
+        }
+        blocks.extend(self.save_failed_row(scale, names));
+        blocks.push(setting_list(self.more_sharing_rows(scale, names, now)).into());
+        if let Some(restart) = self.restart_row(scale, names) {
+            blocks.push(setting_list(vec![restart]).into());
+        }
+        stacked_lists(blocks, scale)
+    }
+
+    /// What the search can bring into view on Sharing. Nothing while the file
+    /// will not read: there is no row to arrive at.
+    pub(crate) fn sharing_search_entries(&self) -> Vec<SearchEntry<Message>> {
+        if self.sharing_unreadable.is_some() {
+            return Vec::new();
+        }
+        let on_off = |on: bool| (if on { "On" } else { "Off" }).to_string();
+        vec![
+            SearchEntry {
+                label: ALLOW_TOKEN,
+                key: KEY_ALLOW_TOKEN,
+                value: Some(self.portal.allow_token_by_default.to_string()),
+                shown: Some(on_off(self.flag(Field::AllowToken))),
+                reveal: vec![Message::Highlight(Row::AllowToken)],
+            },
+            SearchEntry {
+                label: POINTER,
+                key: KEY_POINTER,
+                value: Some(self.portal.cursor_mode.as_int().to_string()),
+                shown: Some(self.pointer().to_string()),
+                reveal: vec![Message::Highlight(Row::Pointer)],
+            },
+        ]
+    }
+
+    /// What the search can bring into view on More sharing settings.
+    pub(crate) fn more_sharing_search_entries(&self) -> Vec<SearchEntry<Message>> {
+        if self.sharing_unreadable.is_some() {
+            return Vec::new();
+        }
+        let picker = self.portal.custom_picker_binary.trim();
+        vec![
+            SearchEntry {
+                label: FRAME_RATE,
+                key: KEY_FRAME_RATE,
+                value: self.portal.max_fps.map(|n| n.to_string()),
+                shown: Some(self.frame_rate().to_string()),
+                reveal: vec![Message::Highlight(Row::FrameRate)],
+            },
+            SearchEntry {
+                label: PICKER,
+                key: KEY_PICKER,
+                value: (!picker.is_empty()).then(|| picker.to_string()),
+                shown: Some(self.shown_text(Field::PickerBinary)).filter(|p| !p.trim().is_empty()),
+                reveal: vec![Message::Highlight(Row::Picker)],
+            },
+            SearchEntry {
+                label: SLOW_CAPTURE,
+                key: KEY_SLOW_CAPTURE,
+                value: Some(self.portal.force_shm.to_string()),
+                shown: Some(on_off_word(self.flag(Field::ForceShm))),
+                reveal: vec![Message::Highlight(Row::SlowCapture)],
+            },
+        ]
+    }
+
+    /// Whether a row is outlined at `now`. For the shell's tests.
+    #[cfg(test)]
+    pub(crate) fn is_outlined(&self, row: Row) -> bool {
+        reveal::is_outlined(&self.highlight, row, Instant::now())
     }
 
     /// The "show in tray" row for the night light icon, on the Night
@@ -1826,6 +2390,169 @@ impl DesktopModule {
             ));
         }
         content.push(group("Session commands", general, scale))
+    }
+}
+
+// --- Sharing's words ------------------------------------------------------
+
+const ALLOW_TOKEN: &str = "Apps remember what I chose to share";
+const POINTER: &str = "Show the pointer in a shared screen";
+const FRAME_RATE: &str = "Frame rate";
+const PICKER: &str = "Program that asks what to share";
+const SLOW_CAPTURE: &str = "Use the slower capture path";
+const SLOW_CAPTURE_NOTE: &str = "Try this if a shared screen comes out black";
+const RESTART_LABEL: &str = "Screen sharing is still using the old settings";
+/// Said before Restart is pressed: restarting mid-call is exactly when
+/// someone would regret finding out afterwards.
+const RESTART_COST: &str = "Restarting it ends a share that's running";
+const RESTART_FAILED: &str = "Couldn't restart screen sharing";
+const SAVE_FAILED: &str = "Couldn't save your screen sharing settings";
+const APPLY_FAILED: &str = "Couldn't apply your screen sharing settings";
+const UNREADABLE: &str = "Couldn't read your screen sharing settings";
+
+const KEY_ALLOW_TOKEN: &str = "screencopy:allow_token_by_default";
+const KEY_POINTER: &str = "screencopy:custom_cursor_mode";
+const KEY_FRAME_RATE: &str = "screencopy:max_fps";
+const KEY_PICKER: &str = "screencopy:custom_picker_binary";
+const KEY_SLOW_CAPTURE: &str = "screencopy:force_shm";
+
+/// What the pointer choice is called here. The library's labels ("Let the
+/// app decide (hidden)") are about what the portal does, and are left alone
+/// so no published crate changes; these are what a person is choosing
+/// between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pointer(portal::CursorMode);
+
+impl Pointer {
+    const ALL: [Pointer; 3] = [
+        Pointer(portal::CursorMode::Default),
+        Pointer(portal::CursorMode::Hidden),
+        Pointer(portal::CursorMode::Embedded),
+    ];
+}
+
+impl std::fmt::Display for Pointer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            portal::CursorMode::Default => "When the app asks",
+            portal::CursorMode::Hidden => "Never",
+            portal::CursorMode::Embedded => "Always",
+        })
+    }
+}
+
+/// The word a pointer draft is held as. The library's own serde name, so it
+/// reads the same as the TOML does.
+fn cursor_word(mode: portal::CursorMode) -> &'static str {
+    match mode {
+        portal::CursorMode::Default => "default",
+        portal::CursorMode::Hidden => "hidden",
+        portal::CursorMode::Embedded => "embedded",
+    }
+}
+
+fn cursor_from_word(word: &str) -> Option<portal::CursorMode> {
+    portal::CursorMode::ALL.into_iter().find(|m| cursor_word(*m) == word)
+}
+
+/// The frame rate choice. `None` is the portal's own default, which is
+/// **not** `Some(0)`: that is no limit at all, a deliberate choice on a
+/// machine that can keep up (`portal::Settings::max_fps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameRate(Option<i64>);
+
+impl FrameRate {
+    /// A stored value as a choice. The default written out (`120`) is the
+    /// default: one entry would otherwise be listed twice under one name.
+    fn new(stored: Option<i64>) -> Self {
+        if stored == Some(portal::DEFAULT_MAX_FPS) { FrameRate(None) } else { FrameRate(stored) }
+    }
+
+    /// What goes into the store: `None` leaves the portal's default.
+    fn stored(self) -> Option<i64> {
+        self.0
+    }
+
+    /// The draft's text: empty for the default, as `apply_draft` reads it.
+    fn text(self) -> String {
+        self.0.map(|n| n.to_string()).unwrap_or_default()
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Some(FrameRate(None));
+        }
+        text.parse().ok().map(|n| FrameRate::new(Some(n)))
+    }
+
+    /// 30, 60, the default and no limit — and a value set by hand somewhere
+    /// else, listed as itself and in its place, so opening the page never
+    /// shows a choice it does not hold nor offers to replace one it does.
+    fn choices(current: FrameRate) -> Vec<FrameRate> {
+        let mut caps = vec![30, 60, portal::DEFAULT_MAX_FPS];
+        if let Some(n) = current.0 {
+            if n != 0 && !caps.contains(&n) {
+                caps.push(n);
+                caps.sort_unstable();
+            }
+        }
+        let mut all: Vec<FrameRate> = caps.into_iter().map(|n| FrameRate::new(Some(n))).collect();
+        all.push(FrameRate(Some(0)));
+        all
+    }
+}
+
+impl std::fmt::Display for FrameRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => write!(f, "Up to {} a second", portal::DEFAULT_MAX_FPS),
+            Some(0) => f.write_str("No limit"),
+            Some(n) => write!(f, "Up to {n} a second"),
+        }
+    }
+}
+
+/// A library's lower-case clause as a sentence.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The first line of a reason: a TOML error runs to a code frame, and the
+/// first line is the one that says what is wrong.
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_string()
+}
+
+fn on_off_word(on: bool) -> String {
+    (if on { "On" } else { "Off" }).to_string()
+}
+
+/// Lists one under another, a gap apart: the gap sits between two lists, so
+/// a page with one has none to speak of.
+fn stacked_lists<'a>(blocks: Vec<Element<'a, Message>>, scale: FontScale) -> Element<'a, Message> {
+    column(blocks).spacing(scale.apply(24.0)).width(Length::Fill).into()
+}
+
+/// What the shell goes to after this module has taken `message`.
+pub(crate) fn opens(message: &Message) -> Option<Page> {
+    matches!(message, Message::OpenMore).then_some(Page::MoreSharingSettings)
+}
+
+/// Restarts screen sharing off the window's thread. `restart` is
+/// `apply::restart_portal`, which bounds its own wait; the bound here is
+/// the thread's, so that a restart that somehow never returned still ends
+/// the busy state with an answer rather than leaving a row that says
+/// "Restarting…" for ever.
+async fn restarted(restart: fn() -> Result<(), String>, bound: std::time::Duration) -> Result<(), String> {
+    match tokio::time::timeout(bound, tokio::task::spawn_blocking(restart)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(joined)) => Err(joined.to_string()),
+        Err(_) => Err("it did not answer in time".to_string()),
     }
 }
 
@@ -2410,6 +3137,8 @@ listener {
         with_temp_config(|m| {
             m.tab = Tab::ScreenSharing;
             let _ = m.update(Message::PortalToggled(Field::ForceShm, true));
+            // The switch is a draft; Apply is what writes it.
+            let _ = m.update(Message::Commit);
 
             // `save` returns the apply as a Task, which no unit test
             // runs, so the generated file is produced here directly —
@@ -2535,6 +3264,7 @@ listener {
     #[test]
     fn typed_fields_wait_for_apply_but_picked_ones_do_not() {
         with_temp_config(|m| {
+            m.tab = Tab::NightLight;
             let _ = m.update(Message::ProfileAdded);
             let _ = m.update(Message::ProfileChanged(0, Field::Temperature, "4000".into()));
             assert_eq!(m.sunset.profiles[0].temperature, 6000, "still a draft");
@@ -2549,6 +3279,7 @@ listener {
     #[test]
     fn a_bad_value_keeps_what_was_typed_and_lets_the_rest_through() {
         with_temp_config(|m| {
+            m.tab = Tab::NightLight;
             let _ = m.update(Message::ProfileAdded);
             let _ = m.update(Message::ProfileChanged(0, Field::Time, "25:00".into()));
             let _ = m.update(Message::ProfileChanged(0, Field::Temperature, "4000".into()));
@@ -2568,6 +3299,7 @@ listener {
     #[test]
     fn an_out_of_range_temperature_is_refused() {
         with_temp_config(|m| {
+            m.tab = Tab::NightLight;
             let _ = m.update(Message::ProfileAdded);
             for bad in ["500", "99999", "warm"] {
                 let _ = m.update(Message::ProfileChanged(0, Field::Temperature, bad.into()));
@@ -2580,6 +3312,7 @@ listener {
     #[test]
     fn a_zero_idle_timeout_is_refused() {
         with_temp_config(|m| {
+            m.tab = Tab::Idle;
             let _ = m.update(Message::ListenerAdded);
             let _ = m.update(Message::ListenerChanged(0, Field::IdleTimeout, "0".into()));
             let _ = m.update(Message::Commit);
@@ -2592,6 +3325,7 @@ listener {
     #[test]
     fn a_shell_command_is_stored_verbatim() {
         with_temp_config(|m| {
+            m.tab = Tab::Idle;
             let _ = m.update(Message::ListenerAdded);
             let command = "pidof hyprlock || hyprlock";
             let _ = m.update(Message::ListenerChanged(0, Field::OnTimeout, command.into()));
@@ -2691,24 +3425,50 @@ listener {
         assert_eq!(options_including(&known, "").len(), 1);
     }
 
-    /// Typing in one tab, switching, and pressing Apply must still save
-    /// the first tab — otherwise the edit sits in memory and is never
-    /// written.
+    /// Each page's Apply is that page's: the four tabs' drafts share a map,
+    /// but pressing Apply on Sharing writing a wallpaper edit made elsewhere
+    /// (and telling hyprpaper) — or Apply on Wallpaper writing Sharing's
+    /// switches and leaving a Restart owed on a page nobody saw — is changes
+    /// applied that the person was not looking at.
     #[test]
-    fn applying_saves_every_tab_that_was_edited_not_just_the_open_one() {
+    fn applying_on_sharing_writes_only_sharing_and_applying_on_wallpaper_never_writes_sharing() {
         with_temp_config(|m| {
             let _ = m.update(Message::WallpaperAdded);
             let _ = m.update(Message::ProfileAdded);
-            let _ = m.update(Message::TabSelected(Tab::Wallpaper));
+            m.tab = Tab::Wallpaper;
             let _ = m.update(Message::WallpaperChanged(0, Field::Timeout, "45".into()));
-            let _ = m.update(Message::TabSelected(Tab::NightLight));
+            m.tab = Tab::NightLight;
             let _ = m.update(Message::ProfileChanged(0, Field::Temperature, "4000".into()));
+            m.tab = Tab::ScreenSharing;
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
 
+            // On Sharing the bar counts Sharing's one change, not three.
+            assert_eq!(m.pending().unwrap().summary, hyprforge_ui::widgets::pending_label(1));
             let _ = m.update(Message::Commit);
-            assert_eq!(m.wallpapers.entries[0].timeout, Some(45), "the other tab's edit applied");
-            assert_eq!(m.sunset.profiles[0].temperature, 4000);
-            assert!(m.drafts.is_empty());
+            assert!(settings_file::<portal::Settings>(&portal_toml()).allow_token_by_default);
+            assert!(!wallpaper_toml().exists() && !sunset_toml().exists(), "the other pages' files are not written");
+            assert_eq!(m.wallpapers.entries[0].timeout, None, "nor their stored values changed");
+            assert_eq!(m.sunset.profiles[0].temperature, sunset::Profile::default().temperature);
+            assert!(m.drafts.contains_key(&(0, Field::Timeout)) && m.drafts.contains_key(&(0, Field::Temperature)));
+
+            // Sharing changes again; Apply on Wallpaper leaves that file alone.
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, false));
+            let sharing_bytes = std::fs::read(portal_toml()).unwrap();
+            m.tab = Tab::Wallpaper;
+            assert_eq!(m.pending().unwrap().summary, hyprforge_ui::widgets::pending_label(1));
+            let _ = m.update(Message::Commit);
+            assert_eq!(m.wallpapers.entries[0].timeout, Some(45));
+            assert!(wallpaper_toml().exists());
+            assert_eq!(std::fs::read(portal_toml()).unwrap(), sharing_bytes, "Sharing's file is as it was");
+            assert!(m.drafts.contains_key(&(0, Field::AllowToken)), "its draft still waits");
+            assert!(m.has_pending(Tab::ScreenSharing) && m.has_pending(Tab::NightLight));
+            assert!(!m.portal_needs_restart);
+            assert!(!sunset_toml().exists(), "and Night light's is still its own");
         });
+    }
+
+    fn settings_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+        hyprforge_ecosystem::storage::load(path).expect("the file reads")
     }
 
     /// Removing row 1 makes row 2 become row 1, so a draft keyed to index
@@ -2883,6 +3643,567 @@ listener {
             assert!(prefs.network, "network's setting must survive untouched");
             assert!(prefs.bluetooth, "bluetooth's setting must survive untouched");
             assert!(!prefs.keep_awake, "keep_awake's setting must survive untouched");
+        });
+    }
+}
+
+/// Sharing and More sharing settings: what every row does, what they say, and
+/// what is never done without a press.
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+    use crate::modules::testing::outputs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn with_temp_config<T>(f: impl FnOnce(&mut DesktopModule) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut module, _) = DesktopModule::new();
+            module.tab = Tab::ScreenSharing;
+            f(&mut module)
+        })
+    }
+
+    fn simulator(element: Element<'_, Message>) -> iced_test::Simulator<'_, Message> {
+        iced_test::Simulator::with_size(iced::Settings::default(), iced::Size::new(900.0, 1400.0), element)
+    }
+
+    fn scale() -> FontScale {
+        FontScale::default()
+    }
+
+    fn sharing(m: &DesktopModule, names: bool) -> Element<'_, Message> {
+        m.sharing_page(scale(), names, Instant::now())
+    }
+
+    fn more(m: &DesktopModule, names: bool) -> Element<'_, Message> {
+        m.more_sharing_page(scale(), names, Instant::now())
+    }
+
+    fn says(element: Element<'_, Message>, text: &str) -> bool {
+        simulator(element).find(text).is_ok()
+    }
+
+    /// Whether any text on the page *contains* `needle`. `Simulator::find`
+    /// matches a whole line, which is right for "the page says X" and
+    /// useless for "the page never names Y": a line that says "Unit
+    /// xdg-desktop-portal-hyprland.service not found." is not the line
+    /// "xdg-desktop-portal".
+    fn mentions(element: Element<'_, Message>, needle: &str) -> bool {
+        use iced_test::selector::Candidate;
+        let mut sim = simulator(element);
+        sim.find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Text { content, .. } if content.contains(needle) => Some(()),
+            _ => None,
+        })
+        .is_ok()
+    }
+
+    fn pressing(element: Element<'_, Message>, text: &str) -> Vec<Message> {
+        let mut sim = simulator(element);
+        sim.click(text).unwrap_or_else(|_| panic!("a row or button saying {text:?}"));
+        sim.into_messages().collect()
+    }
+
+    fn settings_on_disk() -> portal::Settings {
+        hyprforge_ecosystem::storage::load(&portal_toml()).expect("screen-sharing.toml reads")
+    }
+
+    #[test]
+    fn sharing_has_the_link_to_more_sharing_settings_first_then_two_rows() {
+        with_temp_config(|m| {
+            let mut sim = simulator(sharing(m, false));
+            let y = |sim: &mut iced_test::Simulator<'_, Message>, label: &str| crate::modules::testing::row_y(sim, label);
+            let link = y(&mut sim, "More sharing settings");
+            let remember = y(&mut sim, "Apps remember what I chose to share");
+            let pointer = y(&mut sim, "Show the pointer in a shared screen");
+            assert!(link < remember && remember < pointer, "{link} {remember} {pointer}");
+            // A gap, and not a hairline, between the link and the rows.
+            let row = remember - link;
+            let rows = pointer - remember;
+            assert!(row > rows + 10.0, "the link stands a gap clear of the rows ({row} against {rows})");
+            // Nothing else is on the page: no caption, no restart, no import.
+            drop(sim);
+            for absent in ["Restart", "still using", "Frame rate", "xdg-desktop-portal", "Firefox", "Chrome", "Discord"] {
+                assert!(!mentions(sharing(m, false), absent), "{absent:?} is on the page");
+            }
+            assert_eq!(opens(&Message::OpenMore), Some(Page::MoreSharingSettings));
+            assert_eq!(pressing(sharing(m, false), "More sharing settings").len(), 1);
+        });
+    }
+
+    #[test]
+    fn every_sharing_row_waits_for_apply_and_apply_writes_them_together() {
+        with_temp_config(|m| {
+            for message in [
+                Message::PortalToggled(Field::AllowToken, true),
+                Message::PortalCursorMode(portal::CursorMode::Embedded),
+                Message::PortalChanged(Field::MaxFps, "60".into()),
+                Message::PortalChanged(Field::PickerBinary, "my-picker".into()),
+                Message::PortalToggled(Field::ForceShm, true),
+            ] {
+                let task = m.update(message);
+                assert_eq!(task.units(), 0, "a row changing does nothing but hold a draft");
+            }
+            assert!(!portal_toml().exists(), "nothing is on disk before Apply");
+            assert_eq!(m.portal, portal::Settings::default(), "and nothing is stored");
+            let waiting = m.pending().expect("the Apply bar has something to say");
+            assert!(waiting.summary.contains('5'), "{}", waiting.summary);
+
+            let _ = m.update(Message::Commit);
+            let written = settings_on_disk();
+            assert!(written.allow_token_by_default && written.force_shm);
+            assert_eq!(written.cursor_mode, portal::CursorMode::Embedded);
+            assert_eq!(written.max_fps, Some(60));
+            assert_eq!(written.custom_picker_binary, "my-picker");
+            assert!(m.pending().is_none(), "applied, so nothing waits");
+        });
+    }
+
+    #[test]
+    fn a_switch_pressed_twice_is_not_a_change() {
+        with_temp_config(|m| {
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
+            assert!(m.pending().is_some());
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, false));
+            assert!(m.pending().is_none(), "back to what is stored: nothing to apply");
+            let _ = m.update(Message::PortalChanged(Field::PickerBinary, "  ".into()));
+            assert!(m.pending().is_none(), "a space typed in an empty field is not a picker");
+        });
+    }
+
+    #[test]
+    fn discard_puts_every_sharing_row_back_and_leaves_another_pages_drafts_alone() {
+        with_temp_config(|m| {
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
+            let _ = m.update(Message::PortalChanged(Field::MaxFps, "30".into()));
+            let _ = m.update(Message::WallpaperChanged(0, Field::Timeout, "9".into()));
+            let discard = m.pending().and_then(|p| p.discard).expect("Sharing's changes can be taken back");
+            let _ = m.update(discard);
+            assert!(!m.has_pending(Tab::ScreenSharing));
+            assert!(!m.flag(Field::AllowToken), "the switch is back where it was");
+            assert_eq!(m.frame_rate(), FrameRate::new(None));
+            assert!(m.has_pending(Tab::Wallpaper), "the other page's draft is not Sharing's to drop");
+            assert!(!portal_toml().exists(), "and discarding writes nothing");
+        });
+    }
+
+    #[test]
+    fn the_pointer_choices_are_settings_own_words_and_store_the_portals_values() {
+        let table = [
+            (portal::CursorMode::Default, "When the app asks", 0),
+            (portal::CursorMode::Hidden, "Never", 1),
+            (portal::CursorMode::Embedded, "Always", 2),
+        ];
+        assert_eq!(Pointer::ALL.map(|p| p.to_string()), ["When the app asks", "Never", "Always"]);
+        with_temp_config(|m| {
+            // From Embedded round to Default last, so every choice differs
+            // from what is stored when it is made.
+            for (mode, words, int) in [table[1], table[2], table[0]] {
+                let _ = m.update(Message::PortalCursorMode(mode));
+                assert_eq!(m.pointer().to_string(), words);
+                let _ = m.update(Message::Commit);
+                assert_eq!(m.portal.cursor_mode.as_int(), int, "{words}");
+                assert_eq!(settings_on_disk().cursor_mode.as_int(), int, "{words} on disk");
+            }
+        });
+        // The library's own labels are untouched by this.
+        assert_eq!(portal::CursorMode::Embedded.label(), "Show the pointer");
+    }
+
+    #[test]
+    fn the_frame_rate_list_offers_30_60_the_default_and_no_limit_and_shows_any_other_value_as_itself() {
+        let names = |current: Option<i64>| -> Vec<String> {
+            FrameRate::choices(FrameRate::new(current)).iter().map(|r| r.to_string()).collect()
+        };
+        assert_eq!(names(None), ["Up to 30 a second", "Up to 60 a second", "Up to 120 a second", "No limit"]);
+        assert_eq!(
+            names(Some(75)),
+            ["Up to 30 a second", "Up to 60 a second", "Up to 75 a second", "Up to 120 a second", "No limit"],
+            "a value set by hand is listed as itself, in its place"
+        );
+        assert_eq!(names(Some(120)), names(None), "the default written out is not a second entry");
+        assert_eq!(FrameRate::new(Some(120)), FrameRate::new(None), "it is the same choice, so the row never offers to change it to itself");
+        with_temp_config(|m| {
+            m.portal.max_fps = Some(120);
+            let _ = m.update(Message::PortalChanged(Field::MaxFps, FrameRate::new(None).text()));
+            assert!(m.pending().is_none(), "choosing the default over a stored 120 is not a change");
+        });
+        assert_eq!(names(Some(0)), names(None), "no limit is already there");
+        with_temp_config(|m| {
+            m.portal.max_fps = Some(75);
+            assert_eq!(m.frame_rate().to_string(), "Up to 75 a second", "and it is what the row shows");
+            assert!(says(more(m, false), "Frame rate"));
+        });
+    }
+
+    #[test]
+    fn the_portals_default_frame_rate_and_no_limit_are_different_choices() {
+        assert_ne!(FrameRate(None), FrameRate(Some(0)));
+        assert_ne!(FrameRate(None).text(), FrameRate(Some(0)).text());
+        with_temp_config(|m| {
+            let _ = m.update(Message::PortalChanged(Field::MaxFps, FrameRate(Some(0)).text()));
+            let _ = m.update(Message::Commit);
+            assert_eq!(m.portal.max_fps, Some(0), "no limit is stored as 0");
+            let _ = m.update(Message::PortalChanged(Field::MaxFps, FrameRate(None).text()));
+            let _ = m.update(Message::Commit);
+            assert_eq!(m.portal.max_fps, None, "the default leaves the portal's own, and is not 0");
+            assert_eq!(FrameRate(Some(0)).to_string(), "No limit");
+            assert_eq!(FrameRate(None).to_string(), "Up to 120 a second");
+        });
+    }
+
+    #[test]
+    fn the_restart_row_appears_after_apply_and_says_what_restarting_costs_before_it_is_pressed() {
+        with_temp_config(|m| {
+            assert!(!says(sharing(m, false), "Screen sharing is still using the old settings"), "not before an Apply");
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::NeedsRestart)));
+            for page in [sharing(m, false), more(m, false)] {
+                let mut sim = simulator(page);
+                assert!(sim.find("Screen sharing is still using the old settings").is_ok());
+                assert!(sim.find("Restarting it ends a share that's running").is_ok(), "said before it is pressed");
+                assert!(sim.find("Restart").is_ok());
+            }
+            // Nothing began: applying is not restarting.
+            assert!(!m.portal_restarting);
+        });
+    }
+
+    #[test]
+    fn the_restart_row_stays_until_the_restart_is_done_whatever_else_is_applied() {
+        with_temp_config(|m| {
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::NeedsRestart)));
+            // Wallpaper applied a minute later; the user left and came back.
+            let _ = m.update(Message::Applied(Tab::Wallpaper, Ok(Applied::Live)));
+            let _ = m.update(Message::TabSelected(Tab::Wallpaper));
+            let _ = m.update(Message::TabSelected(Tab::ScreenSharing));
+            assert!(says(sharing(m, false), "Screen sharing is still using the old settings"));
+            // A save that could not tell whether the portal is running is owed one too.
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::DaemonNotRunning)));
+            assert!(!says(sharing(m, false), "Screen sharing is still using the old settings"), "nothing runs on old settings");
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::DaemonUnknown)));
+            assert!(says(sharing(m, false), "Screen sharing is still using the old settings"));
+        });
+    }
+
+    static ASKED_ONCE: AtomicUsize = AtomicUsize::new(0);
+    fn restarts_once() -> Result<(), String> {
+        ASKED_ONCE.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_runs_off_the_window_and_a_second_press_waits_for_it() {
+        with_temp_config(|m| {
+            m.set_restarter(restarts_once);
+            // No restart is owed: a stray message is not a press.
+            assert_eq!(m.update(Message::RestartPortal).units(), 0);
+            assert!(!m.portal_restarting);
+
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::NeedsRestart)));
+            assert_eq!(ASKED_ONCE.load(Ordering::SeqCst), 0, "applying asked for nothing");
+            let task = m.update(Message::RestartPortal);
+            assert!(task.units() > 0, "the restart is a task, not a call inside update");
+            assert!(m.portal_restarting);
+            assert_eq!(ASKED_ONCE.load(Ordering::SeqCst), 0, "update itself ran nothing: the window did not wait");
+            // While it runs the row says so, and pressing again does nothing.
+            assert!(says(sharing(m, false), "Restarting\u{2026}"));
+            assert_eq!(m.update(Message::RestartPortal).units(), 0, "a second press waits");
+            assert!(pressing_sends_nothing(sharing(m, false), "Restarting\u{2026}"));
+
+            // Run against the stand-in, which asks nothing of this machine.
+            let sent = outputs(task);
+            assert_eq!(ASKED_ONCE.load(Ordering::SeqCst), 1, "asked exactly once");
+            assert!(matches!(sent.as_slice(), [Message::PortalRestarted(Ok(()))]), "{sent:?}");
+            let _ = m.update(sent.into_iter().next().unwrap());
+            assert!(!m.portal_restarting && !m.portal_needs_restart, "done: the row goes");
+        });
+    }
+
+    fn pressing_sends_nothing(element: Element<'_, Message>, text: &str) -> bool {
+        let mut sim = simulator(element);
+        let _ = sim.click(text);
+        sim.into_messages().count() == 0
+    }
+
+    #[test]
+    fn a_failed_restart_says_couldnt_restart_screen_sharing_on_its_row() {
+        with_temp_config(|m| {
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::NeedsRestart)));
+            m.portal_restarting = true;
+            let reason = "Unit xdg-desktop-portal-hyprland.service not found.";
+            let _ = m.update(Message::PortalRestarted(Err(reason.into())));
+            assert!(!m.portal_restarting);
+            assert!(m.portal_needs_restart, "it is still owed");
+            assert!(says(sharing(m, false), "Couldn't restart screen sharing"));
+            assert!(!says(sharing(m, false), "Restarting it ends a share that's running"), "the hint is the failure");
+            for named in ["xdg-desktop-portal", "systemctl", "Unit", "not found"] {
+                assert!(!mentions(sharing(m, false), named), "{named:?} is said on the row");
+            }
+            assert!(says(sharing(m, true), "Unit xdg-desktop-portal-hyprland.service not found."), "the reason is on the config-names line");
+            // And it can be tried again.
+            assert!(matches!(pressing(sharing(m, false), "Restart").as_slice(), [Message::RestartPortal]));
+        });
+    }
+
+    static ASKED_NEVER: AtomicUsize = AtomicUsize::new(0);
+    fn restarts_never() -> Result<(), String> {
+        ASKED_NEVER.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_never_restarts_screen_sharing_by_itself() {
+        with_temp_config(|m| {
+            m.set_restarter(restarts_never);
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
+            let _ = m.update(Message::Commit);
+            for outcome in [Applied::NeedsRestart, Applied::DaemonUnknown, Applied::DaemonNotRunning] {
+                let after = m.update(Message::Applied(Tab::ScreenSharing, Ok(outcome)));
+                assert_eq!(after.units(), 0, "an apply that finished starts nothing");
+                assert!(!m.portal_restarting);
+            }
+            assert_eq!(ASKED_NEVER.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn an_unreadable_portal_file_leaves_one_row_and_apply_never_writes_over_it() {
+        crate::modules::with_temp_env(|_dir| {
+            let path = portal_toml();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let bytes = "max_fps = [this is not toml\n";
+            std::fs::write(&path, bytes).unwrap();
+            let (mut m, _) = DesktopModule::new();
+            assert!(m.unreadable_in(Tab::ScreenSharing));
+            m.tab = Tab::ScreenSharing;
+            assert!(says(sharing(&m, false), "Couldn't read your screen sharing settings"));
+            assert!(says(more(&m, false), "Couldn't read your screen sharing settings"));
+            for gone in ["Apps remember", "More sharing settings", "Frame rate", "Restart", "Import"] {
+                assert!(!mentions(sharing(&m, false), gone), "{gone:?} is drawn over a file that will not read");
+                assert!(!mentions(more(&m, false), gone), "{gone:?} is drawn over a file that will not read");
+            }
+            assert!(m.sharing_search_entries().is_empty() && m.more_sharing_search_entries().is_empty());
+            // Even a draft that got in cannot be applied over it.
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
+            let _ = m.update(Message::Commit);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes, "the file is as it was");
+            assert!(m.sharing_error.is_some(), "and the failure is not swallowed");
+        });
+    }
+
+    #[test]
+    fn a_value_the_page_cannot_use_is_said_on_its_own_row() {
+        with_temp_config(|m| {
+            m.portal.max_fps = Some(-5);
+            m.portal.custom_picker_binary = "/no/such/program".into();
+            let mut sim = simulator(more(m, false));
+            assert!(sim.find("Frame rate can't be negative").is_ok());
+            assert!(sim.find("There's no program at /no/such/program").is_ok());
+            // Each on its own row: the frame rate's problem is above the picker's row.
+            let frame = crate::modules::testing::row_y(&mut sim, "Frame rate");
+            let problem = crate::modules::testing::row_y(&mut sim, "Frame rate can't be negative");
+            let picker = crate::modules::testing::row_y(&mut sim, "Program that asks what to share");
+            assert!((problem - frame).abs() < 40.0 && problem < picker, "{frame} {problem} {picker}");
+            // And Sharing, which has neither row, says neither.
+            assert!(!says(sharing(m, false), "negative") && !says(sharing(m, false), "no program"));
+        });
+    }
+
+    #[test]
+    fn a_failed_save_is_one_plain_row_at_the_top_with_its_reason_only_on_the_config_line() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut m, _) = DesktopModule::new();
+            m.tab = Tab::ScreenSharing;
+            make_the_store_refuse_a_save();
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
+            let _ = m.update(Message::Commit);
+            for page in [sharing(&m, false), more(&m, false)] {
+                assert!(mentions(page, "Couldn't save your screen sharing settings"));
+            }
+            assert!(!mentions(sharing(&m, false), "screen-sharing.toml"), "the reason is not plain words");
+            assert!(!mentions(more(&m, false), "screen-sharing.toml"));
+            assert!(mentions(sharing(&m, true), "screen-sharing.toml"));
+            {
+                let mut sim = simulator(sharing(&m, false));
+                let failed = crate::modules::testing::row_y(&mut sim, "Couldn't save your screen sharing settings");
+                let link = crate::modules::testing::row_y(&mut sim, "More sharing settings");
+                assert!(failed < link, "at the page's top");
+            }
+            // Not in the old pages' banner either.
+            assert!(m.error.is_none());
+            // A try that works takes it away.
+            std::fs::write(portal_toml(), "").unwrap();
+            let _ = m.update(Message::Commit);
+            assert!(!says(sharing(&m, false), "Couldn't save your screen sharing settings"));
+        });
+    }
+
+    /// The file `screen-sharing.toml` now holds something that will not
+    /// parse, after the module loaded it: the library refuses to write over
+    /// it, which is a real failing save and no stand-in.
+    fn make_the_store_refuse_a_save() {
+        let path = portal_toml();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "max_fps = [broken\n").unwrap();
+    }
+
+    #[test]
+    fn a_save_that_fails_keeps_the_choices_waiting_and_the_store_as_it_was_and_apply_can_be_retried() {
+        crate::modules::with_temp_env(|_dir| {
+            let path = portal_toml();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "max_fps = 30\n").unwrap();
+            let (mut m, _) = DesktopModule::new();
+            m.tab = Tab::ScreenSharing;
+            let before = m.portal.clone();
+            assert_eq!(before.max_fps, Some(30));
+
+            make_the_store_refuse_a_save();
+            let broken = std::fs::read(&path).unwrap();
+            let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
+            let _ = m.update(Message::PortalCursorMode(portal::CursorMode::Embedded));
+            let _ = m.update(Message::PortalChanged(Field::MaxFps, "60".into()));
+            let failed = m.update(Message::Commit);
+
+            assert_eq!(failed.units(), 0, "nothing is handed to the portal's config");
+            assert_eq!(m.portal, before, "the stored value is what was stored");
+            assert_eq!(std::fs::read(&path).unwrap(), broken, "and the file is as it was");
+            assert_eq!(m.drafts.len(), 3, "the choices still wait");
+            assert_eq!(m.pending().unwrap().summary, hyprforge_ui::widgets::pending_label(3), "so does the bar");
+            assert!(m.flag(Field::AllowToken) && m.frame_rate().stored() == Some(60), "the rows show the choices");
+            assert!(m.sharing_error.is_some());
+            assert!(says(sharing(&m, false), "Couldn't save your screen sharing settings"));
+
+            // The cause fixed, the same Apply goes through.
+            std::fs::write(&path, "max_fps = 30\n").unwrap();
+            let retry = m.update(Message::Commit);
+            assert!(retry.units() > 0, "now it is handed on");
+            assert!(m.drafts.is_empty() && m.sharing_error.is_none());
+            let written = settings_on_disk();
+            assert!(written.allow_token_by_default);
+            assert_eq!(written.max_fps, Some(60));
+            assert_eq!(written.cursor_mode, portal::CursorMode::Embedded);
+        });
+    }
+
+    #[test]
+    fn a_wallpaper_save_that_fails_gives_the_same_back_what_was_taken() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut m, _) = DesktopModule::new();
+            m.tab = Tab::Wallpaper;
+            let _ = m.update(Message::WallpaperAdded);
+            let path = wallpaper_toml();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "entries = [broken\n").unwrap();
+            let _ = m.update(Message::WallpaperChanged(0, Field::Timeout, "45".into()));
+            let _ = m.update(Message::Commit);
+            assert_eq!(m.wallpapers.entries[0].timeout, None, "not stored: it was not written");
+            assert!(m.drafts.contains_key(&(0, Field::Timeout)), "still waiting");
+            assert!(m.error.is_some(), "and said, in the banner that page has");
+            std::fs::remove_file(&path).unwrap();
+            assert!(m.update(Message::Commit).units() > 0);
+            assert_eq!(m.wallpapers.entries[0].timeout, Some(45));
+            assert!(m.drafts.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_store_written_but_not_applied_says_couldnt_apply_not_couldnt_save() {
+        with_temp_config(|m| {
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Err("couldn't write xdph.conf".into())));
+            assert!(mentions(sharing(m, false), "Couldn't apply your screen sharing settings"));
+            assert!(!mentions(sharing(m, false), "Couldn't save"));
+            assert!(!mentions(sharing(m, false), "xdph.conf"), "the reason is the config line's");
+            assert!(mentions(sharing(m, true), "xdph.conf"));
+            assert!(m.error.is_none());
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::DaemonNotRunning)));
+            assert!(!mentions(sharing(m, false), "Couldn't apply"));
+        });
+    }
+
+    fn sleeps_past_the_bound() -> Result<(), String> {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        Ok(())
+    }
+
+    #[test]
+    fn a_restart_that_never_answers_ends_busy_and_says_it_could_not_restart() {
+        with_temp_config(|m| {
+            m.set_restarter(sleeps_past_the_bound);
+            m.set_restart_bound(std::time::Duration::from_millis(20));
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::NeedsRestart)));
+            let sent = outputs(m.update(Message::RestartPortal));
+            assert!(matches!(sent.as_slice(), [Message::PortalRestarted(Err(_))]), "{sent:?}");
+            let _ = m.update(sent.into_iter().next().unwrap());
+            assert!(!m.portal_restarting, "no longer busy");
+            assert!(m.portal_needs_restart, "still owed");
+            assert!(says(sharing(m, false), "Couldn't restart screen sharing"));
+            assert!(matches!(pressing(sharing(m, false), "Restart").as_slice(), [Message::RestartPortal]));
+        });
+    }
+
+    #[test]
+    fn sharing_names_no_portal_program_or_browser_unless_config_names_are_shown() {
+        with_temp_config(|m| {
+            let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::NeedsRestart)));
+            let _ = m.update(Message::PortalRestarted(Err("Unit xdg-desktop-portal-hyprland.service not found.".into())));
+            for named in ["xdg-desktop-portal", "xdph", "Firefox", "Chrome", "Discord", "systemctl", "screencopy"] {
+                assert!(!mentions(sharing(m, false), named), "Sharing names {named:?}");
+                assert!(!mentions(more(m, false), named), "More sharing settings names {named:?}");
+            }
+            assert!(mentions(sharing(m, true), "xdg-desktop-portal"), "with names shown the reason is there");
+            assert!(says(sharing(m, true), "screencopy:allow_token_by_default"));
+            assert!(says(sharing(m, true), "screencopy:custom_cursor_mode"));
+            assert!(says(more(m, true), "screencopy:max_fps"));
+            assert!(says(more(m, true), "screencopy:custom_picker_binary"));
+            assert!(says(more(m, true), "screencopy:force_shm"));
+        });
+    }
+
+    #[test]
+    fn a_sharing_setting_is_found_by_its_words_and_by_its_screencopy_key_while_names_are_shown() {
+        with_temp_config(|m| {
+            let labels: Vec<_> = m.sharing_search_entries().iter().map(|e| (e.label, e.key)).collect();
+            assert_eq!(
+                labels,
+                [
+                    ("Apps remember what I chose to share", "screencopy:allow_token_by_default"),
+                    ("Show the pointer in a shared screen", "screencopy:custom_cursor_mode"),
+                ]
+            );
+            let labels: Vec<_> = m.more_sharing_search_entries().iter().map(|e| (e.label, e.key)).collect();
+            assert_eq!(
+                labels,
+                [
+                    ("Frame rate", "screencopy:max_fps"),
+                    ("Program that asks what to share", "screencopy:custom_picker_binary"),
+                    ("Use the slower capture path", "screencopy:force_shm"),
+                ]
+            );
+            // Each brings its own row into view.
+            let every = m.sharing_search_entries().into_iter().chain(m.more_sharing_search_entries());
+            let rows: Vec<_> = every.map(|e| format!("{:?}", e.reveal)).collect();
+            assert_eq!(rows.len(), 5);
+            assert!(rows.iter().all(|r| r.starts_with("[Highlight(")), "{rows:?}");
+            let revealed = m.more_sharing_search_entries().into_iter().find(|e| e.key == "screencopy:max_fps").unwrap();
+            for message in revealed.reveal {
+                let _ = m.update(message);
+            }
+            assert!(m.is_outlined(Row::FrameRate) && !m.is_outlined(Row::Picker));
+        });
+    }
+
+    #[test]
+    fn the_old_import_offer_is_still_there_while_xdph_conf_exists() {
+        with_temp_config(|m| {
+            assert!(!says(sharing(m, false), "Import from this daemon's own config"), "nothing to read, nothing offered");
+            let path = DesktopModule::daemon_config_path(Tab::ScreenSharing);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "screencopy {\n    max_fps = 30\n}\n").unwrap();
+            assert!(says(sharing(m, false), "Import from this daemon's own config"));
+            assert!(!says(more(m, false), "Import from this daemon's own config"), "on Sharing only");
+            let _ = m.update(Message::AdoptOpen);
+            assert!(says(sharing(m, false), "Import what's ticked"));
         });
     }
 }

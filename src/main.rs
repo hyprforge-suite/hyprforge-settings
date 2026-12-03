@@ -83,6 +83,7 @@ const SCREEN_NAMES: &[&str] = &[
     "network",
     "saved-networks",
     "bluetooth",
+    "more-sharing-settings",
     "windows",
     "keybinds",
     "animations",
@@ -727,7 +728,6 @@ enum Screen {
     Appearance,
     Wallpaper,
     NightLight,
-    Sharing,
     Tray,
     AppShortcuts,
     Setup,
@@ -737,7 +737,7 @@ impl Screen {
     /// Every screen, for tests that walk them. Kept honest by an
     /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
     #[cfg(test)]
-    const ALL: [Screen; 20] = [
+    const ALL: [Screen; 19] = [
         Screen::Monitors,
         Screen::Input,
         Screen::DefaultApps,
@@ -754,7 +754,6 @@ impl Screen {
         Screen::Appearance,
         Screen::Wallpaper,
         Screen::NightLight,
-        Screen::Sharing,
         Screen::Tray,
         Screen::AppShortcuts,
         Screen::Setup,
@@ -774,9 +773,7 @@ impl Screen {
             Screen::AppShortcuts => Host::AppKeys,
             Screen::Setup => Host::Setup,
             Screen::Appearance | Screen::WindowsWorkspaces | Screen::Animations => Host::Appearance,
-            Screen::Wallpaper | Screen::NightLight | Screen::Idle | Screen::Sharing => {
-                Host::Desktop
-            }
+            Screen::Wallpaper | Screen::NightLight | Screen::Idle => Host::Desktop,
         }
     }
 
@@ -810,7 +807,6 @@ impl Screen {
             Screen::Wallpaper => Some(Tab::Wallpaper),
             Screen::NightLight => Some(Tab::NightLight),
             Screen::Idle => Some(Tab::Idle),
-            Screen::Sharing => Some(Tab::ScreenSharing),
             _ => None,
         }
     }
@@ -864,6 +860,11 @@ enum Composed {
     Bluetooth,
     /// A paired device: Disconnect or Connect, trust, Forget.
     BluetoothDevice,
+    /// The two everyday screen-sharing choices, and what restarting it costs.
+    Sharing,
+    /// The rest of screen sharing's settings: frame rate, the picker, the
+    /// slower capture path.
+    MoreSharingSettings,
 }
 
 impl Body {
@@ -882,6 +883,7 @@ impl Body {
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => Host::Power,
             Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => Host::Network,
             Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => Host::Bluetooth,
+            Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => Host::Desktop,
         }
     }
 }
@@ -895,7 +897,8 @@ fn body(page: Page) -> Body {
         Page::SavedNetworks => Body::Composed(Composed::SavedNetworks),
         Page::Bluetooth => Body::Composed(Composed::Bluetooth),
         Page::BluetoothDevice => Body::Composed(Composed::BluetoothDevice),
-        Page::Sharing => Body::Old(Screen::Sharing),
+        Page::Sharing => Body::Composed(Composed::Sharing),
+        Page::MoreSharingSettings => Body::Composed(Composed::MoreSharingSettings),
         Page::Displays => Body::Old(Screen::Monitors),
         Page::NightLight => Body::Old(Screen::NightLight),
         Page::KeyboardAndMouse => Body::Old(Screen::Input),
@@ -1463,7 +1466,14 @@ impl App {
                 self.default_apps.update(msg).map(Message::DefaultApps)
             }
             Message::Appearance(msg) => self.appearance.update(msg).map(Message::Appearance),
-            Message::Desktop(msg) => self.desktop.update(msg).map(Message::Desktop),
+            Message::Desktop(msg) => {
+                let opens = modules::desktop::opens(&msg);
+                let task = self.desktop.update(msg).map(Message::Desktop);
+                match opens {
+                    Some(page) => Task::batch([task, self.update(Message::Go(Place::Page(page)))]),
+                    None => task,
+                }
+            }
             Message::Session(msg) => self.session.update(msg).map(Message::Session),
             Message::System(msg) => self.system.update(msg).map(Message::System),
             Message::Setup(msg) => self.setup_message(msg),
@@ -1811,6 +1821,11 @@ impl App {
         // Through the modules' own `TabSelected`, which only sets the tab
         // and returns no task — the same message their tab rows sent
         // before the tabs became pages.
+        // Sharing's two pages are the shell's own, not an old screen's, but
+        // Import (which reads the tab it was told) is still Desktop's.
+        if matches!(self.place, Place::Page(Page::Sharing | Page::MoreSharingSettings)) {
+            let _ = self.desktop.update(modules::desktop::Message::TabSelected(modules::desktop::Tab::ScreenSharing));
+        }
         let Some(screen) = self.screen() else { return };
         if let Some(tab) = screen.appearance_tab() {
             let _ = self.appearance.update(modules::appearance::Message::TabSelected(tab));
@@ -1868,6 +1883,20 @@ impl App {
                 .into_iter()
                 .map(|e| e.map(Message::Bluetooth))
                 .map(tag(Page::Bluetooth)),
+        );
+        all.extend(
+            self.desktop
+                .sharing_search_entries()
+                .into_iter()
+                .map(|e| e.map(Message::Desktop))
+                .map(tag(Page::Sharing)),
+        );
+        all.extend(
+            self.desktop
+                .more_sharing_search_entries()
+                .into_iter()
+                .map(|e| e.map(Message::Desktop))
+                .map(tag(Page::MoreSharingSettings)),
         );
         all.extend(
             self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Page::Advanced)),
@@ -2011,6 +2040,9 @@ impl App {
         let from_module: Option<dialog::Opened<'_>> = match body(page) {
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => None,
             Body::Composed(Composed::NetworkDetails | Composed::SavedNetworks) => None,
+            // Sharing has nothing typed into a dialog: the picker's name is
+            // one short value that is the row's whole setting, typed in the row.
+            Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => None,
             Body::Composed(Composed::Network) => self
                 .network
                 .dialog(scale, self.prefs.show_config_names)
@@ -2270,6 +2302,10 @@ impl App {
             Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => {
                 return self.bluetooth.pending().is_some();
             }
+            // Sharing's own drafts, by field: Desktop holds the Wallpaper and
+            // Night light drafts in the same map, and they are not these.
+            Body::Composed(Composed::Sharing) => return self.desktop.sharing_pending(false),
+            Body::Composed(Composed::MoreSharingSettings) => return self.desktop.sharing_pending(true),
         };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
@@ -2308,6 +2344,13 @@ impl App {
             Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => return false,
             // BlueZ is asked, not read from a file.
             Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => return false,
+            // The file Sharing reads is `screen-sharing.toml`: when it will
+            // not parse, the page says so and the group page and Home say so
+            // too. Left to the generic arm below this was `false` for every
+            // composed page, and Sharing went quiet about it.
+            Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => {
+                return self.desktop.unreadable_in(modules::desktop::Tab::ScreenSharing);
+            }
         };
         if let Some(tab) = screen.desktop_tab() {
             return self.desktop.unreadable_in(tab);
@@ -2450,6 +2493,20 @@ impl App {
             }
             Body::Composed(Composed::BluetoothDevice) => {
                 return self.bluetooth.device_page(scale, self.prefs.show_config_names).map(Message::Bluetooth);
+            }
+            // The module draws the rows, the link to the rest at the top, and
+            // the gaps between them.
+            Body::Composed(Composed::Sharing) => {
+                return self
+                    .desktop
+                    .sharing_page(scale, self.prefs.show_config_names, std::time::Instant::now())
+                    .map(Message::Desktop);
+            }
+            Body::Composed(Composed::MoreSharingSettings) => {
+                return self
+                    .desktop
+                    .more_sharing_page(scale, self.prefs.show_config_names, std::time::Instant::now())
+                    .map(Message::Desktop);
             }
             Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
         };
@@ -2969,13 +3026,13 @@ mod cli_tests {
                 | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
                 | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
                 | Screen::Gestures | Screen::Permissions | Screen::System | Screen::Appearance
-                | Screen::Wallpaper | Screen::NightLight | Screen::Sharing | Screen::Tray
+                | Screen::Wallpaper | Screen::NightLight | Screen::Tray
                 | Screen::AppShortcuts | Screen::Setup => {}
             }
             let times = drawn.iter().filter(|d| **d == screen).count();
             assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
         }
-        assert_eq!(Screen::ALL.len(), 20);
+        assert_eq!(Screen::ALL.len(), 19);
     }
 
     /// Every old screen can be reached from the sidebar in two clicks: a
@@ -5434,6 +5491,221 @@ mod bluetooth_page_tests {
 }
 
 #[cfg(test)]
+mod sharing_page_tests {
+    use super::*;
+    use crate::modules::desktop::{Field, Message as DesktopMessage, Row as SharingRow, SharingFixture};
+    use crate::states::{PageState, COULDNT_READ};
+
+    fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            f(&mut app)
+        })
+    }
+
+    fn desktop(message: DesktopMessage) -> Message {
+        Message::Desktop(message)
+    }
+
+    #[test]
+    fn the_two_sharing_pages_are_the_shells_own_over_the_desktop_module() {
+        app_in(|app| {
+            assert_eq!(body(Page::Sharing), Body::Composed(Composed::Sharing));
+            assert_eq!(body(Page::MoreSharingSettings), Body::Composed(Composed::MoreSharingSettings));
+            // Opening Sharing points Desktop at its screen sharing tab, whatever it showed last: Import reads it.
+            let _ = app.update(Message::Go(Place::Page(Page::MoreSleepSettings)));
+            assert_eq!(app.desktop.current_tab(), modules::desktop::Tab::Idle);
+            for page in [Page::Sharing, Page::MoreSharingSettings] {
+                let _ = app.update(Message::Go(Place::Page(page)));
+                assert_eq!(app.host(), Some(Host::Desktop));
+                assert_eq!(app.desktop.current_tab(), modules::desktop::Tab::ScreenSharing, "{page:?}");
+                assert!(app.header_actions(FontScale::default()).is_none(), "no module button over a composed page");
+                assert!(app.screen().is_none());
+                app.prefs.show_config_names = true;
+                assert_eq!(app.program_line(), None);
+                let _ = app.settings_view();
+            }
+        });
+    }
+
+    #[test]
+    fn the_link_opens_more_sharing_settings_and_back_returns_to_sharing() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Sharing)));
+            let _ = app.update(desktop(DesktopMessage::OpenMore));
+            assert_eq!(app.place, Place::Page(Page::MoreSharingSettings));
+            assert_eq!(app.place_title_of(app.place), "More sharing settings");
+            assert_eq!(
+                Place::Page(Page::MoreSharingSettings).crumbs(),
+                vec![Place::Group(Group::Connections), Place::Page(Page::Sharing)]
+            );
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Page(Page::Sharing));
+            // The link is drawn by the page, at its top: not a second one at its foot.
+            let foot: Vec<Page> = app.foot_links(Page::Sharing).into_iter().map(|(p, _)| p).collect();
+            assert_eq!(foot, [Page::MoreSharingSettings], "the shell still knows the child; the page draws the link itself");
+            let _ = app.update(Message::SearchChanged("more sharing".into()));
+            assert!(app.results().pages.contains(&Page::MoreSharingSettings), "and the search finds it");
+        });
+    }
+
+    #[test]
+    fn the_sharing_dot_is_for_sharing_drafts_only_and_never_a_wallpaper_draft() {
+        app_in(|app| {
+            // A Wallpaper draft is Desktop's too, in the same map.
+            let _ = app.update(desktop(DesktopMessage::WallpaperChanged(0, Field::Timeout, "7".into())));
+            assert!(app.has_pending(Page::Wallpaper));
+            assert!(!app.has_pending(Page::Sharing) && !app.has_pending(Page::MoreSharingSettings));
+            assert!(!app.waiting_groups().contains(&Group::Connections), "no dot on Connections for it");
+
+            // One on Sharing: its row and the group light, More sharing settings does not.
+            let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
+            assert!(app.has_pending(Page::Sharing) && !app.has_pending(Page::MoreSharingSettings));
+            assert!(app.waiting_groups().contains(&Group::Connections));
+
+            // One on More sharing settings: its own, and Sharing's link row to it.
+            let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, false)));
+            assert!(!app.has_pending(Page::Sharing));
+            let _ = app.update(desktop(DesktopMessage::PortalChanged(Field::MaxFps, "30".into())));
+            assert!(app.has_pending(Page::MoreSharingSettings) && !app.has_pending(Page::Sharing));
+            assert!(crate::states::waiting_under(&app.facts(), Page::Sharing), "the parent's row carries the dot to it");
+            assert!(app.waiting_groups().contains(&Group::Connections));
+        });
+    }
+
+    #[test]
+    fn one_apply_bar_serves_both_sharing_pages_and_can_take_the_changes_back() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Sharing)));
+            assert!(app.pending().is_none());
+            let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
+            let _ = app.update(desktop(DesktopMessage::PortalChanged(Field::MaxFps, "30".into())));
+            let on_sharing = app.pending().expect("the bar");
+            let _ = app.update(Message::Go(Place::Page(Page::MoreSharingSettings)));
+            let on_more = app.pending().expect("the same bar");
+            assert_eq!(on_sharing.summary, on_more.summary, "two changes, counted together, on either page");
+            assert!(matches!(on_more.apply, Message::Desktop(DesktopMessage::Commit)));
+            assert!(matches!(on_more.discard, Some(Message::Desktop(DesktopMessage::DiscardSharing))));
+            // Leaving the page keeps the draft.
+            let _ = app.update(Message::Go(Place::Page(Page::Network)));
+            assert!(app.has_pending(Page::Sharing) && app.has_pending(Page::MoreSharingSettings));
+        });
+    }
+
+    /// The bar, the dot and Apply agree on each Desktop-hosted page: they
+    /// speak for that page's own changes and no other's.
+    #[test]
+    fn each_desktop_page_bar_counts_and_dots_only_its_own_changes() {
+        use hyprforge_ui::widgets::pending_label;
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Wallpaper)));
+            let _ = app.update(desktop(DesktopMessage::WallpaperChanged(0, Field::Timeout, "7".into())));
+            let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
+            let _ = app.update(desktop(DesktopMessage::PortalChanged(Field::MaxFps, "30".into())));
+            for (page, own) in [
+                (Page::Wallpaper, 1),
+                (Page::Sharing, 2),
+                (Page::MoreSharingSettings, 2),
+                (Page::NightLight, 0),
+                (Page::MoreSleepSettings, 0),
+            ] {
+                let _ = app.update(Message::Go(Place::Page(page)));
+                match app.pending() {
+                    Some(bar) => assert_eq!(bar.summary, pending_label(own), "{page:?}"),
+                    None => assert_eq!(own, 0, "{page:?} has no bar but waits on {own}"),
+                }
+                // The dot agrees with the bar for the pages that have a row of their own.
+                if page != Page::MoreSharingSettings && page != Page::Sharing {
+                    assert_eq!(app.has_pending(page), own > 0, "{page:?}");
+                }
+            }
+            assert!(app.has_pending(Page::Sharing) && app.has_pending(Page::MoreSharingSettings));
+        });
+    }
+
+    #[test]
+    fn sharing_still_says_couldnt_read_your_settings_once_it_is_composed() {
+        crate::modules::with_temp_env(|_dir| {
+            let path = hyprforge_core::paths::hyprforge_config_dir().join("screen-sharing.toml");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "max_fps = [not toml\n").unwrap();
+            let (app, _) = App::new();
+            // Both pages: a composed body used to be `false` for every page.
+            assert!(app.page_unreadable(Page::Sharing) && app.page_unreadable(Page::MoreSharingSettings));
+            assert!(!app.page_unreadable(Page::Wallpaper), "and only the pages that file is behind");
+            let facts = app.facts();
+            assert!(facts.unreadable.contains(&Page::Sharing));
+            let rows = states::group_rows(&facts, &[Page::Network, Page::Sharing]);
+            let sharing = rows.iter().find(|r| r.opens == Page::Sharing).unwrap();
+            assert_eq!(
+                sharing.state,
+                Some(PageState { text: COULDNT_READ.into(), tone: Tone::Warning }),
+                "the group page, word for word"
+            );
+        });
+    }
+
+    #[test]
+    fn a_sharing_setting_is_found_by_its_words_and_opens_outlined() {
+        app_in(|app| {
+            // By its words, and by its title.
+            let _ = app.update(Message::SearchChanged("frame rate".into()));
+            let found = app.results();
+            assert!(found.pages.contains(&Page::MoreSharingSettings));
+            let (page, entry) =
+                found.settings.iter().find(|(_, e)| e.label == "Frame rate").cloned().expect("the row itself is found");
+            assert_eq!(page, Page::MoreSharingSettings);
+            // By its screencopy key: as the setting while names are hidden, as a key while shown.
+            let _ = app.update(Message::SearchChanged("max_fps".into()));
+            assert!(app.results().settings.iter().any(|(_, e)| e.label == "Frame rate"));
+            app.prefs.show_config_names = true;
+            let _ = app.update(Message::SearchChanged("screencopy:custom_cursor_mode".into()));
+            let results = app.results();
+            assert!(
+                results.settings.iter().chain(results.keys.iter()).any(|(p, e)| *p == Page::Sharing && e.label == "Show the pointer in a shared screen"),
+                "found by its key"
+            );
+            let _ = app.update(Message::Reveal(page, entry.reveal));
+            assert_eq!(app.place, Place::Page(Page::MoreSharingSettings));
+            assert!(app.desktop.is_outlined(SharingRow::FrameRate));
+            assert!(!app.desktop.is_outlined(SharingRow::Picker));
+        });
+    }
+
+    #[test]
+    fn the_old_sharing_page_names_all_open_sharing() {
+        for name in ["screen-sharing", "screensharing", "sharing"] {
+            assert_eq!(place_from_cli(name), Some(Place::Page(Page::Sharing)), "--screen {name}");
+            assert!(screen_name_is_known(name));
+        }
+        assert_eq!(place_from_cli("more-sharing-settings"), Some(Place::Page(Page::MoreSharingSettings)));
+        assert!(SCREEN_NAMES.contains(&"more-sharing-settings"), "and the help lists the new one");
+    }
+
+    #[test]
+    fn every_sharing_picture_draws_without_naming_a_program_it_was_not_asked_to() {
+        app_in(|app| {
+            for state in [
+                SharingFixture::Plain,
+                SharingFixture::Draft,
+                SharingFixture::MoreDraft,
+                SharingFixture::AfterApply,
+                SharingFixture::RestartFailed,
+                SharingFixture::SaveFailed,
+                SharingFixture::ApplyFailed,
+                SharingFixture::Unreadable,
+            ] {
+                for page in [Page::Sharing, Page::MoreSharingSettings] {
+                    app.place = Place::Page(page);
+                    app.desktop.render_fixture_sharing(state);
+                    let _ = app.settings_view();
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 mod revert_tests {
     use super::*;
 
@@ -5675,6 +5947,39 @@ mod render {
                 }
             }
             app.prefs.sidebar_collapsed = false;
+            // Sharing and More sharing settings in every state their pictures
+            // cover — and the two that say more with config names shown.
+            {
+                use crate::modules::desktop::SharingFixture;
+                let pictures = [
+                    ("page-sharing", Page::Sharing, SharingFixture::Plain),
+                    ("page-sharing-draft", Page::Sharing, SharingFixture::Draft),
+                    ("page-sharing-after-apply", Page::Sharing, SharingFixture::AfterApply),
+                    ("page-sharing-restart-failed", Page::Sharing, SharingFixture::RestartFailed),
+                    ("page-sharing-save-failed", Page::Sharing, SharingFixture::SaveFailed),
+                    ("page-sharing-apply-failed", Page::Sharing, SharingFixture::ApplyFailed),
+                    ("page-sharing-unreadable", Page::Sharing, SharingFixture::Unreadable),
+                    ("page-more-sharing-settings", Page::MoreSharingSettings, SharingFixture::Plain),
+                    ("page-more-sharing-settings-draft", Page::MoreSharingSettings, SharingFixture::MoreDraft),
+                    ("page-more-sharing-settings-unreadable", Page::MoreSharingSettings, SharingFixture::Unreadable),
+                ];
+                for names in [false, true] {
+                    app.prefs.show_config_names = names;
+                    for (name, page, state) in pictures {
+                        if names && !matches!(name, "page-sharing-restart-failed" | "page-more-sharing-settings") {
+                            continue;
+                        }
+                        app.place = Place::Page(page);
+                        app.open_tabs();
+                        app.desktop.render_fixture_sharing(state);
+                        let name = if names { format!("{name}-names") } else { name.to_string() };
+                        draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
+                        draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                    }
+                }
+                app.prefs.show_config_names = false;
+                app.desktop.render_fixture_sharing(SharingFixture::Plain);
+            }
             // The Network page in the other states its pictures cover: the
             // radio off, a switch on the computer turning it off, NetworkManager
             // not running, and a desktop on a cable.

@@ -118,6 +118,7 @@ pub enum Page {
     /// ([`Page::has_subject`]).
     BluetoothDevice,
     Sharing,
+    MoreSharingSettings,
     Displays,
     NightLight,
     KeyboardAndMouse,
@@ -157,6 +158,7 @@ impl Page {
         Page::Bluetooth,
         Page::BluetoothDevice,
         Page::Sharing,
+        Page::MoreSharingSettings,
         Page::Displays,
         Page::NightLight,
         Page::KeyboardAndMouse,
@@ -189,6 +191,7 @@ impl Page {
             Page::Bluetooth => "Bluetooth",
             Page::BluetoothDevice => "Bluetooth device",
             Page::Sharing => "Sharing",
+            Page::MoreSharingSettings => "More sharing settings",
             Page::Displays => "Displays",
             Page::NightLight => "Night light",
             Page::KeyboardAndMouse => "Keyboard and mouse",
@@ -218,6 +221,7 @@ impl Page {
             Page::Network | Page::Bluetooth | Page::Sharing => Parent::Group(Group::Connections),
             Page::Displays | Page::KeyboardAndMouse => Parent::Group(Group::Devices),
             Page::NetworkDetails | Page::SavedNetworks => Parent::Page(Page::Network),
+            Page::MoreSharingSettings => Parent::Page(Page::Sharing),
             Page::BluetoothDevice => Parent::Page(Page::Bluetooth),
             Page::NightLight => Parent::Page(Page::Displays),
             Page::MoreSleepSettings => Parent::Page(Page::SleepAndHibernate),
@@ -279,6 +283,7 @@ impl Page {
             // Never found: it has no name until a device is chosen.
             Page::BluetoothDevice => &[],
             Page::Sharing => &["screen-sharing", "screensharing", "screen sharing", "screencast"],
+            Page::MoreSharingSettings => &["more-sharing-settings", "frame rate", "picker", "screen share black"],
             Page::Displays => &["monitors", "monitor", "screens", "resolution", "scaling", "refresh rate"],
             Page::NightLight => &["nightlight", "night-light", "blue light", "warmer"],
             Page::KeyboardAndMouse => &[
@@ -318,7 +323,7 @@ impl Page {
         match self {
             Page::Network | Page::NetworkDetails | Page::SavedNetworks => Sign::Page(PageMark::Network),
             Page::Bluetooth | Page::BluetoothDevice => Sign::Page(PageMark::Bluetooth),
-            Page::Sharing => Sign::Page(PageMark::ScreenSharing),
+            Page::Sharing | Page::MoreSharingSettings => Sign::Page(PageMark::ScreenSharing),
             Page::Displays => Sign::Page(PageMark::Display),
             Page::NightLight => Sign::Page(PageMark::NightLight),
             Page::KeyboardAndMouse | Page::TouchpadGestures => Sign::Page(PageMark::Keyboard),
@@ -440,6 +445,7 @@ pub fn place_from_cli(name: &str) -> Option<Place> {
         "saved-networks" => Page::SavedNetworks,
         "bluetooth" | "bt" => Page::Bluetooth,
         "screen-sharing" | "screensharing" | "sharing" => Page::Sharing,
+        "more-sharing-settings" => Page::MoreSharingSettings,
         "displays" | "monitors" => Page::Displays,
         "night-light" | "nightlight" => Page::NightLight,
         "keyboard-mouse" | "input" | "keyboard" | "mouse" => Page::KeyboardAndMouse,
@@ -507,8 +513,8 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_seven_pages_and_each_is_listed_once() {
-        assert_eq!(Page::ALL.len(), 27);
+    fn there_are_twenty_eight_pages_and_each_is_listed_once() {
+        assert_eq!(Page::ALL.len(), 28);
         for (i, page) in Page::ALL.iter().enumerate() {
             assert!(!Page::ALL[i + 1..].contains(page), "{page:?} is listed twice");
         }
@@ -616,6 +622,7 @@ mod tests {
             (&["saved-networks"], Page::SavedNetworks),
             (&["bluetooth", "bt"], Page::Bluetooth),
             (&["screen-sharing", "screensharing", "sharing"], Page::Sharing),
+            (&["more-sharing-settings"], Page::MoreSharingSettings),
             (&["displays", "monitors"], Page::Displays),
             (&["night-light", "nightlight"], Page::NightLight),
             (&["keyboard-mouse", "input", "keyboard", "mouse"], Page::KeyboardAndMouse),
@@ -664,7 +671,7 @@ mod tests {
     fn every_alias_a_page_can_be_launched_by_also_finds_it_in_search() {
         let mut names: Vec<&str> = vec![
             "network", "wifi", "wi-fi", "saved-networks", "bluetooth", "bt", "screen-sharing", "screensharing", "sharing",
-            "displays", "monitors", "night-light", "nightlight", "keyboard-mouse", "input", "keyboard",
+            "more-sharing-settings", "displays", "monitors", "night-light", "nightlight", "keyboard-mouse", "input", "keyboard",
             "mouse", "gestures", "power", "battery", "idle", "keep-awake", "idle-lock", "sleep",
             "appearance", "theme", "animations", "wallpaper", "desktop", "windows", "workspaces",
             "windows-workspaces", "window-rules", "windowrules", "rules", "keybinds", "shortcuts",
@@ -705,6 +712,24 @@ mod tests {
     fn an_unknown_name_is_refused_rather_than_falling_back() {
         assert_eq!(place_from_cli("bogus"), None);
         assert_eq!(place_from_cli(""), None);
+    }
+
+    /// Every name Sharing answered to still opens it; the rest of its
+    /// settings are a page of their own with a name of their own, and a
+    /// title the search finds by what is on it.
+    #[test]
+    fn every_old_screen_sharing_name_still_opens_sharing_and_more_sharing_settings_has_its_own() {
+        for name in ["screen-sharing", "screensharing", "sharing", "Screen_Sharing"] {
+            assert_eq!(place_from_cli(name), Some(Place::Page(Page::Sharing)), "--screen {name}");
+        }
+        assert_eq!(place_from_cli("more-sharing-settings"), Some(Place::Page(Page::MoreSharingSettings)));
+        assert_eq!(Page::MoreSharingSettings.parent(), Parent::Page(Page::Sharing));
+        assert_eq!(Place::Page(Page::MoreSharingSettings).up(), Some(Place::Page(Page::Sharing)));
+        assert_eq!(Page::Sharing.children(), vec![Page::MoreSharingSettings]);
+        for word in ["frame rate", "picker", "screen share black"] {
+            assert_eq!(find(word, Page::ALL).first(), Some(&Page::MoreSharingSettings), "{word}");
+        }
+        assert!(!Page::MoreSharingSettings.has_subject(), "it is an ordinary sub-page");
     }
 
     /// A page about one network is reached from that network's row. It has

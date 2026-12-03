@@ -67,8 +67,13 @@ Every sizing is a ratio of the Theme at 100% scale (`hyprforge-ui`'s
   Keybinds as a table and its editor; Windows & workspaces' Writes block;
   Network, Power & battery and Bluetooth as hero cards and striped groups,
   Tray and Window rules as striped groups; Idle & lock, Wallpaper, Night light, Screen sharing and
-  Session with their lists as entry blocks (a title, a switch where the entry
-  can be off, a quiet Remove, its fields as striped rows); Default apps,
+  Session's Startup, Environment variables and Privacy lists as entry blocks (a
+  title, a switch where the entry can be off, a quiet Remove, its fields as
+  striped rows); Touchpad gestures as one switch for the everyday three-finger
+  swipe and a row for each other gesture (what you do, what it does, a chevron)
+  that opens a dialog to change or remove it, with Add a gesture last — all of it
+  waiting in a draft for the bar's Apply, which writes only the gestures and
+  follows with an Undo; Default apps,
   Appearance and Animations as striped rows. Every on/off is a switch. The
   only checkboxes left are the import reviews' "include this", which is what
   a checkbox is for. A few forms — the Window rules editor, Displays'

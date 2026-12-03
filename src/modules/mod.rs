@@ -5,6 +5,7 @@ pub mod catalog_screen;
 pub mod default_apps;
 pub mod desktop;
 pub mod displays;
+pub mod gesture_form;
 pub mod input;
 pub mod kb_layouts;
 pub mod keycapture;

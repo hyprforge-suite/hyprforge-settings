@@ -37,12 +37,7 @@
 // calls `expire` — never a standing subscription, which would tick for as long
 // as the page lived. Keyboard and mouse (`catalog_screen.rs`) is the first
 // page to do so.
-//
-// The pages that use the rest of this arrive one pass at a time
-// (`settings-staged.md` step 4 onward); the two counting helpers below say
-// which are still waiting for theirs.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// How long Undo is offered after an Apply. Long enough to read the bar and
@@ -242,28 +237,10 @@ impl<T: Clone + PartialEq> Staged<T> {
     }
 }
 
-/// How many keys differ between two maps: present in one and not the other,
-/// or present in both with different values. What the bar counts for a page
-/// whose settings are a map.
-#[allow(dead_code)] // the map-shaped pages count with it as each stages (`settings-staged.md` steps 6–8)
-pub fn changed_keys<K: Ord, V: PartialEq>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> usize {
-    let differing = a.iter().filter(|(key, value)| b.get(*key).is_none_or(|other| other != *value)).count();
-    let only_in_b = b.keys().filter(|key| !a.contains_key(*key)).count();
-    differing + only_in_b
-}
-
-/// How many entries differ between two lists: those that differ at the same
-/// position, plus the difference in length (an entry added or removed at the
-/// end is one change, not however many sit after a removal in the middle).
-#[allow(dead_code)] // the list-shaped pages count with it as each stages (`settings-staged.md` steps 10–12)
-pub fn changed_entries<T: PartialEq>(a: &[T], b: &[T]) -> usize {
-    let at_same_place = a.iter().zip(b).filter(|(x, y)| x != y).count();
-    at_same_place + a.len().abs_diff(b.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// Copies what `draft` changed from `old` into `new`, for a map.
     fn replay(old: &BTreeMap<&'static str, i32>, draft: &BTreeMap<&'static str, i32>, new: &mut BTreeMap<&'static str, i32>) {
@@ -501,20 +478,6 @@ mod tests {
         assert_eq!(offer.refused, Some("the new picture would stay on DP-2 until you log in again"));
         assert!(page.take_undo().is_none(), "no button, and pressing nothing changes nothing");
         assert_eq!((page.draft(), page.applied()), (&2, &2));
-    }
-
-    #[test]
-    fn the_count_is_per_key_for_maps_and_per_entry_for_lists() {
-        let a: BTreeMap<&str, i32> = [("x", 1), ("y", 2), ("z", 3)].into();
-        let b: BTreeMap<&str, i32> = [("x", 1), ("y", 9), ("w", 4)].into();
-        // y changed, z went, w arrived.
-        assert_eq!(changed_keys(&a, &b), 3);
-        assert_eq!(changed_keys(&a, &a), 0);
-
-        assert_eq!(changed_entries(&[1, 2, 3], &[1, 5, 3]), 1);
-        assert_eq!(changed_entries(&[1, 2, 3], &[1, 2, 3, 4, 5]), 2, "two added");
-        assert_eq!(changed_entries(&[1, 2, 3], &[1, 2]), 1, "one removed");
-        assert_eq!(changed_entries::<i32>(&[], &[]), 0);
     }
 
     #[test]

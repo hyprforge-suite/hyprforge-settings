@@ -512,7 +512,13 @@ impl InputModule {
     ///
     /// No filter, no import button, no caption: whatever else there is lives
     /// on More keyboard and mouse settings.
-    pub(crate) fn keyboard_and_mouse_page(&self, scale: FontScale, gestures: usize, now: Instant) -> Element<'_, Message> {
+    pub(crate) fn keyboard_and_mouse_page(
+        &self,
+        scale: FontScale,
+        gestures: usize,
+        gestures_waiting: bool,
+        now: Instant,
+    ) -> Element<'_, Message> {
         if let Some(unreadable) = self.unreadable_row(scale) {
             return stacked_lists(vec![unreadable], scale);
         }
@@ -523,7 +529,10 @@ impl InputModule {
         // A touchpad that is known not to be there has no gestures to set.
         // Not known is not absent: the link stays.
         if !placement::known_to_have_no_touchpad(&self.plugged) {
-            let mut link = LinkRow::new(Page::TouchpadGestures.title(), Message::Open(Page::TouchpadGestures), scale);
+            // The dot while a gesture waits for Apply: its draft is the gestures
+            // page's own, and this link is the way to it.
+            let mut link = LinkRow::new(Page::TouchpadGestures.title(), Message::Open(Page::TouchpadGestures), scale)
+                .waiting(gestures_waiting);
             if gestures > 0 {
                 link = link.value(plural(gestures as u64, "gesture"));
             }
@@ -1716,7 +1725,54 @@ mod tests {
     }
 
     fn first(m: &InputModule, gestures: usize) -> Element<'_, Message> {
-        m.keyboard_and_mouse_page(FontScale::default(), gestures, Instant::now())
+        m.keyboard_and_mouse_page(FontScale::default(), gestures, false, Instant::now())
+    }
+
+    /// What `element` draws, at 100% in a window `w` by `h`: the pixels, for a
+    /// test that asks whether two pages look different.
+    fn pixels_of(element: Element<'_, Message>, w: f32, h: f32) -> Vec<u8> {
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        hyprforge_ui::density::init(hyprforge_ui::density::Density::Comfortable);
+        let size = iced::Size::new(w, h);
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let mut ui = UserInterface::build(element, size, Cache::default(), &mut renderer);
+        let cursor = iced::mouse::Cursor::Unavailable;
+        let _ = ui.update(
+            &[iced::Event::Window(iced::window::Event::RedrawRequested(std::time::Instant::now()))],
+            cursor,
+            &mut renderer,
+            &mut iced_runtime::core::clipboard::Null,
+            &mut Vec::new(),
+        );
+        ui.draw(&mut renderer, &iced::Theme::Dark, &iced_runtime::core::renderer::Style { text_color: iced::Color::WHITE }, cursor);
+        let iced::Renderer::Secondary(mut skia) = renderer else { unreachable!() };
+        let (pw, ph) = (w as u32, h as u32);
+        let mut pixmap = tiny_skia::Pixmap::new(pw, ph).unwrap();
+        let mut mask = tiny_skia::Mask::new(pw, ph).unwrap();
+        skia.draw(
+            &mut pixmap.as_mut(),
+            &mut mask,
+            &iced_tiny_skia::graphics::Viewport::with_physical_size(iced::Size::new(pw, ph), 1.0),
+            &[iced::Rectangle::with_size(size)],
+            iced::Color::BLACK,
+        );
+        drop(ui);
+        pixmap.data().to_vec()
+    }
+
+    /// The link to Touchpad gestures wears the warning dot while a gesture
+    /// waits for Apply: the page it leads to has a draft of its own, and this
+    /// link is the way there from the pages above it.
+    #[test]
+    fn the_link_to_touchpad_gestures_wears_the_dot_while_a_gesture_waits_and_only_then() {
+        with_temp_config(|m| {
+            plugged(m, true, false, false);
+            let calm = pixels_of(m.keyboard_and_mouse_page(FontScale::default(), 2, false, Instant::now()), 700.0, 700.0);
+            let again = pixels_of(m.keyboard_and_mouse_page(FontScale::default(), 2, false, Instant::now()), 700.0, 700.0);
+            let waiting = pixels_of(m.keyboard_and_mouse_page(FontScale::default(), 2, true, Instant::now()), 700.0, 700.0);
+            assert!(calm == again, "drawing is steady, so a difference is the dot");
+            assert!(calm != waiting, "the dot is drawn");
+        });
     }
 
     fn more(m: &InputModule) -> Element<'_, Message> {

@@ -80,7 +80,9 @@ pub(crate) struct Opened<'a> {
 pub(crate) fn reveal_after(message: &Message) -> Option<Message> {
     use crate::modules::bluetooth::{Message as Bluetooth, Row as BluetoothRow};
     use crate::modules::input::Message as Input;
+    use crate::modules::gesture_form;
     use crate::modules::kb_layouts as kb;
+    use crate::modules::session::Message as Session;
     use crate::modules::network::{Message as Network, Row};
     match message {
         // Joining a network: closed by Cancel (Escape and the dim send it
@@ -101,6 +103,12 @@ pub(crate) fn reveal_after(message: &Message) -> Option<Message> {
         // that opened it, Add outlines the layout it added.
         Message::Input(Input::Keyboard(kb::Edit::Cancel)) => Some(Message::Input(Input::Highlight(kb::ROW_ADD))),
         Message::Input(Input::Keyboard(kb::Edit::Confirm)) => Some(Message::Input(Input::Highlight(kb::ROW_NEWEST))),
+        // A gesture's dialog: Cancel (Escape and the dim send it too) and Remove
+        // leave the row it came from outlined; Add or Save, the gesture it put in
+        // the draft.
+        Message::Session(Session::Gesture(gesture_form::Edit::Cancel | gesture_form::Edit::Confirm | gesture_form::Edit::Remove)) => {
+            Some(Message::Session(Session::Highlight(gesture_form::GestureRow::Closed)))
+        }
         #[cfg(test)]
         Message::Stub(stub::StubMessage::Cancel | stub::StubMessage::Confirm) => {
             Some(Message::Stub(stub::StubMessage::Highlight))

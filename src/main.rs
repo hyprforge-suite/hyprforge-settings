@@ -729,7 +729,6 @@ enum Screen {
     Idle,
     Startup,
     Environment,
-    Gestures,
     Permissions,
     System,
     Appearance,
@@ -744,7 +743,7 @@ impl Screen {
     /// Every screen, for tests that walk them. Kept honest by an
     /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
     #[cfg(test)]
-    const ALL: [Screen; 18] = [
+    const ALL: [Screen; 17] = [
         Screen::Monitors,
         Screen::DefaultApps,
         Screen::WindowsWorkspaces,
@@ -754,7 +753,6 @@ impl Screen {
         Screen::Idle,
         Screen::Startup,
         Screen::Environment,
-        Screen::Gestures,
         Screen::Permissions,
         Screen::System,
         Screen::Appearance,
@@ -772,7 +770,7 @@ impl Screen {
             Screen::DefaultApps => Host::DefaultApps,
             Screen::Shortcuts => Host::Shortcuts,
             Screen::WindowRules => Host::WindowRules,
-            Screen::Startup | Screen::Environment | Screen::Gestures | Screen::Permissions => Host::Session,
+            Screen::Startup | Screen::Environment | Screen::Permissions => Host::Session,
             Screen::System => Host::System,
             Screen::Tray => Host::Tray,
             Screen::AppShortcuts => Host::AppKeys,
@@ -793,13 +791,13 @@ impl Screen {
         }
     }
 
-    /// Which of Session's four lists this page is, if it is one.
+    /// Which of Session's lists this page is, if it is one. Touchpad gestures is
+    /// the fourth, and a composed page (`Composed::TouchpadGestures`).
     fn session_tab(self) -> Option<modules::session::Tab> {
         use modules::session::Tab;
         match self {
             Screen::Startup => Some(Tab::Autostart),
             Screen::Environment => Some(Tab::Environment),
-            Screen::Gestures => Some(Tab::Gestures),
             Screen::Permissions => Some(Tab::Permissions),
             _ => None,
         }
@@ -876,6 +874,9 @@ enum Composed {
     /// Everything else about typing and pointing, by device, ending in
     /// Fine-tuning: generated from the catalogue.
     MoreKeyboardAndMouse,
+    /// The three-finger switch, the other gestures, and Add a gesture: drawn
+    /// from Session's own rows, with its dialog.
+    TouchpadGestures,
 }
 
 impl Body {
@@ -896,6 +897,7 @@ impl Body {
             Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => Host::Bluetooth,
             Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => Host::Desktop,
             Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => Host::Input,
+            Body::Composed(Composed::TouchpadGestures) => Host::Session,
         }
     }
 }
@@ -915,7 +917,7 @@ fn body(page: Page) -> Body {
         Page::NightLight => Body::Old(Screen::NightLight),
         Page::KeyboardAndMouse => Body::Composed(Composed::KeyboardAndMouse),
         Page::MoreKeyboardAndMouse => Body::Composed(Composed::MoreKeyboardAndMouse),
-        Page::TouchpadGestures => Body::Old(Screen::Gestures),
+        Page::TouchpadGestures => Body::Composed(Composed::TouchpadGestures),
         Page::BatteryAndPower => Body::Composed(Composed::BatteryAndPower),
         Page::SleepAndHibernate => Body::Composed(Composed::SleepAndHibernate),
         Page::MoreSleepSettings => Body::Old(Screen::Idle),
@@ -1081,6 +1083,8 @@ struct ViewingMessages {
     /// Either of the keyboard and mouse pages: what is plugged in is read
     /// each time one opens.
     input: modules::input::Message,
+    /// Touchpad gestures: its dialog belongs to the page it opened on.
+    session: modules::session::Message,
 }
 
 fn viewing_messages(place: Place) -> ViewingMessages {
@@ -1099,6 +1103,7 @@ fn viewing_messages(place: Place) -> ViewingMessages {
             place,
             Place::Page(Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse)
         )),
+        session: modules::session::Message::Viewing(place == Place::Page(Page::TouchpadGestures)),
     }
 }
 
@@ -1164,6 +1169,10 @@ impl App {
         if let Some(tab) = screen.and_then(Screen::session_tab) {
             let _ = session.update(modules::session::Message::TabSelected(tab));
         }
+        if place == Place::Page(Page::TouchpadGestures) {
+            let _ = session.update(modules::session::Message::TabSelected(modules::session::Tab::Gestures));
+        }
+        let _ = session.update(viewing.session);
         let (system, system_task) = SystemModule::new();
         // The first check runs on the blocking pool and the window opens
         // without it; Home's first row appears when it arrives.
@@ -1910,6 +1919,7 @@ impl App {
             self.bluetooth.update(viewing.bluetooth).map(Message::Bluetooth),
             self.bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
             self.input.update(viewing.input).map(Message::Input),
+            self.session.update(viewing.session).map(Message::Session),
         ])
     }
 
@@ -1926,6 +1936,11 @@ impl App {
         // Import (which reads the tab it was told) is still Desktop's.
         if matches!(self.place, Place::Page(Page::Sharing | Page::MoreSharingSettings)) {
             let _ = self.desktop.update(modules::desktop::Message::TabSelected(modules::desktop::Tab::ScreenSharing));
+        }
+        // Touchpad gestures is composed, but the bar and the dialog are the Session
+        // module's, and it answers for the list it was last told.
+        if self.place == Place::Page(Page::TouchpadGestures) {
+            let _ = self.session.update(modules::session::Message::TabSelected(modules::session::Tab::Gestures));
         }
         let Some(screen) = self.screen() else { return };
         if let Some(tab) = screen.appearance_tab() {
@@ -1994,6 +2009,13 @@ impl App {
                 .into_iter()
                 .map(|e| e.map(Message::Desktop))
                 .map(tag(Page::MoreSharingSettings)),
+        );
+        all.extend(
+            self.session
+                .gesture_search_entries(&self.input.plugged)
+                .into_iter()
+                .map(|e| e.map(Message::Session))
+                .map(tag(Page::TouchpadGestures)),
         );
         all.extend(
             self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Page::Advanced)),
@@ -2127,6 +2149,8 @@ impl App {
             Page::Network => self.network.dialog_open(),
             Page::Bluetooth | Page::BluetoothDevice => self.bluetooth.dialog_open(),
             Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse => self.input.dialog_open(),
+            // A gesture's dialog: Add a gesture, or a gesture's own.
+            Page::TouchpadGestures => self.session.dialog_open(),
             _ => false,
         }
     }
@@ -2156,6 +2180,12 @@ impl App {
                 .input
                 .dialog(scale, self.prefs.show_config_names)
                 .map(|open| open.into_shell(pane, scale, Message::Input)),
+            // Adding or editing a gesture is more than a switch or a dropdown: a
+            // card over the page, whose verb puts it in the page's draft.
+            Body::Composed(Composed::TouchpadGestures) => self
+                .session
+                .dialog(scale, self.prefs.show_config_names)
+                .map(|open| open.into_shell(pane, scale, Message::Session)),
             Body::Composed(Composed::Network) => self
                 .network
                 .dialog(scale, self.prefs.show_config_names)
@@ -2504,6 +2534,10 @@ impl App {
             Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => {
                 return self.input.pending().is_some();
             }
+            // Its own draft, apart from Startup's and the others' typed fields.
+            Body::Composed(Composed::TouchpadGestures) => {
+                return self.session.has_pending(modules::session::Tab::Gestures);
+            }
         };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
@@ -2553,6 +2587,10 @@ impl App {
             // each is one row saying so, and the group page and Home say so.
             Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => {
                 return self.input.store_unreadable.is_some();
+            }
+            // `session.toml`, which holds the gestures with the other three lists.
+            Body::Composed(Composed::TouchpadGestures) => {
+                return self.session.unreadable_in(modules::session::Tab::Gestures);
             }
         };
         if let Some(tab) = screen.desktop_tab() {
@@ -2715,11 +2753,24 @@ impl App {
             Body::Composed(Composed::KeyboardAndMouse) => {
                 return self
                     .input
-                    .keyboard_and_mouse_page(scale, self.session.gesture_count(), std::time::Instant::now())
+                    .keyboard_and_mouse_page(
+                        scale,
+                        self.session.gesture_count(),
+                        self.has_pending(Page::TouchpadGestures),
+                        std::time::Instant::now(),
+                    )
                     .map(Message::Input);
             }
             Body::Composed(Composed::MoreKeyboardAndMouse) => {
                 return self.input.more_page(scale, std::time::Instant::now()).map(Message::Input);
+            }
+            // The module draws the switch, the gestures and Add a gesture, or the
+            // one row there is when there is nothing to show.
+            Body::Composed(Composed::TouchpadGestures) => {
+                return self
+                    .session
+                    .gestures_page(scale, &self.input.plugged, std::time::Instant::now())
+                    .map(Message::Session);
             }
             Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
         };
@@ -3278,14 +3329,14 @@ mod cli_tests {
                 Screen::Monitors | Screen::DefaultApps
                 | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
                 | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
-                | Screen::Gestures | Screen::Permissions | Screen::System | Screen::Appearance
+                | Screen::Permissions | Screen::System | Screen::Appearance
                 | Screen::Wallpaper | Screen::NightLight | Screen::Tray
                 | Screen::AppShortcuts | Screen::Setup => {}
             }
             let times = drawn.iter().filter(|d| **d == screen).count();
             assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
         }
-        assert_eq!(Screen::ALL.len(), 18);
+        assert_eq!(Screen::ALL.len(), 17);
     }
 
     /// Every old screen can be reached from the sidebar in two clicks: a
@@ -3323,12 +3374,14 @@ mod cli_tests {
 
     /// Session's four lists are four pages, each saying which list it is,
     /// and no two say the same one — or two sidebar rows would open the
-    /// same list and the other two would be unreachable.
+    /// same list and the other two would be unreachable. Touchpad gestures is
+    /// a composed page and names its list when it is opened.
     #[test]
     fn each_session_list_is_a_page_and_names_its_tab() {
         use modules::session::{Field, Tab};
-        let pages = [Screen::Startup, Screen::Environment, Screen::Gestures, Screen::Permissions];
-        let tabs: Vec<Tab> = pages.iter().map(|p| p.session_tab().expect("a Session page names its list")).collect();
+        let pages = [Screen::Startup, Screen::Environment, Screen::Permissions];
+        let mut tabs: Vec<Tab> = pages.iter().map(|p| p.session_tab().expect("a Session page names its list")).collect();
+        tabs.push(Tab::Gestures);
         for (i, tab) in tabs.iter().enumerate() {
             assert!(!tabs[i + 1..].contains(tab), "{tab:?} is named by two pages");
         }
@@ -4898,6 +4951,166 @@ mod search_tests {
             let _ = app.update(Message::Input(In::Keyboard(kb::Edit::Search(kb::Typed("ger".into())))));
             let _ = app.update(Message::Input(In::Viewing(false)));
             assert!(!app.dialog_open() && format!("{:?}", app.input.layout_picker).contains("None"));
+        });
+    }
+
+    /// A gesture's dialog is the shell's: Escape and the dim layer cancel it
+    /// and outline the row that opened it, Enter saves only while the verb can be
+    /// pressed, nothing typed reaches the page behind, leaving the page closes
+    /// it — and nothing is written by any of it. Saving puts the gesture in the
+    /// page's own draft, and that one bar is what the dots and the closing
+    /// question name.
+    #[test]
+    fn a_gestures_dialog_is_the_shells_dialog_and_its_keys_are_the_shells() {
+        use crate::modules::gesture_form::{Edit, GestureRow};
+        use crate::modules::session::{GestureFixture, Message as Ses};
+        let open = |app: &mut App| {
+            app.main_window = Some(window::Id::unique());
+            app.session.render_fixture_gestures(GestureFixture::Plain);
+            app.place = Place::Page(Page::TouchpadGestures);
+            app.open_tabs();
+            let _ = app.update(Message::Session(Ses::Gesture(Edit::Open(Some(1)))));
+            assert!(app.dialog_open() && app.open_dialog().is_some(), "opened over Touchpad gestures");
+            assert!(app.pending().is_none() && !app.has_pending(Page::TouchpadGestures), "opening a card raises no bar");
+        };
+        // Escape, whether or not a field took it.
+        for status in [iced::event::Status::Captured, iced::event::Status::Ignored] {
+            app_in(|app| {
+                open(app);
+                let _ = app.update(Message::Session(Ses::Gesture(Edit::Fingers(5))));
+                let message = window_event(escape(), status, window::Id::unique(), true).unwrap();
+                let _ = app.update(message);
+                assert!(!app.dialog_open(), "{status:?}");
+                assert!(app.session.is_outlined(GestureRow::Gesture(1)), "{status:?}: the row that opened it is outlined");
+                assert!(app.pending().is_none(), "{status:?}: and nothing was changed");
+            });
+        }
+        // Typing is the card's, not a search and not the page's.
+        app_in(|app| {
+            open(app);
+            let id = app.main_window.unwrap();
+            let _ = app.update(Message::SearchLetter(id, "g".into()));
+            assert!(app.search_query.is_empty() && app.dialog_open(), "a letter starts no search under a card");
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Page(Page::TouchpadGestures), "and Back goes nowhere");
+            assert_eq!(app.session.draft_gestures().len(), 3, "and the draft behind is as it was");
+        });
+        // The dim layer.
+        app_in(|app| {
+            open(app);
+            let mut window = window_of(app);
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(1090.0, 10.0));
+            drop(window);
+            assert!(sent.iter().any(|m| matches!(m, Message::Session(Ses::Gesture(Edit::Cancel)))));
+            for message in sent {
+                let _ = app.update(message);
+            }
+            assert!(!app.dialog_open());
+        });
+        // Enter saves what was chosen, outlines the row, and waits for Apply.
+        app_in(|app| {
+            open(app);
+            let _ = app.update(Message::Session(Ses::Gesture(Edit::Fingers(5))));
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(!app.dialog_open());
+            assert!(app.session.is_outlined(GestureRow::Gesture(1)), "the saved gesture's row is outlined");
+            assert_eq!(app.pending().map(|p| p.summary), Some("1 pending change".to_string()));
+            assert!(app.has_pending(Page::TouchpadGestures));
+            // The dot: on the page's link under Keyboard and mouse, and on Devices.
+            assert!(crate::states::waiting_under(&app.facts(), Page::KeyboardAndMouse));
+            assert_eq!(app.waiting_groups(), vec![Group::Devices]);
+            assert!(!app.has_pending(Page::KeyboardAndMouse), "it is not Keyboard and mouse's own draft");
+            // And the closing question names this page, once.
+            assert_eq!(app.waiting_pages(), vec![Page::TouchpadGestures]);
+            let id = app.main_window.unwrap();
+            let _ = app.update(Message::CloseRequested(id));
+            assert!(app.close_asked);
+            assert_eq!(close_sentence(&["Touchpad gestures"]), "Touchpad gestures has changes that aren't applied.");
+        });
+        // Enter does nothing while the gesture clashes with the person's own config.
+        app_in(|app| {
+            open(app);
+            let call = hyprforge_lua_import::RecordedCall {
+                kind: "gesture".into(),
+                source_path: hyprforge_core::paths::hypr_config_dir().join("hyprland.lua"),
+                line: Some(1),
+                args: vec![serde_json::json!({ "fingers": 4, "direction": "down", "action": "close" })],
+            };
+            let _ = app.update(Message::Session(Ses::Evaluated(hyprforge_lua_import::ImportResult { calls: vec![call], failures: Vec::new() })));
+            let _ = app.update(Message::Session(Ses::Gesture(Edit::Movement("down".into()))));
+            assert!(app.open_dialog().expect("open").confirm.is_none(), "the verb is not pressable");
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(app.dialog_open() && app.pending().is_none(), "Enter did nothing");
+        });
+        // Leaving for another page drops it, with what was typed.
+        app_in(|app| {
+            open(app);
+            app.place = Place::Page(Page::Displays);
+            let _ = app.sync_viewing();
+            assert!(!app.session.dialog_open() && !app.dialog_open());
+        });
+    }
+
+    /// The page is the shell's own over the Session module, and every name it
+    /// had still opens it.
+    #[test]
+    fn touchpad_gestures_is_the_shells_own_page_over_session_and_every_old_name_still_opens_it() {
+        use crate::modules::session::{Message as Ses, Tab};
+        assert_eq!(body(Page::TouchpadGestures), Body::Composed(Composed::TouchpadGestures));
+        assert_eq!(body(Page::TouchpadGestures).host(), Host::Session);
+        assert_eq!(place_from_cli("gestures"), Some(Place::Page(Page::TouchpadGestures)));
+        assert!(SCREEN_NAMES.contains(&"gestures"));
+        app_in(|app| {
+            // Opened straight onto it, as `--screen gestures` does.
+            let (opened, _) = App::new_at(Place::Page(Page::TouchpadGestures));
+            assert_eq!(opened.session.current_tab(), Tab::Gestures);
+            // And from the sidebar or a link: the tab follows the page.
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            assert_eq!(app.session.current_tab(), Tab::Autostart);
+            let _ = app.update(Message::Go(Place::Page(Page::TouchpadGestures)));
+            assert_eq!(app.session.current_tab(), Tab::Gestures);
+            let _ = app.update(Message::Session(Ses::Gesture(crate::modules::gesture_form::Edit::Switch(true))));
+            // The other three keep what they had: no bar from Touchpad gestures here.
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            assert!(app.pending().is_none(), "Startup's bar is Startup's");
+            assert!(app.has_pending(Page::TouchpadGestures) && !app.has_pending(Page::Startup));
+        });
+    }
+
+    /// The search finds the three-finger switch by its words, brings its page
+    /// up and outlines the row — and not when there is no touchpad.
+    #[test]
+    fn the_search_opens_touchpad_gestures_and_outlines_the_switch() {
+        use crate::modules::gesture_form::GestureRow;
+        app_in(|app| {
+            let (page, entry) = app
+                .search_entries()
+                .into_iter()
+                .find(|(_, e)| e.label == modules::session::SWITCH_LABEL)
+                .expect("the switch is offered");
+            assert_eq!(page, Page::TouchpadGestures);
+            let _ = app.update(Message::Reveal(page, entry.reveal));
+            assert_eq!(app.place, Place::Page(Page::TouchpadGestures));
+            assert!(app.session.is_outlined(GestureRow::Switch));
+            // A machine known to have no touchpad is not offered a row it does not draw.
+            app.input.render_fixture(crate::modules::input::InputFixture::Desk);
+            assert!(app.search_entries().iter().all(|(p, _)| *p != Page::TouchpadGestures));
+        });
+    }
+
+    /// `session.toml` that will not parse is the page's one plain row, and the
+    /// group and Home say so too.
+    #[test]
+    fn an_unreadable_session_file_makes_the_gestures_page_and_home_say_so() {
+        app_in(|app| {
+            let path = hyprforge_core::paths::hyprforge_config_dir().join("session.toml");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "= = =").unwrap();
+            app.session.reload_store();
+            assert!(app.page_unreadable(Page::TouchpadGestures));
+            assert!(app.facts().unreadable.contains(&Page::TouchpadGestures));
+            app.place = Place::Page(Page::TouchpadGestures);
+            assert!(app.pending().is_none(), "and no bar over it");
         });
     }
 
@@ -6999,9 +7212,7 @@ mod render {
                 ("page-more-keyboard-and-mouse-rules-unreadable", Page::MoreKeyboardAndMouse, InputFixture::RulesUnreadable),
             ];
             // Two gestures set, as the picture has it: the link says so.
-            for _ in 0..2 {
-                let _ = app.session.update(modules::session::Message::Added(modules::session::Tab::Gestures));
-            }
+            app.session.render_fixture_gestures(modules::session::GestureFixture::Two);
             for (name, page, fixture) in pictures {
                 app.place = Place::Page(page);
                 app.open_tabs();
@@ -7033,6 +7244,68 @@ mod render {
             app.place = Place::Group(Group::Devices);
             draw(app, shots, "group-devices", 1280.0, 800.0, 1.6);
             draw(app, shots, "group-devices-mock", 1100.0, 760.0, 1.0);
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws Touchpad gestures and its dialog to $SHOTS; a tool, never run automatically"]
+    fn render_touchpad_gestures() {
+        rendered("render_touchpad_gestures", |app, shots| {
+            use crate::modules::input::InputFixture;
+            use crate::modules::session::GestureFixture as G;
+            // The switch and two gestures of their own, as the approved picture
+            // has it; adding one with the movement the person's config already
+            // uses, and one that is free; a gesture's own dialog, with Remove, and
+            // one that takes a value; a clash on a row and in a dialog; nothing set;
+            // a draft with the bar, Saved with Undo, and each way an Apply can fail;
+            // a config that could not be read; no touchpad; and the file that will
+            // not read. At the window's own scale, at the approved pictures' size as
+            // `-mock`, and narrow.
+            let pictures = [
+                ("page-touchpad-gestures", G::Plain, InputFixture::Laptop),
+                ("page-touchpad-gestures-adding", G::AddingClash, InputFixture::Laptop),
+                ("page-touchpad-gestures-adding-free", G::Adding, InputFixture::Laptop),
+                ("page-touchpad-gestures-empty", G::Empty, InputFixture::Laptop),
+                ("page-touchpad-gestures-editing", G::Editing, InputFixture::Laptop),
+                ("page-touchpad-gestures-editing-zoom", G::EditingZoom, InputFixture::Laptop),
+                ("page-touchpad-gestures-clash", G::Clash, InputFixture::Laptop),
+                ("page-touchpad-gestures-editing-clash", G::EditingClash, InputFixture::Laptop),
+                ("page-touchpad-gestures-draft", G::Draft, InputFixture::Laptop),
+                ("page-touchpad-gestures-switch-off", G::SwitchOff, InputFixture::Laptop),
+                ("page-touchpad-gestures-after-apply", G::AfterApply, InputFixture::Laptop),
+                ("page-touchpad-gestures-not-saved", G::NotSaved, InputFixture::Laptop),
+                ("page-touchpad-gestures-not-accepted", G::NotAccepted, InputFixture::Laptop),
+                ("page-touchpad-gestures-config-unread", G::ConfigUnread, InputFixture::Laptop),
+                ("page-touchpad-gestures-switch-in-config", G::SwitchInConfig, InputFixture::Laptop),
+                ("page-touchpad-gestures-no-touchpad", G::NoTouchpad, InputFixture::Desk),
+                ("page-touchpad-gestures-unreadable", G::Unreadable, InputFixture::Laptop),
+            ];
+            for (name, fixture, input) in pictures {
+                app.input.render_fixture(input);
+                app.place = Place::Page(Page::TouchpadGestures);
+                app.open_tabs();
+                app.session.render_fixture_gestures(fixture);
+                draw(app, shots, name, 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, &format!("{name}-narrow"), 640.0, 700.0, 1.0);
+            }
+            // With config names shown: the row's own line, and the dialog's.
+            app.prefs.show_config_names = true;
+            crate::prefs::set_show_config_names(true);
+            app.input.render_fixture(InputFixture::Laptop);
+            for (name, fixture) in [("page-touchpad-gestures-names", G::Plain), ("page-touchpad-gestures-editing-names", G::Editing)] {
+                app.session.render_fixture_gestures(fixture);
+                draw(app, shots, name, 1100.0, 760.0, 1.0);
+            }
+            app.prefs.show_config_names = false;
+            crate::prefs::set_show_config_names(false);
+            // Keyboard and mouse with a gesture waiting: the dot on its link.
+            app.session.render_fixture_gestures(G::Draft);
+            app.place = Place::Page(Page::KeyboardAndMouse);
+            app.open_tabs();
+            draw(app, shots, "page-keyboard-and-mouse-gesture-waiting-mock", 1100.0, 760.0, 1.0);
+            app.session.render_fixture_gestures(G::Two);
+            app.input.render_fixture(InputFixture::Laptop);
         });
     }
 
@@ -7432,7 +7705,6 @@ mod render {
                 let sessions = [
                     (Tab::Autostart, "autostart", Page::Startup, &[(Field::Command, "waybar"), (Field::Note, "the bar")][..]),
                     (Tab::Environment, "environment", Page::EnvironmentVariables, &[(Field::Name, "GTK_THEME"), (Field::Value, "Adwaita:dark")][..]),
-                    (Tab::Gestures, "gestures", Page::TouchpadGestures, &[(Field::Fingers, "3"), (Field::Mods, "SUPER")][..]),
                     (Tab::Permissions, "permissions", Page::Privacy, &[(Field::Binary, "/usr/bin/grim")][..]),
                 ];
                 for (tab, label, page, fields) in sessions {

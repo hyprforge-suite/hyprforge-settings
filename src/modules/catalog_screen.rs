@@ -333,10 +333,10 @@ pub struct CatalogScreen<M: Catalogued> {
 }
 
 /// What the bar says after an Apply that reached Hyprland.
-const SAVED: &str = "Saved";
+pub(crate) const SAVED: &str = "Saved";
 /// …and after one that could only be written, because Hyprland setup is not
 /// finished: the file is right and nothing is running it yet.
-const SAVED_FOR_LATER: &str = "Saved. Hyprland won't use it until setup is finished";
+pub(crate) const SAVED_FOR_LATER: &str = "Saved. Hyprland won't use it until setup is finished";
 /// An Apply the file refused.
 pub(crate) const NOT_SAVED: &str = "Couldn't save your keyboard and mouse settings";
 /// An Apply Hyprland refused.

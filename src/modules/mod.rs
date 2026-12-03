@@ -6,6 +6,7 @@ pub mod default_apps;
 pub mod desktop;
 pub mod displays;
 pub mod input;
+pub mod kb_layouts;
 pub mod keycapture;
 pub mod layout_canvas;
 pub mod lists;

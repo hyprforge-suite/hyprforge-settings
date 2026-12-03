@@ -304,6 +304,24 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
         index: usize,
         scale: FontScale,
     ) -> Element<'a, M> {
+        self.wrap_noted(setting, current, control, source, owned, index, scale, None)
+    }
+
+    /// [`Self::wrap`] with a line of plain words under the name, above the
+    /// config line: what a control that is built by hand has to say about
+    /// itself ("Also German, switch with Super + Space").
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wrap_noted(
+        &self,
+        setting: &'static Setting,
+        current: &Value,
+        control: Element<'a, M>,
+        source: Source,
+        owned: bool,
+        index: usize,
+        scale: FontScale,
+        note: Option<String>,
+    ) -> Element<'a, M> {
         let key = setting.key;
         let on_reset = self.on_reset;
 
@@ -315,6 +333,10 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
         // the module doc).
         let mut hint = column![].spacing(2.0);
         let mut said = false;
+        if let Some(note) = note {
+            said = true;
+            hint = hint.push(hint_text(note, scale));
+        }
         if crate::prefs::show_config_names() {
             said = true;
             hint = hint.push(
@@ -560,7 +582,7 @@ pub fn labelled<'a, M: 'a>(
 /// a monitor that's unplugged right now, a layout from a custom XKB
 /// tree. A picker that dropped it would show nothing selected, so the
 /// next click would replace a working setting with whatever was hit.
-fn options_including(known: &[DynChoice], current: &str) -> Vec<DynChoice> {
+pub(crate) fn options_including(known: &[DynChoice], current: &str) -> Vec<DynChoice> {
     let mut options = known.to_vec();
     if !current.is_empty() && !options.iter().any(|c| c.value == current) {
         options.insert(

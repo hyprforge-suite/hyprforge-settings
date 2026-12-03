@@ -1,0 +1,27 @@
+# A small excerpt of the `! option` block of /usr/share/X11/xkb/rules/evdev.lst
+# (xkeyboard-config, public data), captured read-only on 2026-12-03 with:
+#   sed -n '/^! option/,$p' /usr/share/X11/xkb/rules/evdev.lst
+# and cut to the groups the keyboard rows own plus a few look-alikes. Nothing
+# was rewritten: each line is verbatim, grouped here by kind.
+! option
+  grp                  Switching to another layout
+  grp:win_space_toggle Win+Space
+  grp:alt_shift_toggle Alt+Shift
+  grp:ctrl_shift_toggle Ctrl+Shift
+  grp:caps_toggle      Caps Lock
+  grp:menu_toggle      Menu
+  grp_led              Use keyboard LED to show alternative layout
+  grp_led:scroll       Scroll Lock
+  ctrl                 Ctrl position
+  ctrl:nocaps          Caps Lock as Ctrl
+  ctrl:swapcaps        Swap Ctrl and Caps Lock
+  ctrl:ac_ctrl         To the left of "A"
+  caps                 Caps Lock behavior
+  caps:swapescape      Swap Esc and Caps Lock
+  caps:escape          Make Caps Lock an additional Esc
+  caps:backspace       Make Caps Lock an additional Backspace
+  caps:none            Caps Lock is disabled
+  compose:ralt         Right Alt
+  compose:menu         Menu
+  compose:rctrl        Right Ctrl
+  compose:caps         Caps Lock

@@ -204,6 +204,9 @@ pub enum Message {
     ImportToggle(usize),
     ImportConfirm,
     ImportCancel,
+    /// One of the keyboard rows (Input's): layouts, the Add a layout picker, the
+    /// three option rows. Another catalogue never sends it.
+    Keyboard(super::kb_layouts::Edit),
     /// The compositor's current value for every option, read once on open.
     LiveLoaded(Vec<Live>),
     /// Everything a picker on this screen is built from, scanned once.
@@ -306,6 +309,11 @@ pub struct CatalogScreen<M: Catalogued> {
     pub(crate) plugged: Reading<Plugged>,
     /// A page of this module is on screen.
     pub(crate) viewing: bool,
+    /// The XKB rules have been scanned, so an empty list is an answer — "the
+    /// rules could not be read" — and not "not yet".
+    pub(crate) xkb_scanned: bool,
+    /// The Add a layout dialog, while it is open.
+    pub(crate) layout_picker: Option<super::kb_layouts::LayoutPicker>,
     /// The row a search result just opened on.
     pub(crate) highlight: Option<Highlighted<&'static str>>,
     /// An Apply that has been written to the file and is waiting to hear
@@ -425,6 +433,8 @@ impl<M: Catalogued> CatalogScreen<M> {
                 installed: Installed::default(),
                 plugged: Reading::Pending,
                 viewing: false,
+                xkb_scanned: false,
+                layout_picker: None,
                 highlight: None,
                 writing: None,
                 reload_held: false,
@@ -581,7 +591,7 @@ impl<M: Catalogued> CatalogScreen<M> {
 
     /// Moves what was typed into the draft, where it parses, and says which
     /// fields did not. Returns whether any did.
-    fn parse_drafts(&mut self) -> bool {
+    pub(crate) fn parse_drafts(&mut self) -> bool {
         if self.drafts.is_empty() {
             self.draft_errors.clear();
             return false;
@@ -625,6 +635,14 @@ impl<M: Catalogued> CatalogScreen<M> {
         keys.into_iter().collect()
     }
 
+    /// How many changes the bar says. One per key — except that the two lists
+    /// of layouts and variants are one thing to the person who added a
+    /// layout, and a layout added with a variant is one change, not two.
+    fn count(changes: &[(String, String)]) -> usize {
+        let named = |key: &str| changes.iter().any(|(k, _)| k == key);
+        changes.len() - usize::from(named(super::kb_layouts::LAYOUT) && named(super::kb_layouts::VARIANT))
+    }
+
     /// Whether a setting is shown, for the text currently in the filter
     /// box — see [`matches_filter`].
     pub(crate) fn matches_filter(&self, setting: &Setting) -> bool {
@@ -660,7 +678,7 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
         }
         let changes = self.changes();
         Some(crate::module::Pending {
-            summary: hyprforge_ui::widgets::pending_label(changes.len()),
+            summary: hyprforge_ui::widgets::pending_label(Self::count(&changes)),
             // The line it will write is config: said only to someone who asked
             // to see config names.
             preview: crate::prefs::show_config_names()
@@ -752,6 +770,11 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
             Message::Viewing(on) => {
                 let opened = on && !self.viewing;
                 self.viewing = on;
+                // A dialog belongs to the page it opened on, and what was
+                // typed in it is not kept across a visit elsewhere.
+                if !on {
+                    self.layout_picker = None;
+                }
                 if opened && M::READS_DEVICES {
                     Task::perform(read_plugged(), Message::PluggedRead)
                 } else {
@@ -886,8 +909,20 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                 self.rebuild_choices();
                 Task::none()
             }
+            Message::Keyboard(edit) => {
+                let opens = matches!(edit, super::kb_layouts::Edit::OpenPicker);
+                self.keyboard_edit(edit);
+                // The dialog opens on its search field, as the join dialog does on
+                // its password.
+                if opens && self.layout_picker.is_some() {
+                    iced::widget::operation::focus(super::kb_layouts::SEARCH_ID.clone())
+                } else {
+                    Task::none()
+                }
+            }
             Message::ChoicesLoaded(installed) => {
                 self.installed = installed;
+                self.xkb_scanned = true;
                 self.rebuild_choices();
                 Task::none()
             }

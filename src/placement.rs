@@ -109,10 +109,15 @@ const MORE: &[(Section, &[&str])] = &[
     (
         Section::Keyboard,
         &[
+            // K2: these two are not catalogue rows. `kb_variant` is where Layout
+            // variant, the other layouts and Add a layout are drawn, and
+            // `kb_options` is where Switch layouts with, Caps Lock key and
+            // Compose key are — each a part of one key's value, read and
+            // written by `modules::kb_layouts`. They are named here so that every
+            // key is drawn on exactly one page, and so that neither is
+            // Fine-tuning's raw text row.
             "input:kb_variant",
-            // K2: `input:kb_options` becomes the Switch layouts / Caps Lock key /
-            // Compose key rows here. Until then it is Fine-tuning's, a raw
-            // text row among the other raw ones, not a section's own.
+            "input:kb_options",
             "input:repeat_delay",
             "input:repeat_rate",
             "input:numlock_by_default",
@@ -236,6 +241,21 @@ pub(crate) fn sections_drawn(plugged: &Reading<Plugged>) -> Vec<Section> {
         .collect()
 }
 
+/// The catalogue key whose place on the page a row is at. Most rows are their
+/// own key; the rows the keyboard section draws from one key's value
+/// (`modules::kb_layouts`) are named by what they are, and sit where that key
+/// does.
+fn anchor(id: &str) -> &str {
+    use crate::modules::kb_layouts as kb;
+    if id == kb::ROW_ADD || id == kb::ROW_NEWEST || kb::ROW_OTHER.contains(&id) {
+        "input:kb_variant"
+    } else if [kb::ROW_SWITCH, kb::ROW_CAPS, kb::ROW_COMPOSE].contains(&id) {
+        "input:kb_options"
+    } else {
+        id
+    }
+}
+
 /// Where on the page a revealed row is, as a fraction of the way down it:
 /// its place among the rows the page draws, first row `0.0`, last `1.0`. The
 /// shell scrolls to this (`iced::widget::operation::snap_to` takes a
@@ -245,6 +265,7 @@ pub(crate) fn sections_drawn(plugged: &Reading<Plugged>) -> Vec<Section> {
 /// `i / (n - 1) * (window - pitch)` below the window's top — inside it.
 /// `None` for a key the page does not draw.
 pub(crate) fn reveal_fraction(page: Page, key: &str, plugged: &Reading<Plugged>) -> Option<f32> {
+    let key = anchor(key);
     let drawn: Vec<&str> = match page {
         Page::KeyboardAndMouse => drawn_keys(page, None, plugged),
         _ => sections_drawn(plugged).into_iter().flat_map(|s| drawn_keys(page, Some(s), plugged)).collect(),
@@ -360,9 +381,30 @@ mod tests {
     }
 
     #[test]
-    fn kb_options_is_fine_tunings_until_the_rows_that_replace_it_exist() {
-        let place = input_place("input:kb_options", &Reading::Pending);
-        assert_eq!(place.section, Some(Section::FineTuning));
+    fn the_layout_and_option_keys_are_the_keyboard_sections_and_never_fine_tunings_raw_rows() {
+        for key in ["input:kb_variant", "input:kb_options"] {
+            for plugged in every_state() {
+                let place = input_place(key, &plugged);
+                assert_eq!((place.page, place.section), (Page::MoreKeyboardAndMouse, Some(Section::Keyboard)), "{key}");
+                assert!(!input_keys(Page::MoreKeyboardAndMouse, Some(Section::FineTuning), &plugged).contains(&key));
+            }
+        }
+        let keyboard = input_keys(Page::MoreKeyboardAndMouse, Some(Section::Keyboard), &Reading::Pending);
+        let at = |k: &str| keyboard.iter().position(|x| *x == k).unwrap();
+        assert!(at("input:kb_variant") < at("input:kb_options") && at("input:kb_options") < at("input:repeat_delay"), "the design's order");
+    }
+
+    #[test]
+    fn a_keyboard_row_is_scrolled_to_where_its_key_is() {
+        use crate::modules::kb_layouts as kb;
+        let p = with(true, false, false);
+        let at = |id: &str| reveal_fraction(Page::MoreKeyboardAndMouse, id, &p).unwrap();
+        assert_eq!(at(kb::ROW_ADD), at("input:kb_variant"));
+        assert_eq!(at(kb::ROW_NEWEST), at("input:kb_variant"));
+        for id in [kb::ROW_SWITCH, kb::ROW_CAPS, kb::ROW_COMPOSE] {
+            assert_eq!(at(id), at("input:kb_options"), "{id}");
+        }
+        assert!(at(kb::ROW_ADD) < at(kb::ROW_CAPS) && at(kb::ROW_CAPS) < at("input:repeat_delay"));
     }
 
     #[test]

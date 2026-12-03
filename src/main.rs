@@ -2126,6 +2126,7 @@ impl App {
         match page {
             Page::Network => self.network.dialog_open(),
             Page::Bluetooth | Page::BluetoothDevice => self.bluetooth.dialog_open(),
+            Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse => self.input.dialog_open(),
             _ => false,
         }
     }
@@ -2148,9 +2149,13 @@ impl App {
             // Sharing has nothing typed into a dialog: the picker's name is
             // one short value that is the row's whole setting, typed in the row.
             Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => None,
-            // Keyboard and mouse asks nothing in a dialog yet: a typed value
-            // is one short number in its row.
-            Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => None,
+            // Add a layout is a picker: more than a switch or a dropdown, so a card
+            // over the page. Only More keyboard and mouse settings opens it, and
+            // leaving the pages drops it.
+            Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => self
+                .input
+                .dialog(scale, self.prefs.show_config_names)
+                .map(|open| open.into_shell(pane, scale, Message::Input)),
             Body::Composed(Composed::Network) => self
                 .network
                 .dialog(scale, self.prefs.show_config_names)
@@ -4826,6 +4831,76 @@ mod search_tests {
         });
     }
 
+    /// Add a layout is a picker in the shell's own dialog: Escape and the dim
+    /// layer cancel it and outline the row that opened it, Enter adds only
+    /// while a layout is chosen, nothing typed reaches the page behind, and
+    /// nothing is written by any of it.
+    #[test]
+    fn the_add_a_layout_dialog_is_the_shells_dialog_and_its_keys_are_the_shells() {
+        use crate::modules::input::{InputFixture, Message as In};
+        use crate::modules::kb_layouts as kb;
+        let now = std::time::Instant::now;
+        let open = |app: &mut App| {
+            app.main_window = Some(window::Id::unique());
+            app.input.render_fixture(InputFixture::AddLayout);
+            app.place = Place::Page(Page::MoreKeyboardAndMouse);
+            assert!(app.dialog_open() && app.open_dialog().is_some(), "opened over More keyboard and mouse settings");
+            assert!(app.pending().is_none() && !app.has_pending(Page::MoreKeyboardAndMouse), "opening a card raises no bar");
+        };
+        // Escape, whether or not the search field took it.
+        for status in [iced::event::Status::Captured, iced::event::Status::Ignored] {
+            app_in(|app| {
+                open(app);
+                let message = window_event(escape(), status, window::Id::unique(), true).unwrap();
+                let _ = app.update(message);
+                assert!(!app.dialog_open(), "{status:?}");
+                assert!(modules::reveal::is_outlined(&app.input.highlight, kb::ROW_ADD, now()), "{status:?}: the row that opened it is outlined");
+                assert!(app.input.settings().is_empty() && app.pending().is_none(), "and nothing was added");
+            });
+        }
+        // Typing is the card's, not a search and not the page's.
+        app_in(|app| {
+            open(app);
+            let id = app.main_window.unwrap();
+            let _ = app.update(Message::SearchLetter(id, "g".into()));
+            assert!(app.search_query.is_empty() && app.dialog_open(), "a letter starts no search under a card");
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Page(Page::MoreKeyboardAndMouse), "and Back goes nowhere");
+        });
+        // The dim layer.
+        app_in(|app| {
+            open(app);
+            let mut window = window_of(app);
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(1090.0, 10.0));
+            drop(window);
+            assert!(sent.iter().any(|m| matches!(m, Message::Input(In::Keyboard(kb::Edit::Cancel)))));
+            for message in sent {
+                let _ = app.update(message);
+            }
+            assert!(!app.dialog_open());
+        });
+        // Enter does nothing with none chosen…
+        app_in(|app| {
+            open(app);
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(app.dialog_open() && app.pending().is_none(), "Add cannot be pressed, so Enter is nothing");
+            // …and adds the one chosen, outlines the layout it added, and waits for Apply.
+            let _ = app.update(Message::Input(In::Keyboard(kb::Edit::Choose("de".into(), "neo".into()))));
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(!app.dialog_open());
+            assert!(modules::reveal::is_outlined(&app.input.highlight, kb::ROW_NEWEST, now()), "the new layout's row is outlined");
+            assert_eq!(app.pending().map(|p| p.summary), Some("2 pending changes".to_string()), "the one bar counts it: the layout, and the switch key that comes with it");
+            assert!(app.has_pending(Page::MoreKeyboardAndMouse) && app.has_pending(Page::KeyboardAndMouse), "and both pages say so");
+        });
+        // Leaving for another page drops it, with what was typed.
+        app_in(|app| {
+            open(app);
+            let _ = app.update(Message::Input(In::Keyboard(kb::Edit::Search(kb::Typed("ger".into())))));
+            let _ = app.update(Message::Input(In::Viewing(false)));
+            assert!(!app.dialog_open() && format!("{:?}", app.input.layout_picker).contains("None"));
+        });
+    }
+
     use crate::modules::bluetooth::{BluetoothFixture as BtFixture, Message as BtMsg};
     use hyprforge_bluetooth::Address;
 
@@ -6092,8 +6167,13 @@ mod keyboard_page_tests {
                 .into_iter()
                 .filter(|(_, e)| e.key.starts_with("input:") && e.reveal.iter().any(|m| matches!(m, Message::Input(InputMessage::Highlight(_)))))
                 .collect();
-            assert_eq!(entries.len(), hyprforge_input::catalog::SETTINGS.len(), "one entry for each of the ~60 options");
-            for setting in hyprforge_input::catalog::SETTINGS {
+            // One for each of the ~60 options — less `kb_options`, which is not
+            // one row but three — and the rows that are a part of one key's value:
+            // Other layouts, Caps Lock key and Compose key (Switch layouts with
+            // needs a second layout to be a row at all).
+            assert_eq!(entries.len(), hyprforge_input::catalog::SETTINGS.len() + 2, "one entry for each option, and the keyboard's own rows");
+            assert!(!entries.iter().any(|(_, e)| e.label == "Switch layouts with"), "one layout has nothing to switch between");
+            for setting in hyprforge_input::catalog::SETTINGS.iter().filter(|s| s.key != "input:kb_options") {
                 let (page, entry) = entries.iter().find(|(_, e)| e.key == setting.key).expect(setting.key);
                 let expected = placement::input_place(setting.key, &app.input.plugged).page;
                 assert_eq!(*page, expected, "{} is drawn on {expected:?}", setting.key);
@@ -6117,6 +6197,18 @@ mod keyboard_page_tests {
                     "{} is outlined",
                     setting.key
                 );
+            }
+            use crate::modules::kb_layouts as kb;
+            for (label, id) in [("Other layouts", kb::ROW_ADD), ("Caps Lock key", kb::ROW_CAPS), ("Compose key", kb::ROW_COMPOSE)] {
+                let (page, entry) = entries.iter().find(|(_, e)| e.label == label).expect(label);
+                assert_eq!(*page, Page::MoreKeyboardAndMouse, "{label} is drawn on More keyboard and mouse settings");
+                let _ = app.update(Message::SearchChanged(label.into()));
+                assert!(app.results().settings.iter().chain(app.results().keys.iter()).any(|(_, e)| e.label == label), "{label} is found by its words");
+                let _ = app.update(Message::SearchChanged(String::new()));
+                let _ = app.update(Message::Go(Place::Home));
+                let _ = app.update(Message::Reveal(*page, entry.reveal.clone()));
+                assert_eq!(app.place, Place::Page(*page), "{label}");
+                assert!(modules::reveal::is_outlined(&app.input.highlight, id, std::time::Instant::now()), "{label} is outlined");
             }
         });
     }
@@ -6894,6 +6986,17 @@ mod render {
                 ("page-more-keyboard-and-mouse-desktop", Page::MoreKeyboardAndMouse, InputFixture::Desk),
                 ("page-more-keyboard-and-mouse-every-device", Page::MoreKeyboardAndMouse, InputFixture::EveryDevice),
                 ("page-more-keyboard-and-mouse-unreadable", Page::MoreKeyboardAndMouse, InputFixture::Unreadable),
+                // K2: a second layout and the switch key, a hand-written options
+                // string, the Add a layout dialog in each of its three states, a
+                // draft with the bar, and the rules that could not be read.
+                ("page-keyboard-and-mouse-two-layouts", Page::KeyboardAndMouse, InputFixture::TwoLayouts),
+                ("page-more-keyboard-and-mouse-two-layouts", Page::MoreKeyboardAndMouse, InputFixture::TwoLayouts),
+                ("page-more-keyboard-and-mouse-hand-written-options", Page::MoreKeyboardAndMouse, InputFixture::HandWritten),
+                ("page-more-keyboard-and-mouse-layouts-draft", Page::MoreKeyboardAndMouse, InputFixture::LayoutsDraft),
+                ("page-add-a-layout", Page::MoreKeyboardAndMouse, InputFixture::AddLayout),
+                ("page-add-a-layout-search", Page::MoreKeyboardAndMouse, InputFixture::AddLayoutSearch),
+                ("page-add-a-layout-nothing", Page::MoreKeyboardAndMouse, InputFixture::AddLayoutNothing),
+                ("page-more-keyboard-and-mouse-rules-unreadable", Page::MoreKeyboardAndMouse, InputFixture::RulesUnreadable),
             ];
             // Two gestures set, as the picture has it: the link says so.
             for _ in 0..2 {

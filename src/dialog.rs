@@ -79,6 +79,8 @@ pub(crate) struct Opened<'a> {
 /// `None` for a close that leaves nothing to point at.
 pub(crate) fn reveal_after(message: &Message) -> Option<Message> {
     use crate::modules::bluetooth::{Message as Bluetooth, Row as BluetoothRow};
+    use crate::modules::input::Message as Input;
+    use crate::modules::kb_layouts as kb;
     use crate::modules::network::{Message as Network, Row};
     match message {
         // Joining a network: closed by Cancel (Escape and the dim send it
@@ -95,6 +97,10 @@ pub(crate) fn reveal_after(message: &Message) -> Option<Message> {
         Message::Bluetooth(
             Bluetooth::PairingCancelled(..) | Bluetooth::PairingAccepted(..) | Bluetooth::Paired(_, Ok(())),
         ) => Some(Message::Bluetooth(Bluetooth::Highlight(BluetoothRow::Asked))),
+        // Add a layout: Cancel (Escape and the dim send it too) outlines the row
+        // that opened it, Add outlines the layout it added.
+        Message::Input(Input::Keyboard(kb::Edit::Cancel)) => Some(Message::Input(Input::Highlight(kb::ROW_ADD))),
+        Message::Input(Input::Keyboard(kb::Edit::Confirm)) => Some(Message::Input(Input::Highlight(kb::ROW_NEWEST))),
         #[cfg(test)]
         Message::Stub(stub::StubMessage::Cancel | stub::StubMessage::Confirm) => {
             Some(Message::Stub(stub::StubMessage::Highlight))

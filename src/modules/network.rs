@@ -24,6 +24,7 @@
 //! `Debug` renders a count, from the moment a keystroke lands to the
 //! moment it crosses into `hyprforge_network::NetworkBackend::connect`.
 
+use crate::dialog::OpenDialog;
 use crate::module::{SearchEntry, SettingsModule};
 use crate::modules::reveal;
 use crate::places::Page;
@@ -33,10 +34,10 @@ use hyprforge_network::{
 };
 use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::glyph::Mark;
-use hyprforge_ui::theme::{self, spacing, FontScale};
+use hyprforge_ui::theme::{self, FontScale};
 use hyprforge_ui::widgets::{
-    chevron_space, config_line, hero_card, hint_text, primary_button, scaled_text, secondary_button,
-    setting_list, text_field, toggle, LinkRow, SettingRow, Tint,
+    chevron_space, config_line, hint_text, scaled_text, secondary_button, setting_list, text_field, toggle, FormDialog,
+    LinkRow, SettingRow,
 };
 use iced::widget::{button, column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task};
@@ -235,28 +236,66 @@ fn cannot_join(security: Security) -> Option<&'static str> {
     }
 }
 
-/// A network being joined: the row that was clicked, plus whatever has
-/// been typed toward its passphrase.
+/// A network being joined: the one pressed, and what has been typed toward
+/// its password. The dialog is drawn from this, and this is the only place
+/// the password lives.
 ///
-/// `passphrase` is a [`Psk`] and not a `String` for the same reason
-/// `hyprforge-network::secret` exists at all — a draft is exactly as
-/// sensitive as the value that gets sent, and holding it as plain text
-/// "just until it's submitted" is the mistake that type was built to make
-/// unreachable.
-struct JoinDraft {
+/// `password` is a [`Psk`] — it wraps `hyprforge_secret::Secret`, which
+/// zeroizes on drop and whose `Debug` renders a length and nothing else —
+/// from the first keystroke to the moment it crosses into
+/// `NetworkBackend::connect`. There is no `String` field and nothing that
+/// copies it: `JoinConfirm` clones the `Psk` into the call and nowhere else.
+/// (iced's text input keeps a copy of what it shows for its own editing
+/// state; that copy is outside our reach.)
+///
+/// It is dropped — the form set back to `None` — by Cancel, Escape, a press
+/// on the dim, success, any change of page, Wi-Fi going off and NetworkManager
+/// going away. It is kept by a refused password (the dots stay, so the next
+/// try is a correction) and by any other failure (the dialog stays open).
+struct JoinForm {
     ap: AccessPoint,
-    passphrase: Psk,
-    /// Set once a connect attempt is in flight, so the dialog can't be
-    /// submitted twice while NetworkManager is mid-handshake.
+    password: Psk,
+    /// A connect attempt is in flight, so the verb reads "Connecting…" and
+    /// cannot be pressed again.
     connecting: bool,
-    error: Option<String>,
+    /// NetworkManager answered that the password was not accepted.
+    refused: bool,
 }
+
+/// Written by hand so that what is typed is never in it: a `{:?}` of the form
+/// — or of a module that holds one — shows how many characters were typed
+/// and nothing else.
+impl std::fmt::Debug for JoinForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinForm")
+            .field("network", &self.ap.ssid)
+            .field("password", &self.password)
+            .field("connecting", &self.connecting)
+            .field("refused", &self.refused)
+            .finish()
+    }
+}
+
+/// Whether Connect can be pressed: a password that could be a Wi-Fi password
+/// and no attempt already running. Anything shorter or longer than WPA allows
+/// is never sent — NetworkManager reports it as a wrong password seconds
+/// later, and the two must not look the same when one was avoidable on sight.
+fn can_connect(password: &Psk, connecting: bool) -> bool {
+    !connecting && password.is_plausible_wpa()
+}
+
+/// The password field, so that opening the dialog can ask it to take focus.
+static PASSWORD_ID: std::sync::LazyLock<iced::widget::Id> =
+    std::sync::LazyLock::new(|| iced::widget::Id::new("network-join-password"));
 
 /// A row of the Network page that something can bring into view: a search
 /// result, in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Row {
     Wifi,
+    /// The row a dialog came from, or the network it connected: outlined when
+    /// the dialog closes, because iced cannot give focus back to a row.
+    Joined,
 }
 
 #[derive(Debug, Clone)]
@@ -375,7 +414,9 @@ pub struct NetworkModule<B: NetworkBackend + 'static> {
     /// section that disappears once the first load says so is better than
     /// one that appears late on nearly every machine.
     wifi_present: bool,
-    joining: Option<JoinDraft>,
+    joining: Option<JoinForm>,
+    /// The network the last dialog was about: the row outlined when it closes.
+    joined: Option<Ssid>,
     /// A connect is in flight to this network: a second press while it runs
     /// does nothing.
     connecting: Option<Ssid>,
@@ -424,6 +465,7 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             details_failed: false,
             wifi_present: true,
             joining: None,
+            joined: None,
             connecting: None,
             couldnt: None,
             generation: 0,
@@ -505,6 +547,11 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
         reveal::is_outlined(&self.highlight, row, now)
     }
 
+    /// Whether `ssid`'s row is the one a dialog just closed on.
+    fn joined_outlined(&self, ssid: &Ssid, now: Instant) -> bool {
+        self.joined.as_ref() == Some(ssid) && self.outlined(Row::Joined, now)
+    }
+
     /// The saved profile of the network in use, if there is one: what
     /// "Forget this network" forgets. Two profiles of one name cannot be
     /// told apart from what the library reports (`backend.rs:28-32`), so
@@ -521,6 +568,22 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
     /// said that this is the one in use.
     fn is_the_one_in_use(&self, saved: &SavedNetwork) -> bool {
         self.saved.iter().filter(|s| s.ssid == saved.ssid).count() == 1
+    }
+}
+
+/// Written by hand, and short: the form is shown the way `JoinForm` shows it
+/// — a count of what was typed and nothing else — and nothing else here is
+/// worth printing.
+impl<B: NetworkBackend + 'static> std::fmt::Debug for NetworkModule<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkModule")
+            .field("loading", &self.loading)
+            .field("unavailable", &self.unavailable)
+            .field("status_silent", &self.status_silent)
+            .field("joining", &self.joining)
+            .field("connecting", &self.connecting)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
     }
 }
 
@@ -567,7 +630,7 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
             Message::Polled(_, result) => {
                 let result = *result;
                 self.loading = false;
-                // Any of the calls can be the one that notices
+                // Any of the five reads can be the one that notices
                 // NetworkManager is gone — the mock fails them all at
                 // once, but the real backend fails whichever call it was
                 // mid-way through. Whichever it is, it wins: an empty
@@ -724,13 +787,16 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 }
 
                 if ap.security.needs_passphrase() {
-                    self.joining = Some(JoinDraft {
+                    // The dialog opens over the page and asks for the
+                    // password field: nothing grows under the row.
+                    self.joined = Some(ap.ssid.clone());
+                    self.joining = Some(JoinForm {
                         ap,
-                        passphrase: Psk::new(String::new()),
+                        password: Psk::new(String::new()),
                         connecting: false,
-                        error: None,
+                        refused: false,
                     });
-                    Task::none()
+                    iced::widget::operation::focus(PASSWORD_ID.clone())
                 } else {
                     // Open and OWE networks need nothing typed — the whole
                     // point of not needing a passphrase — so this connects
@@ -746,47 +812,46 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
             }
             // The shell goes there once the module has taken the message.
             Message::OpenDetails | Message::OpenSaved => Task::none(),
-            Message::PassphraseChanged(passphrase) => {
+            Message::PassphraseChanged(password) => {
                 if let Some(join) = &mut self.joining {
-                    join.passphrase = passphrase;
-                    join.error = None;
+                    // Typing again is correcting it: what was said about the
+                    // last one is not said about this.
+                    join.password = password;
+                    join.refused = false;
+                    self.couldnt = None;
                 }
                 Task::none()
             }
             Message::JoinConfirm => {
-                if self.connecting.is_some() {
-                    return Task::none();
-                }
                 let Some(join) = &mut self.joining else {
                     return Task::none();
                 };
-                // A passphrase too short or too long for WPA is refused
-                // here rather than sent: NetworkManager reports that the
-                // same way it reports a wrong password, several seconds
-                // later, and the two must not look identical to the user
-                // when one of them was avoidable on sight.
-                if join.ap.security.needs_passphrase() && !join.passphrase.is_plausible_wpa() {
-                    join.error = Some(
-                        "That password doesn't look right for this network — WPA needs \
-                         8 to 63 characters, or a 64-character key."
-                            .to_string(),
-                    );
+                // The verb is not pressable until `can_connect`, and a stray
+                // message is held to the same rule: nothing that could not be
+                // a Wi-Fi password is ever sent.
+                if self.connecting.is_some() || !can_connect(&join.password, join.connecting) {
                     return Task::none();
                 }
                 join.connecting = true;
-                join.error = None;
+                join.refused = false;
                 self.connecting = Some(join.ap.ssid.clone());
                 self.couldnt = None;
                 let backend = Arc::clone(&self.backend);
                 let ap = join.ap.clone();
-                let psk = join.ap.security.needs_passphrase().then(|| join.passphrase.clone());
+                let psk = join.password.clone();
                 Task::perform(
-                    async move { backend.connect(&ap, psk.as_ref()).await.map_err(LoadError::from) },
+                    async move { backend.connect(&ap, Some(&psk)).await.map_err(LoadError::from) },
                     Message::Connected,
                 )
             }
+            // Cancel, Escape and a press on the dim: the password goes. A
+            // connect already running is not stopped — NetworkManager may
+            // still finish — so the row says "Connecting…" until it answers.
             Message::JoinCancel => {
                 self.joining = None;
+                if self.connecting.is_none() {
+                    self.couldnt = None;
+                }
                 Task::none()
             }
             Message::Connected(Ok(())) => {
@@ -801,15 +866,25 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 // something to put the library's sentence in a log for.
                 tracing::warn!(kind = ?e.kind, "connecting to a network failed");
                 let to = self.connecting.take();
-                // The join form, if one is open, keeps its own error —
-                // that is what tells the user their password (not the
-                // whole page) is what's wrong, and leaves the form open on
-                // the network they were trying to join.
-                if let Some(join) = &mut self.joining {
-                    join.connecting = false;
-                    join.error = Some(e.message);
-                } else if let Some(ssid) = to {
-                    self.couldnt = Some((ssid, e.message));
+                match (&mut self.joining, to) {
+                    // A refused password is about the password: the dialog
+                    // stays, the dots stay, and the Password row says so.
+                    (Some(join), _) if e.kind == Failure::BadPassword => {
+                        join.connecting = false;
+                        join.refused = true;
+                    }
+                    // Any other failure keeps the dialog and what was typed,
+                    // and says so inside it.
+                    (Some(join), Some(ssid)) => {
+                        join.connecting = false;
+                        self.couldnt = Some((ssid, e.message));
+                    }
+                    (Some(join), None) => join.connecting = false,
+                    // No dialog (a saved or open network, or one cancelled
+                    // while it ran): the row says it, and never blames the
+                    // password.
+                    (None, Some(ssid)) => self.couldnt = Some((ssid, e.message)),
+                    (None, None) => {}
                 }
                 Task::none()
             }
@@ -988,8 +1063,8 @@ fn lock_slot<'a>(scale: FontScale) -> Element<'a, Message> {
 }
 
 impl<B: NetworkBackend + 'static> NetworkModule<B> {
-    /// The Network page: the rows, a gap, "Saved networks", and — until
-    /// joining moves under its row — the password form.
+    /// The Network page: the rows, a gap, and "Saved networks". Nothing is
+    /// ever drawn under a network's row: joining is a dialog over the page.
     pub(crate) fn network_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
         let mut page = column![].width(Length::Fill);
         let rows = self.network_rows(scale, names, now);
@@ -1000,11 +1075,6 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             page = page.push(
                 container(setting_list(vec![link]))
                     .padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO }),
-            );
-        }
-        if let Some(join) = &self.joining {
-            page = page.push(
-                container(self.join_dialog(join, scale)).padding(iced::Padding { top: spacing::LG, ..iced::Padding::ZERO }),
             );
         }
         page.into()
@@ -1040,10 +1110,10 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
         if self.status.as_ref().map(|s| s.radio) == Some(RadioState::On) {
             let connected = self.status.as_ref().and_then(|s| s.connected_to.as_ref());
             if let Some(ssid) = connected {
-                rows.push(self.connected_row(ssid, scale, names));
+                rows.push(self.connected_row(ssid, scale, names, now));
             }
             for ap in self.access_points.iter().filter(|ap| connected != Some(&ap.ssid)) {
-                rows.push(self.network_row(ap, scale, names));
+                rows.push(self.network_row(ap, scale, names, now));
             }
         }
         rows
@@ -1138,7 +1208,7 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
 
     /// The network in use: a link to its own page, with its lock and
     /// signal. Says "Connected" only while the last read answered.
-    fn connected_row(&self, ssid: &Ssid, scale: FontScale, names: bool) -> Element<'_, Message> {
+    fn connected_row(&self, ssid: &Ssid, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
         let ap = self.access_points.iter().find(|ap| &ap.ssid == ssid);
         let mut link = LinkRow::new(ssid.to_display_string(), Message::OpenDetails, scale);
         let mut lines: Vec<Element<'_, Message>> = Vec::new();
@@ -1157,17 +1227,19 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             link = link.trailing(if is_locked(ap.security) { lock_glyph(scale) } else { lock_slot(scale) });
             link = link.trailing(bars_glyph(ap.strength, scale));
         }
-        link.into()
+        reveal::outline(link.into(), self.joined_outlined(ssid, now))
     }
 
     /// A network in range: its name, a lock when it asks for a password,
     /// its signal. The whole row presses — the verb is the press.
-    fn network_row<'a>(&'a self, ap: &'a AccessPoint, scale: FontScale, names: bool) -> Element<'a, Message> {
+    fn network_row<'a>(&'a self, ap: &'a AccessPoint, scale: FontScale, names: bool, now: Instant) -> Element<'a, Message> {
         let joinable = cannot_join(ap.security).is_none();
         let failed = self.couldnt.as_ref().filter(|(ssid, _)| *ssid == ap.ssid);
         let mut lines: Vec<Element<'a, Message>> = Vec::new();
         if let Some(why) = cannot_join(ap.security) {
             lines.push(hint_text(why, scale).into());
+        } else if self.connecting.as_ref() == Some(&ap.ssid) {
+            lines.push(hint_text("Connecting…", scale).into());
         } else if failed.is_some() {
             lines.push(warning_hint("Couldn't connect", scale));
         }
@@ -1193,21 +1265,24 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             line = line.hint(hint);
         }
         let line: Element<'a, Message> = line.into();
-        if joinable { pressable(line, Message::RowClicked(ap.ssid.clone())) } else { line }
+        let row = if joinable { pressable(line, Message::RowClicked(ap.ssid.clone())) } else { line };
+        reveal::outline(row, self.joined_outlined(&ap.ssid, now))
     }
 
     /// The network in use, on its own page: Disconnect, its addresses,
     /// Forget. Two lists a gap apart.
     pub(crate) fn details_page(&self, scale: FontScale, names: bool) -> Element<'_, Message> {
         let [first, second] = self.details_rows(scale, names);
+        let first_drawn = !first.is_empty();
         let mut page = column![].width(Length::Fill);
-        if !first.is_empty() {
+        if first_drawn {
             page = page.push(setting_list(first));
         }
         if !second.is_empty() {
-            page = page.push(
-                container(setting_list(second)).padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO }),
-            );
+            // The gap is between two lists: with nothing above it there is
+            // nothing to be a gap from.
+            let gap = if first_drawn { scale.apply(24.0) } else { 0.0 };
+            page = page.push(container(setting_list(second)).padding(iced::Padding { top: gap, ..iced::Padding::ZERO }));
         }
         page.into()
     }
@@ -1341,41 +1416,49 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             .collect()
     }
 
-    fn join_dialog<'a>(&'a self, join: &'a JoinDraft, scale: FontScale) -> Element<'a, Message> {
-        let mut body = column![scaled_text(
-            format!("Join {}", join.ap.ssid.to_display_string()),
-            15.0,
-            scale,
-        )
-        .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })]
-        .spacing(spacing::SM);
+    /// Whether the join dialog is open. The shell reads this on every key.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.joining.is_some()
+    }
 
-        if let Some(err) = &join.error {
-            body = body.push(scaled_text(err.clone(), 13.0, scale).color(theme::warning()));
-        }
-
-        body = body.push(
-            text_field("Password", join.passphrase.expose(), ControlWidth::M, scale)
+    /// The dialog for the network being joined, while there is one: "Connect
+    /// to NAME", one Password row, Cancel and Connect.
+    ///
+    /// Connect acts when pressed — it never raises the Apply bar — and can be
+    /// pressed once the password could be a Wi-Fi password. A refused password
+    /// is said under the field, in NetworkManager's own sentence; any other
+    /// failure in one line where the danger sentence would be. The dialog does
+    /// not close on a failure, and what was typed stays. The field takes no
+    /// `on_submit`: Enter is the shell's, and does the verb only when it can.
+    pub(crate) fn dialog(&self, scale: FontScale, names: bool) -> Option<OpenDialog<'_, Message>> {
+        let join = self.joining.as_ref()?;
+        let name = join.ap.ssid.to_display_string();
+        let mut password = SettingRow::new("Password", scale).control(
+            text_field("Password", join.password.expose(), ControlWidth::M, scale)
+                .id(PASSWORD_ID.clone())
                 .secure(true)
-                .on_input(|typed| Message::PassphraseChanged(Psk::new(typed)))
-                .on_submit(Message::JoinConfirm),
+                .on_input(|typed| Message::PassphraseChanged(Psk::new(typed))),
         );
-
-        let confirm = if join.connecting {
-            secondary_button("Connecting…")
+        if join.refused {
+            password = password.hint(warning_hint(&NetworkError::BadPassphrase.to_string(), scale));
+        }
+        let mut card = FormDialog::new(format!("Connect to {name}"), Message::JoinCancel).row(password);
+        card = if join.connecting {
+            card.busy("Connecting…")
         } else {
-            primary_button("Connect").on_press(Message::JoinConfirm)
+            card.verb("Connect", can_connect(&join.password, join.connecting).then_some(Message::JoinConfirm))
         };
-        body = body.push(
-            row![
-                iced::widget::Space::new().width(Length::Fill),
-                secondary_button("Cancel").on_press(Message::JoinCancel),
-                confirm,
-            ]
-            .spacing(spacing::SM),
-        );
-
-        hero_card(Tint::Accent, body).into()
+        // The library's words are the dim config line. `FormDialog` draws its
+        // `body` above the error sentence and has no place under it, so with
+        // config names shown the line sits above the sentence — see the report
+        // to the owner: a place under it needs a library change.
+        if let Some((_, why)) = self.couldnt.as_ref().filter(|(ssid, _)| *ssid == join.ap.ssid) {
+            card = card.error(format!("Couldn't connect to {name}"));
+            if names {
+                card = card.body(config_line(why.clone(), scale));
+            }
+        }
+        Some(OpenDialog::new(card))
     }
 }
 
@@ -1532,6 +1615,9 @@ pub(crate) enum NetworkFixture {
     Details,
     /// As `Connected`, with all three networks saved.
     Saved,
+    /// As `Connected`, but Cafe Slytherin is not saved: pressing it asks for
+    /// its password.
+    Joining,
     /// As `Details`, but the profile is saved twice under one name.
     TwoProfiles,
     /// As `Details`, but the status read did not answer: what was held stays.
@@ -1577,6 +1663,13 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
         };
         let unavailable = || LoadError::from(NetworkError::Unavailable);
         let loaded = match fixture {
+            NetworkFixture::Joining => Loaded {
+                status: Ok(on(Some("Home-5G"))),
+                access_points: Ok(points),
+                saved: Ok(vec![saved("Home-5G", 1, true)]),
+                wired: Ok(vec![]),
+                details: Ok(None),
+            },
             NetworkFixture::StatusFailed => Loaded {
                 status: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
                 access_points: Ok(points),
@@ -1651,6 +1744,35 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             },
         };
         let _ = self.update(Message::Polled(self.generation, Box::new(loaded)));
+    }
+
+    /// The join dialog open on Cafe Slytherin with `typed` in its field. The
+    /// render and the tests give it a fixed invented string — never a real
+    /// password. Fed through `update`; the tasks it returns are dropped, so
+    /// nothing reaches NetworkManager.
+    pub(crate) fn render_fixture_joining(&mut self, typed: &str) {
+        self.render_fixture_state(NetworkFixture::Joining);
+        let _ = self.update(Message::RowClicked(Ssid::new("Cafe Slytherin")));
+        let _ = self.update(Message::PassphraseChanged(Psk::new(typed)));
+    }
+
+    /// Connect pressed on the open dialog, and `answer` came back: nothing
+    /// (still running) or a failure.
+    pub(crate) fn render_fixture_join_pressed(&mut self, answer: Option<NetworkError>) {
+        let _ = self.update(Message::JoinConfirm);
+        if let Some(error) = answer {
+            let _ = self.update(Message::Connected(Err(LoadError::from(error))));
+        }
+    }
+
+    /// Whether `ssid`'s row is outlined now: what closing a dialog leaves.
+    pub(crate) fn is_joined_outlined(&self, ssid: &Ssid) -> bool {
+        self.joined_outlined(ssid, Instant::now())
+    }
+
+    /// Whether a join dialog is open and a connect is running in it.
+    pub(crate) fn is_joining_and_connecting(&self) -> bool {
+        self.joining.as_ref().is_some_and(|j| j.connecting)
     }
 
     /// Whether the Wi-Fi row is outlined now: for the shell's tests.
@@ -2371,43 +2493,308 @@ mod tests {
         assert!(rendered.contains("chars"), "expected a redacted count, got {rendered}");
     }
 
-    #[test]
-    fn a_secured_network_asks_for_a_passphrase_and_refuses_an_implausible_one_before_the_backend_is_called() {
+    // --- joining, in a dialog -------------------------------------------------------
+
+    /// A fixed, invented password for every test that types one. Twenty-one
+    /// characters, unlike any word the page says.
+    const SECRET: &str = "zq7-ximulet-kwyd-9v3j";
+
+    /// The module with the dialog open on Cafe Slytherin and SECRET typed.
+    fn joining() -> (NetworkModule<MockBackend>, Arc<MockBackend>) {
         let (mut m, backend) = module();
-        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("home", Security::Wpa2Personal, 70)], vec![])));
-        let _ = m.update(Message::RowClicked(Ssid::new("home")));
-        assert!(m.joining.is_some(), "a secured network opens the passphrase dialog");
+        m.render_fixture_joining(SECRET);
+        assert!(m.dialog_open());
+        (m, backend)
+    }
+
+    /// Whether any four characters in a row of `secret` appear in `text`.
+    fn leaks(text: &str, secret: &str) -> bool {
+        secret.as_bytes().windows(4).any(|w| text.contains(std::str::from_utf8(w).unwrap()))
+    }
+
+    fn dialog_card(m: &NetworkModule<MockBackend>, names: bool) -> Element<'_, Message> {
+        m.dialog(FontScale::default(), names).expect("a dialog is open").card.view(1100.0, FontScale::default())
+    }
+
+    fn dialog_says(m: &NetworkModule<MockBackend>, text: &str) -> bool {
+        says(dialog_card(m, false), text)
+    }
+
+    #[test]
+    fn pressing_a_secured_network_opens_a_dialog_titled_connect_to_its_name() {
+        let (mut m, _backend) = module();
+        m.render_fixture_state(NetworkFixture::Joining);
+        assert!(!m.dialog_open() && m.dialog(FontScale::default(), false).is_none());
+        let _ = m.update(Message::RowClicked(Ssid::new("Cafe Slytherin")));
+        assert!(m.dialog_open());
+        for text in ["Connect to Cafe Slytherin", "Password", "Cancel", "Connect"] {
+            assert!(dialog_says(&m, text), "{text:?}");
+        }
+        assert!(!dialog_says(&m, "Connecting…"));
+    }
+
+    #[test]
+    fn the_network_list_never_grows_rows_under_a_network() {
+        let (mut m, _backend) = module();
+        m.render_fixture_state(NetworkFixture::Joining);
+        let rows = |m: &NetworkModule<MockBackend>| m.network_rows(FontScale::default(), false, Instant::now()).len();
+        let before = rows(&m);
+        let _ = m.update(Message::RowClicked(Ssid::new("Cafe Slytherin")));
+        assert_eq!(rows(&m), before, "the list is the list, with or without the dialog");
+        assert!(!says(network_page(&m, false), "Password"), "and nothing of the form is on the page");
+    }
+
+    #[test]
+    fn opening_the_dialog_asks_for_the_password_field_to_take_focus() {
+        let (mut m, _backend) = module();
+        m.render_fixture_state(NetworkFixture::Joining);
+        let task = m.update(Message::RowClicked(Ssid::new("Cafe Slytherin")));
+        assert!(task.units() > 0, "a widget operation is asked for");
+        assert!(outputs(task).is_empty(), "and it is only that: nothing is sent to the backend or back");
+        // A saved network opens nothing and asks for no focus: it connects.
+        let (mut m, backend) = module();
+        m.render_fixture_state(NetworkFixture::Connected);
+        *backend.saved.lock().unwrap() = vec![saved("Cafe Slytherin", "/org/freedesktop/NetworkManager/Settings/2", false)];
+        let sent = outputs(m.update(Message::RowClicked(Ssid::new("Cafe Slytherin"))));
+        assert!(!m.dialog_open());
+        assert!(matches!(sent[..], [Message::Connected(Ok(()))]));
+    }
+
+    #[test]
+    fn connect_cannot_be_pressed_until_the_password_could_be_a_wifi_password() {
+        for (typed, ok) in [
+            ("", false),
+            ("short", false),
+            ("1234567", false),
+            ("12345678", true),
+            (&"p".repeat(63), true),
+            (&"p".repeat(64), false),
+            (&"a1".repeat(32), true),
+        ] {
+            assert_eq!(can_connect(&Psk::new(typed.to_string()), false), ok, "{} characters", typed.len());
+        }
+        assert!(!can_connect(&Psk::new(SECRET.to_string()), true), "and not while one is running");
+        let (mut m, _backend) = joining();
+        assert!(m.dialog(FontScale::default(), false).unwrap().card.confirm_message().is_some());
         let _ = m.update(Message::PassphraseChanged(Psk::new("short".to_string())));
-        let _ = m.update(Message::JoinConfirm);
-        assert!(m.joining.as_ref().unwrap().error.is_some(), "an implausible password is refused on the spot");
-        assert!(backend.connect_calls.lock().unwrap().is_empty(), "the backend must never see a password the screen already knows is wrong");
+        assert!(m.dialog(FontScale::default(), false).unwrap().card.confirm_message().is_none(), "drawn, not pressable");
     }
 
-    /// A rejected password is a fact about the password, not about the
-    /// connection — the page must keep saying "not connected" and keep
-    /// the dialog open so the user can try again.
     #[test]
-    fn a_wrong_passphrase_reports_a_bad_password_and_does_not_leave_the_screen_claiming_to_be_connected() {
+    fn a_password_too_short_for_wifi_is_never_sent() {
+        let (mut m, backend) = joining();
+        let _ = m.update(Message::PassphraseChanged(Psk::new("short".to_string())));
+        let sent = outputs(m.update(Message::JoinConfirm));
+        assert!(sent.is_empty(), "nothing was asked");
+        assert!(backend.connect_calls.lock().unwrap().is_empty(), "the backend must never see a password the page knows is wrong");
+        assert!(m.dialog_open() && !m.is_joining_and_connecting());
+    }
+
+    #[test]
+    fn enter_connects_and_escape_or_the_dim_layer_closes_the_dialog_without_asking() {
+        let (m, _backend) = joining();
+        let open = m.dialog(FontScale::default(), false).unwrap();
+        assert!(matches!(open.card.confirm_message(), Some(Message::JoinConfirm)), "Enter is Connect");
+        assert!(matches!(open.card.cancel_message(), Message::JoinCancel), "the dim layer is Cancel");
+        assert!(matches!(open.escape, Message::JoinCancel), "and so is Escape");
+        let (mut m, _backend) = joining();
+        let _ = m.update(Message::JoinCancel);
+        assert!(!m.dialog_open(), "with a password typed, one press and it is gone");
+    }
+
+    #[test]
+    fn typing_in_the_field_sends_the_text_of_the_press_into_the_password() {
         let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("home", Security::Wpa2Personal, 70)], vec![])));
-        let _ = m.update(Message::RowClicked(Ssid::new("home")));
-        let _ = m.update(Message::PassphraseChanged(Psk::new("a-plausible-passphrase".to_string())));
+        m.render_fixture_state(NetworkFixture::Joining);
+        let _ = m.update(Message::RowClicked(Ssid::new("Cafe Slytherin")));
+        let mut sim = simulator(dialog_card(&m, false));
+        let y = crate::modules::testing::row_y(&mut sim, "Password");
+        crate::modules::testing::press_at(&mut sim, iced::Point::new(480.0, y));
+        let _ = sim.typewrite("Ab3$efgh");
+        let sent: Vec<Message> = sim.into_messages().collect();
+        assert!(!sent.is_empty() && sent.iter().all(|m| matches!(m, Message::PassphraseChanged(_))), "{sent:?}");
+        for message in sent {
+            let _ = m.update(message);
+        }
+        assert_eq!(m.joining.as_ref().unwrap().password.expose(), "Ab3$efgh", "capitals and symbols arrive as typed");
+    }
+
+    #[test]
+    fn a_wrong_password_keeps_the_dialog_open_with_what_was_typed_and_says_so_in_networkmanagers_words() {
+        let (mut m, _backend) = joining();
+        let sentence = NetworkError::BadPassphrase.to_string();
         let _ = m.update(Message::JoinConfirm);
+        assert!(dialog_says(&m, "Connecting…"));
         let _ = m.update(Message::Connected(Err(LoadError::from(NetworkError::BadPassphrase))));
-        let join = m.joining.as_ref().expect("the dialog stays open so the user can retry");
-        assert!(join.error.as_ref().is_some_and(|e| e.contains("password")));
-        assert!(!join.connecting, "no attempt is in flight after a failure");
-        assert_eq!(m.status.as_ref().and_then(|s| s.connected_to.as_ref()), None);
-        assert!(m.couldnt.is_none(), "the row does not blame the connection for the password");
+        assert!(m.dialog_open(), "it stays");
+        assert_eq!(m.joining.as_ref().unwrap().password.expose(), SECRET, "with the dots kept");
+        assert!(dialog_says(&m, &sentence));
+        assert_eq!(sentence, "The password for this network wasn't accepted.");
+        assert!(!dialog_says(&m, "Couldn't connect to Cafe Slytherin"), "it blames the password, not the connection");
+        assert!(m.dialog(FontScale::default(), false).unwrap().card.confirm_message().is_some(), "Connect can be pressed again");
+        assert_eq!(m.status.as_ref().and_then(|s| s.connected_to.as_ref()), Some(&Ssid::new("Home-5G")), "nothing claims a new connection");
+        // Typing again is correcting it.
+        let _ = m.update(Message::PassphraseChanged(Psk::new(format!("{SECRET}x"))));
+        assert!(!dialog_says(&m, &sentence));
     }
 
     #[test]
-    fn a_successful_join_closes_the_dialog() {
+    fn any_other_failure_keeps_the_dialog_open_and_says_couldnt_connect_to_that_network() {
+        let (mut m, _backend) = joining();
+        let timed = NetworkError::TimedOut(Duration::from_secs(5));
+        let library = timed.to_string();
+        let _ = m.update(Message::JoinConfirm);
+        let _ = m.update(Message::Connected(Err(LoadError::from(timed))));
+        assert!(m.dialog_open());
+        assert_eq!(m.joining.as_ref().unwrap().password.expose(), SECRET, "what was typed stays");
+        assert!(dialog_says(&m, "Couldn't connect to Cafe Slytherin"));
+        assert!(!dialog_says(&m, &NetworkError::BadPassphrase.to_string()));
+        assert!(!dialog_says(&m, &library), "the library's words are not on the dialog…");
+        assert!(says(dialog_card(&m, true), &library), "…except on the dim line while config names are shown");
+    }
+
+    #[test]
+    fn a_saved_network_that_cannot_be_reached_says_couldnt_connect_on_its_row_and_never_blames_the_password() {
         let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("home", Security::Wpa2Personal, 70)], vec![])));
-        let _ = m.update(Message::RowClicked(Ssid::new("home")));
+        m.render_fixture_state(NetworkFixture::Connected);
+        let _ = m.update(Message::RowClicked(Ssid::new("Cafe Slytherin")));
+        assert!(!m.dialog_open());
+        let _ = m.update(Message::Connected(Err(LoadError::from(NetworkError::BadPassphrase))));
+        assert!(!m.dialog_open(), "no dialog for a saved network");
+        assert!(says(network_page(&m, false), "Couldn't connect"));
+        assert!(!says(network_page(&m, false), &NetworkError::BadPassphrase.to_string()));
+    }
+
+    #[test]
+    fn while_a_network_connects_its_row_says_connecting_and_no_other_press_starts_another() {
+        let (mut m, _backend) = module();
+        m.render_fixture_state(NetworkFixture::Connected);
+        assert!(m.update(Message::RowClicked(Ssid::new("voldemort-guest"))).units() > 0);
+        assert!(says(network_page(&m, false), "Connecting…"));
+        assert_eq!(m.update(Message::RowClicked(Ssid::new("Cafe Slytherin"))).units(), 0, "one at a time");
         let _ = m.update(Message::Connected(Ok(())));
-        assert!(m.joining.is_none());
+        assert!(!says(network_page(&m, false), "Connecting…"));
+    }
+
+    #[test]
+    fn cancel_while_connecting_closes_the_dialog_and_the_row_says_connecting_until_the_answer() {
+        let (mut m, _backend) = joining();
+        let _ = m.update(Message::JoinConfirm);
+        assert!(m.is_joining_and_connecting());
+        let _ = m.update(Message::JoinCancel);
+        assert!(!m.dialog_open(), "closed, and the password with it");
+        assert!(says(network_page(&m, false), "Connecting…"), "NetworkManager may still finish");
+        assert_eq!(m.update(Message::RowClicked(Ssid::new("voldemort-guest"))).units(), 0);
+        let _ = m.update(Message::Connected(Err(LoadError::from(NetworkError::BadPassphrase))));
+        assert!(says(network_page(&m, false), "Couldn't connect"), "a failure now lands on the row");
+        assert!(!says(network_page(&m, false), &NetworkError::BadPassphrase.to_string()));
+    }
+
+    #[test]
+    fn the_password_is_dropped_on_cancel_escape_the_dim_success_leaving_the_page_wifi_going_off_and_the_service_going_away() {
+        type Close = (&'static str, fn(&mut NetworkModule<MockBackend>));
+        let closings: [Close; 7] = [
+            ("cancel, escape and the dim", |m| {
+                let _ = m.update(Message::JoinCancel);
+            }),
+            ("success", |m| {
+                let _ = m.update(Message::JoinConfirm);
+                let _ = m.update(Message::Connected(Ok(())));
+            }),
+            ("leaving the page", |m| {
+                let _ = m.update(Message::Viewing(false));
+            }),
+            ("Wi-Fi switched off here", |m| {
+                let _ = m.update(Message::RadioToggled(false));
+                let _ = m.update(Message::RadioSet(Ok(())));
+            }),
+            ("Wi-Fi turned off elsewhere", |m| {
+                let generation = m.generation;
+                let _ = m.update(Message::Polled(generation, Box::new(loaded(status(RadioState::Off, None), vec![], vec![]))));
+            }),
+            ("NetworkManager going away", |m| {
+                let generation = m.generation;
+                let gone = || LoadError::from(NetworkError::Unavailable);
+                let _ = m.update(Message::Polled(generation, Box::new(Loaded { status: Err(gone()), ..loaded(status(RadioState::On, None), vec![], vec![]) })));
+            }),
+            ("the radio being hard blocked", |m| {
+                let generation = m.generation;
+                let _ = m.update(Message::Polled(generation, Box::new(loaded(status(RadioState::HardwareOff, None), vec![], vec![]))));
+            }),
+        ];
+        for (how, close) in closings {
+            let (mut m, _backend) = joining();
+            close(&mut m);
+            assert!(m.joining.is_none(), "{how}: the form is gone");
+            assert!(!m.dialog_open(), "{how}");
+            assert!(!leaks(&format!("{m:?}"), SECRET), "{how}: nothing of it is left in the module");
+        }
+    }
+
+    #[test]
+    fn the_password_reaches_the_backend_unchanged_and_only_through_connect() {
+        let (mut m, backend) = joining();
+        let sent = outputs(m.update(Message::JoinConfirm));
+        let calls = backend.connect_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, Ssid::new("Cafe Slytherin"));
+        assert_eq!(calls[0].1.as_deref(), Some(SECRET), "exactly what was typed");
+        assert!(matches!(sent[..], [Message::Connected(Ok(()))]));
+        assert!(!leaks(&format!("{sent:?}"), SECRET), "and nothing it sent back carries it");
+        assert!(!leaks(&format!("{:?}", m.update(Message::Refresh).units()), SECRET));
+    }
+
+    #[test]
+    fn a_debug_dump_of_the_network_page_while_a_password_is_typed_shows_a_count_and_nothing_else() {
+        assert_eq!(SECRET.len(), 21);
+        let (mut m, _backend) = joining();
+        let dump = format!("{m:?}");
+        assert!(dump.contains("<21 chars>"), "{dump}");
+        assert!(!leaks(&dump, SECRET), "the module: {dump}");
+        assert!(dump.contains("Cafe Slytherin"), "the network is there to be seen");
+        let form = format!("{:?}", m.joining.as_ref().unwrap());
+        assert!(form.contains("<21 chars>") && !leaks(&form, SECRET), "the form: {form}");
+        let card = format!("{:?}", m.dialog(FontScale::default(), true).unwrap().card);
+        assert!(!leaks(&card, SECRET), "the dialog: {card}");
+        let typed = format!("{:?}", Message::PassphraseChanged(Psk::new(SECRET.to_string())));
+        assert!(typed.contains("<21 chars>") && !leaks(&typed, SECRET), "the message: {typed}");
+        // While it runs, and after a refusal, still.
+        let _ = m.update(Message::JoinConfirm);
+        assert!(!leaks(&format!("{m:?}"), SECRET));
+        let _ = m.update(Message::Connected(Err(LoadError::from(NetworkError::BadPassphrase))));
+        assert!(!leaks(&format!("{m:?}"), SECRET));
+    }
+
+    #[test]
+    fn joining_never_raises_the_apply_bar() {
+        let (mut m, _backend) = joining();
+        assert!(m.pending().is_none());
+        let _ = m.update(Message::JoinConfirm);
+        assert!(m.pending().is_none());
+        let _ = m.update(Message::Connected(Err(LoadError::from(NetworkError::BadPassphrase))));
+        assert!(m.pending().is_none());
+    }
+
+    #[test]
+    fn the_network_details_page_leaves_no_gap_above_a_list_with_nothing_over_it() {
+        // The connected network held by a failed status read, with no
+        // Disconnect row: the facts are first, and nothing is above them.
+        let m = fixture(NetworkFixture::Details);
+        let [first, second] = m.details_rows(FontScale::default(), false);
+        assert!(!first.is_empty() && !second.is_empty());
+        let mut m = fixture(NetworkFixture::Details);
+        m.render_fixture_state(NetworkFixture::StatusFailed);
+        let [first, second] = m.details_rows(FontScale::default(), false);
+        assert!(first.is_empty() && !second.is_empty());
+        let page = m.details_page(FontScale::default(), false);
+        let mut sim = simulator(page);
+        let y = crate::modules::testing::row_y(&mut sim, "IP address");
+        let with_first = {
+            let m = fixture(NetworkFixture::Details);
+            let mut sim = simulator(m.details_page(FontScale::default(), false));
+            crate::modules::testing::row_y(&mut sim, "IP address")
+        };
+        assert!(y < with_first - 60.0, "the facts start higher without a Connected row and its gap: {y} against {with_first}");
     }
 
     #[test]

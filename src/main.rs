@@ -1,3 +1,4 @@
+mod dialog;
 mod ipc;
 mod look;
 mod module;
@@ -930,6 +931,12 @@ enum Message {
     Reveal(Page, Vec<Message>),
     FocusSearch,
     ClearOrCancel,
+    /// A key an open dialog answers: Escape cancels it, Enter does its verb
+    /// when the verb can be pressed. See [`window_event`].
+    DialogKey(hyprforge_ui::widgets::DialogKey),
+    /// The test dialog's own messages (see `dialog::stub`).
+    #[cfg(test)]
+    Stub(dialog::stub::StubMessage),
     RefreshActive,
     Displays(modules::displays::Message),
     WindowRules(modules::window_rules::Message),
@@ -1010,6 +1017,10 @@ struct App {
     sidebar_overlay: bool,
     /// The pinned countdown prompt, while a display change is provisional.
     revert_popup: Option<window::Id>,
+    /// A page with a dialog of its own, for the tests of what the shell does
+    /// around one: no module has a real dialog yet.
+    #[cfg(test)]
+    stub_dialog: dialog::stub::StubDialog,
 }
 
 impl App {
@@ -1095,6 +1106,8 @@ impl App {
                 window_width: main_window_settings().size.width,
                 sidebar_overlay: false,
                 revert_popup: None,
+                #[cfg(test)]
+                stub_dialog: dialog::stub::StubDialog::default(),
             },
             Task::batch([
                 window::open(main_window_settings()).1.map(Message::WindowOpened),
@@ -1161,7 +1174,67 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // A dialog that this message closes leaves the row it came from
+        // outlined, the way a search result's row is: iced cannot give focus
+        // back to a row, and the outline is how a person sees where they are.
+        if !self.dialog_open() {
+            return self.apply(message);
+        }
+        let reveal = dialog::reveal_after(&message);
+        let task = self.apply(message);
+        match reveal {
+            Some(row) if !self.dialog_open() => Task::batch([task, self.apply(row)]),
+            _ => task,
+        }
+    }
+
+    fn apply(&mut self, message: Message) -> Task<Message> {
+        // While a dialog is open it is the only thing keys and the pointer
+        // mean anything to. The listeners are swapped when one opens, but iced
+        // recomputes subscriptions only after `update`, so a key in the same
+        // batch as the press that opened it still reaches the old ones — and
+        // an Escape would cancel a draft behind the dialog, and a letter would
+        // start a search with the first character of a Wi-Fi password. So the
+        // messages those listeners send are answered here, whatever sent them.
+        if self.dialog_open() {
+            match message {
+                // Escape: the dialog is answered first, exactly as its own.
+                Message::ClearOrCancel | Message::ClearSearch => {
+                    return self.update(Message::DialogKey(hyprforge_ui::widgets::DialogKey::Cancel));
+                }
+                // Type-anywhere search, the search shortcuts, Back, the place
+                // jumps (Ctrl+1..3, a result) and Refresh: nothing, for the
+                // page is not there to receive them.
+                Message::SearchLetter(..)
+                | Message::SearchChanged(_)
+                | Message::SearchSubmit
+                | Message::FocusSearch
+                | Message::SearchFromRail
+                | Message::Back
+                | Message::Go(_)
+                | Message::Reveal(..)
+                | Message::RefreshActive => return Task::none(),
+                _ => {}
+            }
+        }
         match message {
+            #[cfg(test)]
+            Message::Stub(message) => {
+                self.stub_dialog.update(message);
+                Task::none()
+            }
+            Message::DialogKey(key) => {
+                // The messages are taken first: the open dialog borrows the
+                // app, and what its keys send changes it.
+                let sent = self.open_dialog().map(|open| match key {
+                    hyprforge_ui::widgets::DialogKey::Cancel => Some(open.escape),
+                    hyprforge_ui::widgets::DialogKey::Confirm => open.confirm,
+                });
+                match sent.flatten() {
+                    Some(message) => self.update(message),
+                    None => Task::none(),
+                }
+            }
             Message::Go(place) => {
                 self.place = place;
                 self.sidebar_overlay = false;
@@ -1821,6 +1894,73 @@ impl App {
         sidebar_shape(self.window_width, self.prefs.sidebar_collapsed)
     }
 
+    /// How far in from the window's left the content pane starts: beside the
+    /// sidebar or the rail, or at the edge when the sidebar is not beside it.
+    fn pane_left(&self) -> f32 {
+        match self.shape() {
+            Shape::Full => SIDEBAR_WIDTH,
+            Shape::Rail => hyprforge_ui::widgets::NAV_RAIL_WIDTH,
+            Shape::Hidden => 0.0,
+        }
+    }
+
+    /// Whether a dialog is open. Cheap — it is read by every key press —
+    /// so it asks each module's own flag and builds nothing.
+    ///
+    /// Only the module whose page is on screen is asked: a dialog belongs to
+    /// the page it opened on, and a page the person has left has none.
+    fn dialog_open(&self) -> bool {
+        let Place::Page(page) = self.place else { return false };
+        #[cfg(test)]
+        if self.stub_dialog.open && self.stub_dialog.page == Some(page) {
+            return true;
+        }
+        // Only Network opens a dialog. Leaving it drops what was typed
+        // (`Viewing(false)`), so a dialog never survives onto a sub-page.
+        page == Page::Network && self.network.dialog_open()
+    }
+
+    /// The open dialog, drawn for this window, with what its keys send.
+    ///
+    /// Asks **only the module whose page is open**, through that module's
+    /// own `dialog` — a module with no dialog has no method, and the match
+    /// names every body so a page added later cannot forget the question.
+    fn open_dialog(&self) -> Option<dialog::Opened<'_>> {
+        let Place::Page(page) = self.place else { return None };
+        let scale = self.font_scale;
+        let pane = (self.window_width - self.pane_left()).max(0.0);
+        let from_module: Option<dialog::Opened<'_>> = match body(page) {
+            Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => None,
+            Body::Composed(Composed::NetworkDetails | Composed::SavedNetworks) => None,
+            Body::Composed(Composed::Network) => self
+                .network
+                .dialog(scale, self.prefs.show_config_names)
+                .map(|open| open.into_shell(pane, scale, Message::Network)),
+            Body::Old(screen) => match screen.host() {
+                Host::Displays
+                | Host::WindowRules
+                | Host::Shortcuts
+                | Host::Input
+                | Host::Network
+                | Host::Bluetooth
+                | Host::Power
+                | Host::Tray
+                | Host::AppKeys
+                | Host::Appearance
+                | Host::Desktop
+                | Host::DefaultApps
+                | Host::Session
+                | Host::System
+                | Host::Setup => None,
+            },
+        };
+        #[cfg(test)]
+        if from_module.is_none() && self.stub_dialog.page == Some(page) {
+            return self.stub_dialog.dialog(scale).map(|open| open.into_shell(pane, scale, Message::Stub));
+        }
+        from_module
+    }
+
     /// Brings the sidebar, which has the search field, into reach: beside
     /// the page where the window holds it, over the page where it does not.
     fn expand_sidebar(&mut self) {
@@ -1979,26 +2119,30 @@ impl App {
             Shape::Hidden => page,
         };
         let layers: Element<'_, Message> = if self.sidebar_overlay && shape != Shape::Full {
-            // Three layers: the page; a scrim over all of it that closes the
-            // sidebar when pressed and keeps the pointer from the page
-            // (hover and scroll too, not only presses); and the sidebar,
-            // which keeps the pointer over its whole box, blank space
-            // included. Without them a click on the empty part of the
-            // sidebar fell through to whatever the page had under it.
-            let scrim = iced::widget::opaque(
-                iced::widget::mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-                    .on_press(Message::CloseSidebar),
-            );
-            iced::widget::stack![beside, scrim, iced::widget::opaque(self.sidebar(scale, false))].into()
+            // Three layers: the page; the dim — the theme's own scrim, over
+            // all of it, which closes the sidebar when pressed and keeps the
+            // pointer from the page (hover and scroll too, not only
+            // presses); and the sidebar, which keeps the pointer over its
+            // whole box, blank space included. Without them a click on the
+            // empty part of the sidebar fell through to whatever the page
+            // had under it. The scrim's own content is nothing: the
+            // sidebar is not centred, so it is its own layer.
+            let dim = hyprforge_ui::widgets::scrim(Space::new(), Some(Message::CloseSidebar));
+            iced::widget::stack![beside, dim, iced::widget::opaque(self.sidebar(scale, false))].into()
         } else {
             beside
         };
-        container(layers)
+        let window: Element<'_, Message> = container(layers)
             .style(|_theme: &Theme| container::Style {
                 background: Some(Background::Color(surface::root())),
                 ..container::Style::default()
             })
-            .into()
+            .into();
+        // Always through `dialog_host`, open or not: the window is the first
+        // layer of one stack either way, so opening a dialog does not reset
+        // the page's scroll offsets and field state.
+        let open = self.open_dialog().map(|open| (open.card, open.dismiss));
+        hyprforge_ui::widgets::dialog_host(window, open, self.pane_left())
     }
 
     /// The program a page talks to, under its title — only while **Show
@@ -2409,12 +2553,17 @@ impl App {
             let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
                 return None;
             };
-            key_message(&key, modifiers)
+            key_message(&key, modifiers, false)
         });
         // What has to be seen whether or not a widget took it, or whichever
         // window it came from: the mouse's back button, an Escape the
-        // search field took, and a letter typed at nothing.
-        let events = iced::event::listen_with(window_event);
+        // search field took, and a letter typed at nothing. While a dialog
+        // is open the two are replaced by the one that reads only its keys
+        // (separate functions, because a subscription is its function).
+        if self.dialog_open() {
+            return Some(iced::event::listen_with(|event, status, window| window_event(event, status, window, true)));
+        }
+        let events = iced::event::listen_with(|event, status, window| window_event(event, status, window, false));
         Some(Subscription::batch([shortcuts, events]))
     }
 }
@@ -2426,7 +2575,15 @@ impl App {
 /// their own: Escape, Backspace, the arrow, digits and letters under
 /// Ctrl. Nothing typed ever reaches here — a letter with no Ctrl is not a
 /// shortcut — and nothing derived from a press is logged.
-fn key_message(key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+///
+/// While a dialog is open this is nothing at all: its keys are
+/// [`window_event`]'s, which sees an Escape or an Enter whether or not a
+/// widget took it, and the shell's own — Back, Ctrl+1..3, Ctrl+K, Ctrl+R —
+/// go nowhere. Answering Escape in both would cancel twice.
+fn key_message(key: &Key, modifiers: keyboard::Modifiers, dialog_open: bool) -> Option<Message> {
+    if dialog_open {
+        return None;
+    }
     if !modifiers.control() {
         return match key {
             Key::Named(key::Named::Escape) => Some(Message::ClearOrCancel),
@@ -2470,8 +2627,36 @@ fn key_message(key: &Key, modifiers: keyboard::Modifiers) -> Option<Message> {
 ///   single letter or digit — Enter, Tab and Space produce text of their
 ///   own. The letter is handed on and never logged: not its value, not its
 ///   count.
-fn window_event(event: iced::Event, status: iced::event::Status, window: window::Id) -> Option<Message> {
+///
+/// **While a dialog is open** nothing above applies. Escape, captured or
+/// not, cancels it; Enter nothing else took confirms it (its fields take no
+/// `on_submit`, so a press in one is not captured); every other key and the
+/// back button go nowhere, and a typed letter starts no search. Only `key`
+/// is read, only to recognise those two; nothing typed is read or kept.
+fn window_event(
+    event: iced::Event,
+    status: iced::event::Status,
+    window: window::Id,
+    dialog_open: bool,
+) -> Option<Message> {
     use iced::event::Status;
+    if dialog_open {
+        let iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
+            return None;
+        };
+        if modifiers.control() || modifiers.alt() || modifiers.logo() {
+            return None;
+        }
+        return match (hyprforge_ui::widgets::dialog_key(&key)?, status) {
+            (hyprforge_ui::widgets::DialogKey::Cancel, _) => {
+                Some(Message::DialogKey(hyprforge_ui::widgets::DialogKey::Cancel))
+            }
+            (hyprforge_ui::widgets::DialogKey::Confirm, Status::Ignored) => {
+                Some(Message::DialogKey(hyprforge_ui::widgets::DialogKey::Confirm))
+            }
+            (hyprforge_ui::widgets::DialogKey::Confirm, Status::Captured) => None,
+        };
+    }
     match event {
         iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => Some(Message::Back),
         iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, text, .. }) => match (&key, status) {
@@ -2826,7 +3011,7 @@ mod cli_tests {
     }
 
     fn press(key: Key, modifiers: keyboard::Modifiers) -> Option<Message> {
-        key_message(&key, modifiers)
+        key_message(&key, modifiers, false)
     }
 
     #[test]
@@ -2870,9 +3055,9 @@ mod cli_tests {
         let id = window::Id::unique();
         let status = iced::event::Status::Ignored;
         let button = |b| iced::Event::Mouse(iced::mouse::Event::ButtonPressed(b));
-        assert!(matches!(window_event(button(iced::mouse::Button::Back), status, id), Some(Message::Back)));
-        assert!(window_event(button(iced::mouse::Button::Left), status, id).is_none());
-        assert!(window_event(button(iced::mouse::Button::Forward), status, id).is_none());
+        assert!(matches!(window_event(button(iced::mouse::Button::Back), status, id, false), Some(Message::Back)));
+        assert!(window_event(button(iced::mouse::Button::Left), status, id, false).is_none());
+        assert!(window_event(button(iced::mouse::Button::Forward), status, id, false).is_none());
     }
 
     /// The shell hosts a module's view, which pads itself by 24, and takes
@@ -3541,7 +3726,7 @@ mod search_tests {
         let id = window::Id::unique();
         let ignored = iced::event::Status::Ignored;
         let j = || Key::Character("j".into());
-        let letter = |key: Key, modifiers, text: Option<&str>, status| match window_event(key_event(key, modifiers, text), status, id) {
+        let letter = |key: Key, modifiers, text: Option<&str>, status| match window_event(key_event(key, modifiers, text), status, id, false) {
             Some(Message::SearchLetter(_, l)) => Some(l),
             _ => None,
         };
@@ -3870,7 +4055,7 @@ mod search_tests {
             let escape = key_event(Key::Named(key::Named::Escape), keyboard::Modifiers::empty(), None);
             let (statuses, _) = drive(&mut window, std::slice::from_ref(&escape), iced::Point::new(150.0, 34.0));
             assert_eq!(statuses, [iced::event::Status::Captured], "a focused field captures Escape");
-            let message = window_event(escape.clone(), statuses[0], window::Id::unique()).expect("a captured Escape reaches the shell");
+            let message = window_event(escape.clone(), statuses[0], window::Id::unique(), false).expect("a captured Escape reaches the shell");
             drop(window);
             let _ = app.update(message);
             assert!(!app.searching());
@@ -3896,7 +4081,7 @@ mod search_tests {
             focus_the_search_field(&mut window);
             let escape = key_event(Key::Named(key::Named::Escape), keyboard::Modifiers::empty(), None);
             let (statuses, _) = drive(&mut window, std::slice::from_ref(&escape), iced::Point::new(150.0, 34.0));
-            let message = window_event(escape.clone(), statuses[0], window::Id::unique());
+            let message = window_event(escape.clone(), statuses[0], window::Id::unique(), false);
             drop(window);
             if let Some(message) = message {
                 let _ = app.update(message);
@@ -3906,7 +4091,7 @@ mod search_tests {
             assert!(app.pending().is_some(), "the draft is still waiting: Escape here was not ClearOrCancel");
             // An Escape no widget took is `ClearOrCancel`'s, through
             // `keyboard::listen`; the event listener leaves it alone.
-            assert!(window_event(escape, iced::event::Status::Ignored, window::Id::unique()).is_none());
+            assert!(window_event(escape, iced::event::Status::Ignored, window::Id::unique(), false).is_none());
         });
     }
 
@@ -3956,6 +4141,356 @@ mod search_tests {
         });
     }
 
+    // --- the shell around a dialog ---------------------------------------------------
+    //
+    // No module has a dialog of its own yet, so these use `dialog::stub`: a
+    // page (Startup) with a card holding one field and a verb that can be
+    // pressed once something is typed.
+
+    use crate::dialog::stub::{StubDialog, StubMessage};
+    use hyprforge_ui::widgets::DialogKey;
+
+    /// An app on Startup with the stub dialog open.
+    fn with_dialog<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        app_in(|app| {
+            app.main_window = Some(window::Id::unique());
+            app.stub_dialog = StubDialog::on(Page::Startup);
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            let _ = app.update(Message::Stub(StubMessage::Open));
+            assert!(app.dialog_open());
+            f(app)
+        })
+    }
+
+    fn escape() -> iced::Event {
+        key_event(Key::Named(key::Named::Escape), keyboard::Modifiers::empty(), None)
+    }
+
+    fn enter() -> iced::Event {
+        key_event(Key::Named(key::Named::Enter), keyboard::Modifiers::empty(), None)
+    }
+
+    #[test]
+    fn while_a_dialog_is_open_escape_cancels_it_whether_or_not_a_field_took_the_key() {
+        use iced::event::Status::{Captured, Ignored};
+        for status in [Captured, Ignored] {
+            with_dialog(|app| {
+                let message = window_event(escape(), status, window::Id::unique(), true).expect("Escape means something to a dialog");
+                assert!(matches!(message, Message::DialogKey(DialogKey::Cancel)), "{status:?}: and not ClearSearch");
+                let _ = app.update(message);
+                assert!(!app.dialog_open(), "{status:?}");
+                assert_eq!(app.stub_dialog.cancelled, 1);
+            });
+        }
+        // The shortcut grammar says nothing then, or one Escape would cancel twice.
+        assert!(key_message(&Key::Named(key::Named::Escape), keyboard::Modifiers::empty(), true).is_none());
+        // And with no dialog open it is what it always was.
+        assert!(matches!(
+            key_message(&Key::Named(key::Named::Escape), keyboard::Modifiers::empty(), false),
+            Some(Message::ClearOrCancel)
+        ));
+    }
+
+    #[test]
+    fn while_a_dialog_is_open_enter_confirms_only_when_the_verb_can_be_pressed() {
+        use iced::event::Status::{Captured, Ignored};
+        let id = window::Id::unique();
+        assert!(matches!(window_event(enter(), Ignored, id, true), Some(Message::DialogKey(DialogKey::Confirm))));
+        assert!(window_event(enter(), Captured, id, true).is_none(), "a field that took Enter keeps it");
+        with_dialog(|app| {
+            // Nothing typed: the verb is drawn and cannot be pressed.
+            assert!(app.open_dialog().expect("open").confirm.is_none());
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(app.dialog_open(), "Enter did nothing");
+            assert_eq!(app.stub_dialog.confirmed, 0);
+            let _ = app.update(Message::Stub(StubMessage::Typed("x".into())));
+            assert!(app.open_dialog().expect("open").confirm.is_some());
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(!app.dialog_open());
+            assert_eq!(app.stub_dialog.confirmed, 1);
+        });
+    }
+
+    #[test]
+    fn while_a_dialog_is_open_typing_starts_no_search_and_the_shells_keys_go_nowhere() {
+        use iced::event::Status::Ignored;
+        let id = window::Id::unique();
+        let ctrl = keyboard::Modifiers::CTRL;
+        let none = keyboard::Modifiers::empty();
+        // A letter nothing took starts a search — but not under a dialog.
+        let letter = key_event(Key::Character("j".into()), none, Some("j"));
+        assert!(matches!(window_event(letter.clone(), Ignored, id, false), Some(Message::SearchLetter(..))));
+        assert!(window_event(letter, Ignored, id, true).is_none());
+        for (key, modifiers) in [
+            (Key::Named(key::Named::Backspace), none),
+            (Key::Named(key::Named::ArrowLeft), keyboard::Modifiers::ALT),
+            (Key::Character("1".into()), ctrl),
+            (Key::Character("f".into()), ctrl),
+            (Key::Character("k".into()), ctrl),
+            (Key::Character("r".into()), ctrl),
+            (Key::Named(key::Named::Tab), none),
+        ] {
+            assert!(key_message(&key, modifiers, true).is_none(), "{key:?} through listen");
+            assert!(window_event(key_event(key.clone(), modifiers, None), Ignored, id, true).is_none(), "{key:?} through events");
+        }
+        // And the mouse's back button.
+        let back = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back));
+        assert!(matches!(window_event(back.clone(), Ignored, id, false), Some(Message::Back)));
+        assert!(window_event(back, Ignored, id, true).is_none());
+    }
+
+    #[test]
+    fn a_press_on_the_dim_layer_cancels_and_keeps_the_pages_draft() {
+        use modules::session::{Field, Tab};
+        with_dialog(|app| {
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            let waiting = app.pending().map(|p| p.summary);
+            assert!(waiting.is_some(), "the page has a draft");
+            let _ = app.update(Message::Stub(StubMessage::Typed("half a thought".into())));
+            // On the dim beside the card, over where a page row would be.
+            let mut window = window_of(app);
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(300.0, 380.0));
+            drop(window);
+            assert!(sent.iter().any(|m| matches!(m, Message::Stub(StubMessage::Cancel))), "the dim cancels");
+            assert!(!sent.iter().any(|m| matches!(m, Message::Session(_))), "and the page under it was not pressed");
+            for message in sent {
+                let _ = app.update(message);
+            }
+            assert!(!app.dialog_open());
+            assert_eq!(app.pending().map(|p| p.summary), waiting, "the page's draft is as it was");
+        });
+    }
+
+    #[test]
+    fn cancel_never_asks_again_even_with_text_typed() {
+        with_dialog(|app| {
+            let _ = app.update(Message::Stub(StubMessage::Typed("a long thing, half typed".into())));
+            let _ = app.update(Message::DialogKey(DialogKey::Cancel));
+            assert!(!app.dialog_open(), "one press and it is gone");
+            assert_eq!(app.stub_dialog.cancelled, 1);
+            assert!(app.stub_dialog.typed.is_empty(), "and keeps nothing");
+        });
+    }
+
+    #[test]
+    fn closing_a_dialog_outlines_the_row_that_opened_it() {
+        for close in [
+            Message::DialogKey(DialogKey::Cancel),
+            Message::Stub(StubMessage::Cancel),
+        ] {
+            with_dialog(|app| {
+                assert!(!app.stub_dialog.highlighted);
+                let _ = app.update(close);
+                assert!(app.stub_dialog.highlighted, "the row is outlined");
+            });
+        }
+        with_dialog(|app| {
+            let _ = app.update(Message::Stub(StubMessage::Typed("x".into())));
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(app.stub_dialog.highlighted, "and after the verb too");
+        });
+        // A close with nothing open points at nothing.
+        app_in(|app| {
+            app.stub_dialog = StubDialog::on(Page::Startup);
+            let _ = app.update(Message::Stub(StubMessage::Cancel));
+            assert!(!app.stub_dialog.highlighted);
+        });
+    }
+
+    #[test]
+    fn only_the_open_pages_module_is_asked_for_a_dialog() {
+        with_dialog(|app| {
+            assert!(app.open_dialog().is_some());
+            for place in [Place::Home, Place::Group(Group::Apps), Place::Page(Page::Displays), Place::Page(Page::Network)] {
+                app.place = place;
+                assert!(!app.dialog_open(), "{place:?}");
+                assert!(app.open_dialog().is_none(), "{place:?}: its page has no dialog, so none is asked for");
+            }
+            app.place = Place::Page(Page::Startup);
+            assert!(app.dialog_open());
+        });
+    }
+
+    #[test]
+    fn the_overlaid_sidebar_dims_the_page_and_a_press_on_the_dim_closes_it() {
+        app_in(|app| {
+            let _ = app.update(Message::WindowResized(window::Id::unique(), Size::new(600.0, 760.0)));
+            app.window_width = 600.0;
+            app.network.render_fixture();
+            app.place = Place::Page(Page::Network);
+            let plain = crate::render::pixels(app, 600.0, 760.0, 1.0);
+            app.sidebar_overlay = true;
+            let over = crate::render::pixels(app, 600.0, 760.0, 1.0);
+            // Right of the sidebar (232 wide), where only the page is: the
+            // page's ink is dimmed toward the window's colour. (Its dark
+            // hairlines move the other way — toward that colour too.)
+            let mut dimmer = 0;
+            for y in 0..760u32 {
+                for x in 260..600u32 {
+                    let (a, b) = (plain.pixel(x, y).unwrap(), over.pixel(x, y).unwrap());
+                    let (a, b) = (u32::from(a.red()) + u32::from(a.green()) + u32::from(a.blue()), u32::from(b.red()) + u32::from(b.green()) + u32::from(b.blue()));
+                    // The page's own ground is the window's colour, which the
+                    // scrim is too: only ink moves, and a rounding step is not that.
+                    if b + 12 < a {
+                        dimmer += 1;
+                    }
+                }
+            }
+            assert!(dimmer > 100, "the page behind the sidebar is dimmed ({dimmer} pixels)");
+            let mut window = window_sized(app, iced::Size::new(600.0, 760.0));
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(500.0, 300.0));
+            drop(window);
+            assert!(sent.iter().any(|m| matches!(m, Message::CloseSidebar)), "a press on the dim closes the sidebar");
+            for message in sent {
+                let _ = app.update(message);
+            }
+            assert!(!app.sidebar_overlay);
+        });
+    }
+
+    /// The join dialog is the first real one, and it goes through everything
+    /// above: Escape and the dim cancel it (dropping the password, outlining
+    /// the row), Enter connects only when Connect can be pressed.
+    #[test]
+    fn the_join_dialog_is_the_shells_dialog_and_its_keys_are_the_shells() {
+        use crate::modules::network::Message as Net;
+        let secret = "zq7-ximulet-kwyd-9v3j";
+        let cafe = hyprforge_network::Ssid::new("Cafe Slytherin");
+        let join = |app: &mut App| {
+            app.main_window = Some(window::Id::unique());
+            app.network.render_fixture_joining(secret);
+            app.place = Place::Page(Page::Network);
+            assert!(app.dialog_open() && app.open_dialog().is_some());
+        };
+        // Escape, whether or not the field took it.
+        for status in [iced::event::Status::Captured, iced::event::Status::Ignored] {
+            app_in(|app| {
+                join(app);
+                let message = window_event(escape(), status, window::Id::unique(), true).unwrap();
+                let _ = app.update(message);
+                assert!(!app.dialog_open() && !format!("{:?}", app.network).contains("chars"), "{status:?}: the password is gone");
+                assert!(app.network.is_joined_outlined(&cafe), "and the network's row is outlined");
+            });
+        }
+        // The dim layer.
+        app_in(|app| {
+            join(app);
+            let mut window = window_of(app);
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(1090.0, 10.0));
+            drop(window);
+            assert!(sent.iter().any(|m| matches!(m, Message::Network(Net::JoinCancel))));
+            for message in sent {
+                let _ = app.update(message);
+            }
+            assert!(!app.dialog_open());
+        });
+        // Enter: connects when the password could be one…
+        app_in(|app| {
+            join(app);
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(app.network.is_joining_and_connecting());
+        });
+        // …and does nothing when it could not.
+        app_in(|app| {
+            join(app);
+            let _ = app.update(Message::Network(Net::PassphraseChanged(hyprforge_network::Psk::new("short".to_string()))));
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(app.dialog_open() && !app.network.is_joining_and_connecting());
+        });
+        // Success closes it and outlines the network that is now connected.
+        app_in(|app| {
+            join(app);
+            let _ = app.update(Message::Network(Net::Connected(Ok(()))));
+            assert!(!app.dialog_open());
+            assert!(app.network.is_joined_outlined(&cafe));
+        });
+        // Never raises the Apply bar; and a dialog does not follow the person
+        // to another page: leaving drops what was typed.
+        app_in(|app| {
+            join(app);
+            assert!(app.pending().is_none() && !app.has_pending(Page::Network));
+        });
+    }
+
+    /// iced recomputes its subscriptions only after `update`, so a key that
+    /// arrives in the same batch as the press that opened a dialog still goes
+    /// to the listeners from before it. Swapping them is not the only guard:
+    /// the messages those old listeners send are answered here, by what the
+    /// dialog is.
+    #[test]
+    fn a_key_from_the_old_listeners_is_answered_by_the_open_dialog_not_the_page() {
+        use modules::session::{Field, Tab};
+        // ClearOrCancel is Escape: it cancels the dialog, once, and clears and
+        // cancels nothing else.
+        with_dialog(|app| {
+            let _ = app.session.update(modules::session::Message::Added(Tab::Autostart));
+            let _ = app.session.update(modules::session::Message::Changed(0, Field::Command, "waybar".into()));
+            let waiting = app.pending().map(|p| p.summary);
+            assert!(waiting.is_some());
+            app.search_query = "gaps".into();
+            let _ = app.update(Message::ClearOrCancel);
+            assert!(!app.dialog_open());
+            assert_eq!(app.stub_dialog.cancelled, 1, "exactly once");
+            assert_eq!(app.search_query, "gaps", "the search was not cleared");
+            assert_eq!(app.pending().map(|p| p.summary), waiting, "nor the draft cancelled");
+            // The same Escape, captured by a field, from the old listeners.
+            let _ = app.update(Message::Stub(StubMessage::Open));
+            let _ = app.update(Message::ClearSearch);
+            assert!(!app.dialog_open());
+            assert_eq!(app.stub_dialog.cancelled, 2);
+            assert_eq!(app.search_query, "gaps");
+        });
+        // A letter, a query, a jump, Back, Refresh: none reaches the page.
+        with_dialog(|app| {
+            let main = app.main_window.unwrap();
+            app.window_width = 600.0;
+            let place = app.place;
+            for message in [
+                Message::SearchLetter(main, "j".into()),
+                Message::SearchChanged("j".into()),
+                Message::FocusSearch,
+                Message::SearchFromRail,
+                Message::Back,
+                Message::Go(Place::Page(Page::Displays)),
+                Message::RefreshActive,
+            ] {
+                let debug = format!("{message:?}");
+                let _ = app.update(message);
+                assert!(app.search_query.is_empty(), "{debug}");
+                assert!(!app.sidebar_overlay, "{debug}: the sidebar stays shut");
+                assert_eq!(app.place, place, "{debug}");
+                assert!(app.dialog_open(), "{debug}");
+            }
+        });
+        // The real thing: a Wi-Fi password is typed, and a character from
+        // the old listeners goes nowhere — least of all into the search box.
+        app_in(|app| {
+            app.main_window = Some(window::Id::unique());
+            app.network.render_fixture_joining("zq7-ximulet-kwyd-9v3j");
+            app.place = Place::Page(Page::Network);
+            let main = app.main_window.unwrap();
+            let _ = app.update(Message::SearchLetter(main, "q".into()));
+            let _ = app.update(Message::SearchChanged("zq7".into()));
+            assert!(app.search_query.is_empty());
+            assert!(!format!("{:?}", app.search_query).contains('q'));
+            assert!(!app.searching(), "no results over the dialog");
+            assert!(app.dialog_open());
+        });
+    }
+
+    #[test]
+    fn a_dialog_is_drawn_over_the_pane_and_taken_away_again() {
+        with_dialog(|app| {
+            let open = crate::render::pixels(app, 1100.0, 760.0, 1.0);
+            let _ = app.update(Message::DialogKey(DialogKey::Cancel));
+            let closed = crate::render::pixels(app, 1100.0, 760.0, 1.0);
+            let differs = (0..760u32).flat_map(|y| (232..1100u32).map(move |x| (x, y))).any(|(x, y)| open.pixel(x, y) != closed.pixel(x, y));
+            assert!(differs, "the card and the dim are drawn over the pane");
+            // The card is centred on the pane, which starts beside the sidebar.
+            assert_eq!(app.pane_left(), SIDEBAR_WIDTH);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -4470,6 +5005,38 @@ mod render {
                 draw(&app, &shots, &format!("page-network-{name}"), 1280.0, 800.0, 1.6);
                 draw(&app, &shots, &format!("page-network-{name}-mock"), 1100.0, 760.0, 1.0);
             }
+            // Joining a network, in the dialog over the page: ten characters
+            // typed (dots only — and a fixed, invented string, never a real
+            // password), then after a refused password, after any other
+            // failure, and while Connect runs; and at the width where the card
+            // fills the pane.
+            {
+                use hyprforge_network::NetworkError;
+                let typed = "zq7-ximule";
+                app.place = Place::Page(Page::Network);
+                let mut states: Vec<(&str, Option<Option<NetworkError>>)> = vec![
+                    ("page-network-joining", None),
+                    ("page-network-connecting", Some(None)),
+                    ("page-network-wrong-password", Some(Some(NetworkError::BadPassphrase))),
+                    (
+                        "page-network-couldnt-connect",
+                        Some(Some(NetworkError::TimedOut(std::time::Duration::from_secs(5)))),
+                    ),
+                ];
+                for (name, pressed) in states.drain(..) {
+                    app.network.render_fixture_joining(typed);
+                    if let Some(answer) = pressed {
+                        app.network.render_fixture_join_pressed(answer);
+                    }
+                    draw(&app, &shots, name, 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                }
+                app.network.render_fixture_joining(typed);
+                app.window_width = 600.0;
+                draw(&app, &shots, "page-network-joining-narrow", 600.0, 760.0, 1.0);
+                app.window_width = 1000.0;
+                app.network.render_fixture();
+            }
             // The two sub-pages where the answer is not all there: Saved
             // networks while NetworkManager is not running, the network's
             // page after a status read that did not answer (its addresses
@@ -4665,6 +5232,27 @@ mod render {
                     vec![Curve { name: "easeOut".into(), points: (0.2, 0.0, 0.0, 1.0) }],
                 ));
             });
+            // The shell's dialog host, with the test dialog (one field, a verb):
+            // on a wide window, at the narrow width where the card fills the
+            // pane, and — closed again — the narrow window's sidebar laid over
+            // a dimmed page.
+            {
+                let (mut app, _) = App::new();
+                app.started -= HOME_SETTLES_BY;
+                app.main_window = Some(window::Id::unique());
+                app.stub_dialog = crate::dialog::stub::StubDialog::on(Page::Startup);
+                app.place = Place::Page(Page::Startup);
+                let _ = app.update(Message::Stub(crate::dialog::stub::StubMessage::Open));
+                let _ = app.update(Message::Stub(crate::dialog::stub::StubMessage::Typed("GTK_THEME".into())));
+                for (name, width) in [("dialog-stub", 1100.0_f32), ("dialog-stub-narrow", 600.0)] {
+                    app.window_width = width;
+                    draw(&app, &shots, name, width, 760.0, 1.0);
+                }
+                let _ = app.update(Message::DialogKey(hyprforge_ui::widgets::DialogKey::Cancel));
+                app.window_width = 600.0;
+                app.sidebar_overlay = true;
+                draw(&app, &shots, "sidebar-over-dimmed-page", 600.0, 760.0, 1.0);
+            }
             // One finished entry per Session list, stored (not saved) by
             // the module's fixture, which also clears what this machine's
             // config put there.

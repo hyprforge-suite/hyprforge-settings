@@ -28,12 +28,13 @@
 //! airtime and battery on both ends, so a discovery left running is the
 //! mistake worth a test for each way out.
 
+use hyprforge_bluetooth::agent::ANSWER_TIMEOUT;
 use hyprforge_bluetooth::backend::{for_display, BluetoothBackend};
 use hyprforge_bluetooth::{Address, AdapterState, BluetoothError, Device, PairingPrompt, Passkey, Status};
-use hyprforge_ui::theme::{self, spacing, FontScale};
+use hyprforge_ui::theme::{self, FontScale};
 use hyprforge_ui::widgets::{
-    chevron_space, config_line, hero_card, hint_text, meta_text, primary_button, scaled_text, secondary_button,
-    setting_list, show_more_row, toggle, LinkRow, SettingRow, Tint,
+    chevron_space, config_line, hint_text, scaled_text, secondary_button, setting_list, show_more_row, toggle,
+    FormDialog, LinkRow, SettingRow,
 };
 use iced::widget::{column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task};
@@ -41,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::dialog::OpenDialog;
 use crate::modules::lists::{dim_row, plain_row, shown_of, stacked, warning_hint};
 use crate::modules::reveal;
 use crate::module::{SearchEntry, SettingsModule};
@@ -56,6 +58,16 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const NOT_RUNNING: &str = "Bluetooth isn't available because its service isn't running";
 /// A machine BlueZ answered for, with no adapter in it.
 const NO_ADAPTER: &str = "This computer has no Bluetooth";
+/// How long a question's verb is inert after it appears: long enough that a
+/// click or Enter aimed at what was there a moment ago cannot land on it.
+const PRESS_GRACE: Duration = Duration::from_millis(500);
+/// What redraws the page once a question's grace is over.
+fn armed_after_grace() -> Task<Message> {
+    Task::perform(async { tokio::time::sleep(PRESS_GRACE).await }, |()| Message::Armed)
+}
+
+/// A device's name is whatever it advertises: drawn no longer than this.
+const NAME_CAP: usize = 40;
 /// Paired devices drawn before "Show N more".
 const FIRST_PAIRED: usize = 5;
 /// Nearby devices drawn before "Show N more".
@@ -161,6 +173,9 @@ enum Discovery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Row {
     Bluetooth,
+    /// The device a pairing dialog was about: outlined when the dialog closes,
+    /// because iced cannot give focus back to a row.
+    Asked,
 }
 
 #[derive(Debug, Clone)]
@@ -196,8 +211,8 @@ pub enum Message {
 
     // --- Pairing ------------------------------------------------------
     //
-    // Pairing's own dialog is the next pass; until then a question BlueZ asks
-    // is the card under the list it was. Pair itself is a verb on a nearby row.
+    // Pair itself is a verb on a nearby row; a question BlueZ asks while it
+    // runs (or on a device's own initiative) is a dialog over the page.
     /// The device a Pair button was pressed for.
     PairPressed(Address),
     Paired(Address, Result<(), LoadError>),
@@ -208,14 +223,30 @@ pub enum Message {
     /// plain data every test builds directly, and a request's constructor is
     /// private to `hyprforge-bluetooth`.
     PairingPrompted(PairingPrompt),
-    /// Match (on a [`PairingPrompt::Confirm`]) or Accept (on
-    /// [`PairingPrompt::Authorize`]). Never produced for
-    /// [`PairingPrompt::Display`], which has no button that would send it.
-    PairingAccepted,
-    /// Don't match, Cancel, or dismissing the dialog by any other means: give
-    /// up on this pairing and tell BlueZ, so it is not left waiting.
-    PairingCancelled,
+    /// The dialog's verb: Pair, or Allow — for the question with this serial,
+    /// the one the person was looking at. A yes for any other question (one
+    /// that replaced it before the press was handled) answers nothing: a
+    /// device must never be told yes to a code that was not on screen. Never
+    /// produced for [`PairingPrompt::Display`], which has no verb.
+    PairingAccepted(Address, u64),
+    /// Cancel, Don't allow, Escape or a press on the dim layer, for the
+    /// question with this serial: refuse, and tell BlueZ so it is not left
+    /// waiting. One for a question already replaced refuses nothing.
+    PairingCancelled(Address, u64),
+    /// A question has been on screen long enough to be pressed. Does nothing
+    /// but make the page draw again: the dialog's verb was drawn inert, and
+    /// nothing else would redraw it.
+    Armed,
+    /// The foot band's "Show": go to where the held question is asked.
+    ShowPairing,
     PairingCancelSet(Result<(), LoadError>),
+    /// A Bluetooth page — the list or a device's page — is (not) the one on
+    /// screen. A question BlueZ asks while none is on screen is held, and a
+    /// line at the foot of the window offers it; leaving a page with a
+    /// question already drawn refuses it, and one that was never drawn is not
+    /// the person's to have refused. (`Viewing` is the list alone: this is
+    /// wider because the dialog is drawn over both.)
+    Shown(bool),
     /// Outline a row for a moment: what a search result for it sends.
     Highlight(Row),
     /// The outline's time is up; carries when it was drawn.
@@ -227,6 +258,7 @@ pub enum Message {
 pub(crate) fn opens(message: &Message) -> Option<Page> {
     match message {
         Message::OpenDevice(_) => Some(Page::BluetoothDevice),
+        Message::ShowPairing => Some(Page::Bluetooth),
         _ => None,
     }
 }
@@ -287,25 +319,134 @@ pub struct BluetoothModule<B: BluetoothBackend + 'static> {
     expanded_paired: bool,
     expanded_nearby: bool,
     highlight: Option<reveal::Highlighted<Row>>,
-    /// The pairing conversation currently in front of the user, if any — set
-    /// by [`Message::PairingPrompted`] and cleared by an answer, a cancel, or
-    /// the underlying `pair()` call resolving.
-    pairing: Option<PairingPrompt>,
-    /// Devices whose pairing the person cancelled: its failure says nothing.
+    /// The question BlueZ is asking, if any: set by
+    /// [`Message::PairingPrompted`] and cleared by every way it can end (see
+    /// [`BluetoothModule::refuse_held`]). It is *drawn* only while a Bluetooth
+    /// page is on screen (`pages_open`); on any other page it waits.
+    pairing: Option<Asked>,
+    /// A Bluetooth page — the list or a device's — is on screen.
+    pages_open: bool,
+    /// The device the last question was about: the row outlined when its
+    /// dialog closes.
+    asked_about: Option<Address>,
+    /// The serial the next question gets.
+    next_serial: u64,
+    /// Devices whose pairing the person cancelled: its failure says nothing,
+    /// its success trusts nothing, and a question that arrives late for it is
+    /// refused unseen.
     cancelled: HashSet<Address>,
 }
 
+/// One question BlueZ asked, and where it stands.
+struct Asked {
+    prompt: PairingPrompt,
+    /// Which question this is, among all that were asked. What a verb names,
+    /// so that a press made on one question cannot answer another.
+    serial: u64,
+    /// When it arrived. The agent refuses a question nobody answers after
+    /// [`ANSWER_TIMEOUT`]; this is how long a held one is believed.
+    arrived: Instant,
+    /// When the person was first shown it: set when it arrives with a
+    /// Bluetooth page open, or when one opens on it. `None` while it is held
+    /// unseen. The verb's grace counts from here — a question held for ten
+    /// minutes while the person was elsewhere must not open with its verb live.
+    drawn_at: Option<Instant>,
+    /// Whether this page started the pairing it belongs to (a Pair pressed on
+    /// a nearby row) — decided when it arrived, not when it is drawn, because
+    /// the library's prompt cannot tell "pair with this?" from "this wants to
+    /// connect" and `busy` is gone by the time a failure is drawn.
+    ours: bool,
+    /// The person said yes and BlueZ has been told. Said once: whatever ends
+    /// the dialog afterwards answers nothing more.
+    answered: bool,
+    /// BlueZ stopped listening — the pairing failed under the dialog. It stays
+    /// open to say so, with Cancel alone; the library's words for the config
+    /// line.
+    failed: Option<String>,
+    /// The device has been in an answered device list since it asked, so that
+    /// one that is no longer there has gone, rather than not arrived yet.
+    listed: bool,
+}
+
+impl Asked {
+    /// A device asking to connect, or to pair on its own: not something this
+    /// page started.
+    fn wants_to_connect(&self) -> bool {
+        matches!(self.prompt, PairingPrompt::Authorize { .. }) && !self.ours
+    }
+
+    /// Whether the verb can be pressed yet. It is inert for a moment after a
+    /// question appears or replaces another, so that a press the person meant
+    /// for something else never answers a question they have not read.
+    fn armed(&self, now: Instant) -> bool {
+        self.drawn_at.is_some_and(|drawn| now.saturating_duration_since(drawn) >= PRESS_GRACE)
+    }
+
+    /// Whether BlueZ is still waiting on an answer this module owes it.
+    fn owes_an_answer(&self) -> bool {
+        self.prompt.needs_an_answer() && !self.answered && self.failed.is_none()
+    }
+}
+
 impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
-    /// Closes the dialog for `device`'s pairing, if one is open, and refuses it
-    /// if it was a question. Refusing, never accepting: the pairing this prompt
-    /// belonged to is already over.
+    /// Closes the question for `device`'s pairing, if one is open, and refuses
+    /// it if BlueZ is still waiting on it. Refusing, never accepting: the
+    /// pairing this prompt belonged to is already over.
     fn close_prompt_for(&mut self, device: &Address) {
-        if self.pairing.as_ref().is_some_and(|p| p.device() == device) {
-            if let Some(prompt) = self.pairing.take() {
-                if prompt.needs_an_answer() {
-                    answer_pairing(prompt.device(), false);
+        if self.pairing.as_ref().is_some_and(|a| a.prompt.device() == device) {
+            if let Some(asked) = self.pairing.take() {
+                if asked.owes_an_answer() {
+                    answer_pairing(asked.prompt.device(), false);
                 }
             }
+        }
+    }
+
+    /// The one way a question ends without the person's yes or a result
+    /// landing: it is refused, so the device is not left waiting.
+    ///
+    /// Refuses it if BlueZ is still waiting (never twice: an answered one is
+    /// not answered again, a failed one has nobody listening) and, with
+    /// `tell_bluez`, cancels the pairing itself — which is only worth asking
+    /// while BlueZ and the device are still there. Without it the refusal is
+    /// the whole of it, and the device finds out by BlueZ's own report.
+    ///
+    /// Every close path is this, or `close_prompt_for` after a result:
+    /// Cancel, Don't allow, Escape and the dim layer (`PairingCancelled`);
+    /// leaving the page and the window closing (`Shown(false)`); the device
+    /// vanishing, BlueZ going away and the adapter switching off (a poll, or
+    /// the switch's own answer).
+    fn refuse_held(&mut self, tell_bluez: bool) -> Task<Message> {
+        let Some(asked) = self.pairing.take() else { return Task::none() };
+        if asked.failed.is_some() {
+            return Task::none();
+        }
+        let device = asked.prompt.device().clone();
+        if asked.owes_an_answer() {
+            answer_pairing(&device, false);
+        }
+        if !tell_bluez {
+            return Task::none();
+        }
+        // The pairing this page started ends here, and what comes of it after
+        // is not the person's to be told about — nor trusted.
+        if self.busy.get(&device) == Some(&Verb::Pair) {
+            self.cancelled.insert(device.clone());
+        }
+        let backend = Arc::clone(&self.backend);
+        Task::perform(
+            async move { backend.cancel_pairing(&device).await.map_err(LoadError::from) },
+            Message::PairingCancelSet,
+        )
+    }
+
+    /// A held question the agent has refused by now is not a question any
+    /// more. Nothing tells this page when the agent's own bound runs out, so
+    /// the page believes one for as long as the agent does and no longer.
+    fn expire_held(&mut self, now: Instant) {
+        if self.pairing.as_ref().is_some_and(|a| now.saturating_duration_since(a.arrived) >= ANSWER_TIMEOUT) {
+            tracing::debug!("a pairing question outlived the agent's wait and was dropped");
+            self.pairing = None;
         }
     }
 
@@ -342,6 +483,9 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             expanded_nearby: false,
             highlight: None,
             pairing: None,
+            pages_open: false,
+            asked_about: None,
+            next_serial: 0,
             cancelled: HashSet::new(),
         };
         let task = module.refresh_task();
@@ -375,7 +519,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         };
         Reading::Ready(Some(BluetoothFacts {
             adapter,
-            connected: self.devices.iter().filter(|d| d.connected).map(|d| d.alias.clone()).collect(),
+            connected: self.devices.iter().filter(|d| d.connected).map(shown_name).collect(),
         }))
     }
 
@@ -459,6 +603,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
     /// Takes one answer from BlueZ as the page's state.
     fn apply_poll(&mut self, result: Loaded) -> Task<Message> {
         self.loading = false;
+        self.expire_held(Instant::now());
         // Either call can be the one that notices bluetoothd is gone — the mock
         // fails both at once, the real backend fails whichever it was mid-call
         // on. Whichever it is, it wins: an empty list must never stand in for it.
@@ -478,7 +623,8 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
                 self.discovery = Discovery::Off;
                 self.discovery_asked = false;
             }
-            return Task::none();
+            // So did the conversation: refused, not left for the agent's bound.
+            return self.refuse_held(false);
         }
         self.unavailable = false;
         let mut status_failed = false;
@@ -492,6 +638,11 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
                     self.discovery = Discovery::Off;
                     self.discovery_asked = false;
                 }
+                // And it ends a pairing: the question is refused, not left up
+                // over an adapter that is off.
+                if matches!(status.state, AdapterState::Off | AdapterState::HardwareBlocked) {
+                    let _ = self.refuse_held(false);
+                }
                 // It arrived: this page is no longer sending it anywhere.
                 if status.state != AdapterState::Changing {
                     self.adapter_going = None;
@@ -503,6 +654,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             Err(e) if e.no_adapter() => {
                 self.no_adapter = true;
                 self.status = None;
+                let _ = self.refuse_held(false);
             }
             Err(e) => {
                 status_failed = true;
@@ -513,12 +665,27 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         match result.devices {
             Ok(devices) => {
                 self.devices_answered = true;
+                // A device that was listed when it asked and no longer is has
+                // gone — out of range, or switched off — and nobody is left to
+                // pair with. One that was never listed has not arrived yet.
+                let mut gone = false;
+                if let Some(asked) = &mut self.pairing {
+                    if devices.iter().any(|d| &d.address == asked.prompt.device()) {
+                        asked.listed = true;
+                    } else {
+                        gone = asked.listed;
+                    }
+                }
                 self.devices = for_display(devices);
+                if gone {
+                    let _ = self.refuse_held(false);
+                }
             }
             // No adapter has no devices to list either: not a failure.
             Err(e) if e.no_adapter() => {
                 self.devices.clear();
                 self.devices_answered = true;
+                let _ = self.refuse_held(false);
             }
             Err(e) => {
                 devices_failed = true;
@@ -557,20 +724,74 @@ fn stop_means_nothing_runs(e: &LoadError) -> bool {
     }
 }
 
-/// What a device is called: its alias — never its address. BlueZ's alias falls
-/// back to the address with dashes for a device that never told its name, and a
-/// row reading `00-00-00-00-00-01` presents an address as a name.
-fn shown_name(device: &Device) -> String {
-    // BlueZ's alias falls back to the address — dashes in the usual case, the
-    // colon form when it was absent — and neither is a name.
-    let address = device.address.to_string();
-    let is_address = device.alias.eq_ignore_ascii_case(&address)
-        || device.alias.eq_ignore_ascii_case(&address.replace(':', "-"));
-    if device.is_unnamed() && is_address {
-        "Unnamed device".to_string()
-    } else {
-        device.alias.clone()
+/// What a device is called, for any place it is drawn: its alias made safe to
+/// draw — never its address.
+///
+/// The alias is whatever the remote device advertises, and anyone in range can
+/// choose it. So control and invisible characters are removed (a newline, the
+/// bidi overrides that make one name read as another, zero-width marks),
+/// whitespace is collapsed, and a long one is cut. An empty name, or one that
+/// is an address (BlueZ's fallback, with dashes or with colons), is "Unnamed
+/// device".
+fn clean_name(raw: &str) -> String {
+    let spaced: String = raw.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    // At most two combining marks after any one character: a stack of dozens
+    // spills over the rows above and below, and nothing clips text.
+    let mut marks = 0;
+    let visible: String = spaced
+        .chars()
+        .filter(|c| !c.is_control() && !is_invisible(*c))
+        .filter(|c| {
+            if is_combining(*c) {
+                marks += 1;
+                marks <= 2
+            } else {
+                marks = 0;
+                true
+            }
+        })
+        .collect();
+    // After all of that: a name of nothing but what was removed is no name.
+    let name = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || looks_like_address(&name) {
+        return "Unnamed device".to_string();
     }
+    if name.chars().count() > NAME_CAP {
+        let cut: String = name.chars().take(NAME_CAP).collect();
+        return format!("{}\u{2026}", cut.trim_end());
+    }
+    name
+}
+
+/// Format characters that draw nothing or reorder what is around them, and
+/// the characters that are drawn as blank: a name made only of these would
+/// read as nobody.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+        | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Combining marks, by range: no dependency for a table this short.
+fn is_combining(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}' | '\u{0483}'..='\u{0489}' | '\u{0591}'..='\u{05C7}'
+        | '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
+}
+
+/// Six pairs of hex digits, all with colons or all with dashes.
+fn looks_like_address(name: &str) -> bool {
+    [':', '-'].iter().any(|sep| {
+        let groups: Vec<&str> = name.split(*sep).collect();
+        groups.len() == 6 && groups.iter().all(|g| g.len() == 2 && g.chars().all(|c| c.is_ascii_hexdigit()))
+    })
+}
+
+fn shown_name(device: &Device) -> String {
+    clean_name(&device.alias)
 }
 
 impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
@@ -650,6 +871,11 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                             self.discovery_asked = false;
                         }
                     }
+                }
+                // ...and any pairing: a question left open over an adapter
+                // that is off is refused.
+                if self.status.as_ref().is_some_and(|s| s.state == AdapterState::Off) {
+                    let _ = self.refuse_held(false);
                 }
                 // The adapter coming on while the page is open starts looking.
                 Task::batch([self.refresh_task(), self.start_discovery_task()])
@@ -855,51 +1081,166 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                     d.paired = true;
                 }
                 // BlueZ would not report success while still waiting on an
-                // answer, so whatever prompt was open for this device is over —
-                // but the relay is still holding it, so it is answered (no)
-                // rather than just closed. See `relay`.
+                // answer, so whatever question was open for this device is
+                // over — its dialog closes. If the relay is still holding it,
+                // it is answered (no) rather than just closed. See `relay`.
                 self.close_prompt_for(&address);
-                self.refresh_task()
+                // Pairing also lets the device reconnect without asking
+                // (`conn-bt-trust-on-pair`) — unless the person said no
+                // while it ran and BlueZ finished first: that pairing
+                // stands, since it cannot be taken back from here, but
+                // nothing the person refused is trusted.
+                if self.cancelled.remove(&address) {
+                    tracing::debug!("a pairing the person cancelled finished anyway and was not trusted");
+                    return self.refresh_task();
+                }
+                // Unless a trust the person is toggling is in flight: its guard
+                // is theirs.
+                if self.trusting.is_none() {
+                    self.trusting = Some(address.clone());
+                }
+                let backend = Arc::clone(&self.backend);
+                let for_result = address.clone();
+                Task::batch([
+                    self.refresh_task(),
+                    Task::perform(
+                        async move { backend.set_trusted(&address, true).await.map_err(LoadError::from) },
+                        move |result| Message::Trusted(for_result.clone(), true, result),
+                    ),
+                ])
             }
             Message::Paired(address, Err(e)) => {
                 tracing::warn!(kind = ?e.kind, "pairing failed");
                 self.busy.remove(&address);
                 // A pairing the person cancelled is not a failure to tell them about.
                 if !self.cancelled.remove(&address) {
-                    self.couldnt.insert(address.clone(), (Verb::Pair, e.message));
+                    self.couldnt.insert(address.clone(), (Verb::Pair, e.message.clone()));
                 }
-                // A dialog left open for a conversation already over would ask
-                // the user to answer a question BlueZ has stopped listening for.
-                self.close_prompt_for(&address);
+                // A dialog still open for it says so, in the dialog, and keeps
+                // Cancel alone: the question is over, and BlueZ has stopped
+                // listening for an answer to it.
+                if let Some(asked) = self.pairing.as_mut().filter(|a| a.prompt.device() == &address && !a.wants_to_connect()) {
+                    if asked.owes_an_answer() {
+                        answer_pairing(&address, false);
+                    }
+                    asked.failed = Some(e.message);
+                }
                 Task::none()
             }
             Message::PairingPrompted(prompt) => {
-                self.pairing = Some(prompt);
-                Task::none()
+                let device = prompt.device().clone();
+                // A question for a pairing the person cancelled, arriving
+                // late: it is refused unseen, never put back in front of them.
+                if self.cancelled.contains(&device) {
+                    if prompt.needs_an_answer() {
+                        answer_pairing(&device, false);
+                        // The relay refused any question open before this one:
+                        // its dialog would reach no one.
+                        if self.pairing.as_ref().is_some_and(|a| a.owes_an_answer()) {
+                            self.pairing = None;
+                        }
+                    }
+                    return Task::none();
+                }
+                let ours = self.busy.get(&device) == Some(&Verb::Pair);
+                // "Wants to connect" is for a device already paired here. A
+                // device that is neither one this page is pairing nor known to
+                // be paired asking to go ahead would, on Allow, complete a
+                // pairing with no code to compare: refused unseen, once.
+                if matches!(prompt, PairingPrompt::Authorize { .. }) && !ours {
+                    let paired = self.devices_answered && self.devices.iter().any(|d| d.address == device && d.paired);
+                    if !paired {
+                        tracing::debug!("a device nobody here is pairing asked to pair without a code: refused");
+                        answer_pairing(&device, false);
+                        // The relay refused the question open before this one
+                        // when this one wanted an answer: nothing to show for it.
+                        if self.pairing.as_ref().is_some_and(|a| a.owes_an_answer()) {
+                            self.pairing = None;
+                        }
+                        return Task::none();
+                    }
+                }
+                // A new question replaces the one open. The relay refuses the
+                // old one itself when the new one wants an answer; one that
+                // does not (a code to type) leaves it, so it is refused here.
+                if let Some(old) = self.pairing.take() {
+                    if old.owes_an_answer() && !prompt.needs_an_answer() {
+                        answer_pairing(old.prompt.device(), false);
+                    }
+                }
+                let listed = self.devices.iter().any(|d| d.address == device);
+                self.next_serial += 1;
+                let serial = self.next_serial;
+                self.asked_about = Some(device);
+                self.pairing = Some(Asked {
+                    prompt,
+                    serial,
+                    arrived: Instant::now(),
+                    drawn_at: self.pages_open.then(Instant::now),
+                    ours,
+                    answered: false,
+                    failed: None,
+                    listed,
+                });
+                // The verb is inert for a moment, and nothing redraws a page
+                // when a moment passes: this does. A question held unseen
+                // starts its moment when it is first drawn (`Shown(true)`).
+                if self.pages_open { armed_after_grace() } else { Task::none() }
             }
-            Message::PairingAccepted => {
-                // BlueZ is blocked on this answer; `Message::Paired` is what
-                // updates the row afterwards.
-                if let Some(prompt) = self.pairing.take() {
-                    answer_pairing(prompt.device(), true);
+            Message::PairingAccepted(device, serial) => {
+                // BlueZ is blocked on this answer. Said once, and only for the
+                // question the person pressed on: a yes that names another —
+                // one that replaced it first — answers nothing. Nor does one
+                // before the verb could be pressed.
+                let now = Instant::now();
+                let Some(asked) = self
+                    .pairing
+                    .as_mut()
+                    .filter(|a| a.serial == serial && a.prompt.device() == &device && a.owes_an_answer() && a.armed(now))
+                else {
+                    return Task::none();
+                };
+                answer_pairing(asked.prompt.device(), true);
+                asked.answered = true;
+                // With this page's own pair() running, the dialog stays,
+                // saying "Pairing…", until its result lands. A device asking
+                // on its own has no result coming: it is done.
+                let running = self.busy.get(asked.prompt.device()) == Some(&Verb::Pair);
+                if !running {
+                    self.pairing = None;
                 }
                 Task::none()
             }
-            Message::PairingCancelled => {
-                let Some(prompt) = self.pairing.take() else {
+            Message::PairingCancelled(device, serial) => {
+                if self.pairing.as_ref().is_some_and(|a| a.serial == serial && a.prompt.device() == &device) {
+                    self.refuse_held(true)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Armed => Task::none(),
+            Message::ShowPairing => Task::none(),
+            Message::Shown(on) => {
+                if on == self.pages_open {
                     return Task::none();
-                };
-                self.cancelled.insert(prompt.device().clone());
-                // Answer first, then cancel. BlueZ is waiting on the agent's
-                // reply, and `CancelPairing` on a conversation that is still
-                // blocked on us is the slower way round.
-                answer_pairing(prompt.device(), false);
-                let backend = Arc::clone(&self.backend);
-                let address = prompt.device().clone();
-                Task::perform(
-                    async move { backend.cancel_pairing(&address).await.map_err(LoadError::from) },
-                    Message::PairingCancelSet,
-                )
+                }
+                self.pages_open = on;
+                if on {
+                    self.expire_held(Instant::now());
+                    // First seen now: its verb is inert for its moment.
+                    match self.pairing.as_mut().filter(|a| a.drawn_at.is_none()) {
+                        Some(asked) => {
+                            asked.drawn_at = Some(Instant::now());
+                            armed_after_grace()
+                        }
+                        None => Task::none(),
+                    }
+                } else {
+                    // Left with a question open (an external request, the
+                    // window closing): it is refused, not left for the
+                    // agent's bound to find a device waiting.
+                    self.refuse_held(true)
+                }
             }
             Message::PairingCancelSet(Ok(())) => Task::none(),
             Message::PairingCancelSet(Err(e)) => {
@@ -946,11 +1287,12 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
 
 impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
     /// The Bluetooth page: the switch, the devices paired here, then those
-    /// nearby; and, while BlueZ is asking a question, the card for it.
+    /// nearby. A question BlueZ asks is a dialog over it (`dialog`), never
+    /// rows on it.
     pub(crate) fn bluetooth_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
         let mut page = column![].width(Length::Fill);
         let first = self.bluetooth_rows(scale, names, now);
-        let nearby = self.nearby_rows(scale, names);
+        let nearby = self.nearby_rows(scale, names, now);
         let first_drawn = !first.is_empty();
         if first_drawn {
             page = page.push(setting_list(first));
@@ -960,12 +1302,6 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             // nothing to be a gap from.
             let gap = if first_drawn { scale.apply(24.0) } else { 0.0 };
             page = page.push(container(setting_list(nearby)).padding(iced::Padding { top: gap, ..iced::Padding::ZERO }));
-        }
-        if let Some(prompt) = &self.pairing {
-            page = page.push(container(self.pairing_dialog(prompt, scale)).padding(iced::Padding {
-                top: scale.apply(24.0),
-                ..iced::Padding::ZERO
-            }));
         }
         page.into()
     }
@@ -989,7 +1325,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             let paired = self.paired_in_order();
             let (shown, hidden) = shown_of(paired.len(), FIRST_PAIRED, self.expanded_paired);
             for device in &paired[..shown] {
-                rows.push(self.paired_row(device, scale, names));
+                rows.push(self.paired_row(device, scale, names, now));
             }
             if hidden > 0 {
                 rows.push(show_more_row(hidden, Message::ShowMorePaired, scale));
@@ -1007,7 +1343,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
 
     /// The second list: devices nearby that could be paired, then the dim row
     /// that says the page is still looking.
-    pub(crate) fn nearby_rows(&self, scale: FontScale, names: bool) -> Vec<Element<'_, Message>> {
+    pub(crate) fn nearby_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
         // Nothing nearby is claimed while a read has failed, while the adapter
         // is off, or before anything has answered.
         if self.loading || self.unavailable || self.no_adapter || self.silent || !self.adapter_on() {
@@ -1020,7 +1356,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         let (shown, hidden) = shown_of(nearby.len(), FIRST_NEARBY, self.expanded_nearby);
         let mut rows: Vec<Element<'_, Message>> = Vec::new();
         for device in &nearby[..shown] {
-            rows.push(self.nearby_row(device, scale, names));
+            rows.push(self.nearby_row(device, scale, names, now));
         }
         if hidden > 0 {
             rows.push(show_more_row(hidden, Message::ShowMoreNearby, scale));
@@ -1083,7 +1419,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
     /// One paired device: a link to its own page, with the one verb it needs.
     /// With a read that failed it keeps its name and chevron and claims nothing
     /// — no state, no verb.
-    fn paired_row<'a>(&'a self, device: &'a Device, scale: FontScale, names: bool) -> Element<'a, Message> {
+    fn paired_row<'a>(&'a self, device: &'a Device, scale: FontScale, names: bool, now: Instant) -> Element<'a, Message> {
         let mut link = LinkRow::new(shown_name(device), Message::OpenDevice(device.address.clone()), scale);
         let failed = self.couldnt.get(&device.address);
         let mut lines: Vec<Element<'a, Message>> = Vec::new();
@@ -1120,12 +1456,17 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             };
             link = link.trailing(verb);
         }
-        link.into()
+        reveal::outline(link.into(), self.asked_outlined(&device.address, now))
+    }
+
+    /// Whether `address`'s row is the one a pairing dialog just closed on.
+    fn asked_outlined(&self, address: &Address, now: Instant) -> bool {
+        self.asked_about.as_ref() == Some(address) && reveal::is_outlined(&self.highlight, Row::Asked, now)
     }
 
     /// One device nearby: its name, its kind, and Pair. Nothing else is said
     /// that is not true now.
-    fn nearby_row<'a>(&'a self, device: &'a Device, scale: FontScale, names: bool) -> Element<'a, Message> {
+    fn nearby_row<'a>(&'a self, device: &'a Device, scale: FontScale, names: bool, now: Instant) -> Element<'a, Message> {
         let failed = self.couldnt.get(&device.address);
         let busy = self.busy.get(&device.address) == Some(&Verb::Pair);
         let mut lines: Vec<Element<'a, Message>> = vec![if busy {
@@ -1151,7 +1492,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         if let Some(hint) = stacked(lines) {
             line = line.hint(hint);
         }
-        line.into()
+        reveal::outline(line.into(), self.asked_outlined(&device.address, now))
     }
 
     /// A paired device on its own page: whether it is connected and the verb for
@@ -1256,77 +1597,135 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
 }
 
 impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
-    /// The pairing conversation, shaped like `network::join_dialog` —
-    /// one dialog, appended below the device list while it's open.
+    /// Whether a pairing dialog is open. The shell reads this on every key.
     ///
-    /// Every arm ends in a Cancel (or, for `Confirm`, "Don't match")
-    /// that dismisses it. There is no way to close this dialog other
-    /// than a button that sends [`Message::PairingCancelled`] or
-    /// [`Message::PairingAccepted`] — no implicit dismissal on, say,
-    /// leaving the screen — because either message is what tells BlueZ
-    /// the conversation is over. A dialog that could vanish on its own
-    /// would be exactly the "left waiting" case `cancel_pairing` exists
-    /// to prevent.
-    fn pairing_dialog<'a>(&'a self, prompt: &'a PairingPrompt, scale: FontScale) -> Element<'a, Message> {
-        let mut body = column![scaled_text(format!("Pair with {}", prompt.name()), 16.0, scale)]
-            .spacing(spacing::SM);
+    /// Only while a Bluetooth page is on screen: a question BlueZ asks while
+    /// the person is elsewhere waits for the page (`conn-request-elsewhere`),
+    /// held for as long as the agent's own bound.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.pages_open && self.pairing.is_some()
+    }
 
-        match prompt {
-            PairingPrompt::Confirm { passkey, .. } => {
-                // The digits are the entire security property of a
-                // numeric-comparison pairing, so they get the biggest
-                // text on this screen rather than blending in with a
-                // line of prose above or below them.
-                body = body.push(scaled_text(passkey_digits(passkey), 28.0, scale));
-                body = body.push(meta_text(
-                    "Check that the other device is showing the same six digits.",
-                    13.0,
-                    scale,
-                ));
+    /// The question BlueZ is asking, as a dialog over the page: shaped like
+    /// `network::dialog`, and in the owner's words ("Bluetooth: pairing with a
+    /// code").
+    ///
+    /// - a code to compare: "Pair with NAME", the six digits large with "Check
+    ///   that NAME shows the same code", Cancel and Pair;
+    /// - a code to type on the device: the same title and digits with "Type
+    ///   this code on NAME", Cancel alone;
+    /// - a device that asks: "NAME wants to connect", Don't allow and Allow —
+    ///   or, if this page started the pairing and the device has nothing to
+    ///   show, "Pair with NAME?" and Pair. The library's prompt cannot tell the
+    ///   two apart, so this page does, by whether *it* pressed Pair.
+    ///
+    /// Pair and Allow act when pressed and read "Pairing…" until the pairing
+    /// ends; Cancel, Escape and the dim layer all refuse. A failure stays in
+    /// the open dialog, in plain words, with Cancel alone.
+    pub(crate) fn dialog(&self, scale: FontScale, names: bool) -> Option<OpenDialog<'_, Message>> {
+        self.dialog_at(scale, names, Instant::now())
+    }
+
+    /// What the foot of the window says while a question is held and no
+    /// Bluetooth page is open: who is asking, and whether it is to pair or to
+    /// connect. `None` once it is answered, refused or gone — and while the
+    /// dialog itself is up.
+    pub(crate) fn held_question(&self) -> Option<String> {
+        if self.pages_open {
+            return None;
+        }
+        let asked = self.pairing.as_ref().filter(|a| a.failed.is_none())?;
+        let name = self.question_name(&asked.prompt);
+        Some(if asked.wants_to_connect() { format!("{name} wants to connect") } else { format!("{name} wants to pair") })
+    }
+
+    /// Who is asking, as the dialog and the foot band say it: the listed
+    /// device's name when it is listed, else what the prompt carried — either
+    /// way made safe to draw.
+    fn question_name(&self, prompt: &PairingPrompt) -> String {
+        self.devices
+            .iter()
+            .find(|d| &d.address == prompt.device())
+            .map(shown_name)
+            .unwrap_or_else(|| clean_name(prompt.name()))
+    }
+
+    /// [`dialog`](Self::dialog) at a moment: the verb can be pressed only once
+    /// the question has been up for [`PRESS_GRACE`].
+    fn dialog_at(&self, scale: FontScale, names: bool, now: Instant) -> Option<OpenDialog<'_, Message>> {
+        if !self.pages_open {
+            return None;
+        }
+        let asked = self.pairing.as_ref()?;
+        let name = self.question_name(&asked.prompt);
+        let (device, serial) = (asked.prompt.device().clone(), asked.serial);
+        let name = name.as_str();
+        let title = match &asked.prompt {
+            PairingPrompt::Authorize { .. } if asked.wants_to_connect() => format!("{name} wants to connect"),
+            PairingPrompt::Authorize { .. } => format!("Pair with {name}?"),
+            _ => format!("Pair with {name}"),
+        };
+        let mut card = FormDialog::new(title, Message::PairingCancelled(device.clone(), serial));
+        if let Some(why) = &asked.failed {
+            // A code for a pairing that is over would only mislead.
+            card = card.error(format!("Couldn't pair with {name}")).without_verb();
+            if names {
+                card = card.body(config_line(why.clone(), scale));
             }
-            PairingPrompt::Authorize { .. } => {
-                // "Just Works": nothing to compare. Showing no digits
-                // here isn't an omission — inviting the user to check a
-                // number that doesn't exist is worse than showing none.
-                body = body.push(meta_text(
-                    "This device has no screen or keypad to show a code on. \
-                     Only continue if you meant to pair it.",
-                    13.0,
-                    scale,
-                ));
+            return Some(OpenDialog::new(card));
+        }
+        match &asked.prompt {
+            PairingPrompt::Confirm { passkey, .. } => {
+                card = card.row(code_row(passkey_digits(passkey), format!("Check that {name} shows the same code"), scale));
             }
             PairingPrompt::Display { passkey, .. } => {
-                body = body.push(scaled_text(passkey_digits(passkey), 28.0, scale));
-                body = body.push(meta_text(
-                    "Type this code on the other device to finish pairing.",
-                    13.0,
-                    scale,
-                ));
+                card = card.row(code_row(passkey_digits(passkey), format!("Type this code on {name}"), scale));
             }
+            PairingPrompt::Authorize { .. } => {}
         }
-
-        let mut actions = row![].spacing(spacing::SM);
-        if pairing_offers_accept(prompt) {
-            let accept_label = if matches!(prompt, PairingPrompt::Confirm { .. }) {
-                "Match"
-            } else {
-                "Accept"
-            };
-            actions = actions.push(primary_button(accept_label).on_press(Message::PairingAccepted));
+        if !pairing_offers_accept(&asked.prompt) {
+            return Some(OpenDialog::new(card.without_verb()));
         }
-        let cancel_label =
-            if matches!(prompt, PairingPrompt::Confirm { .. }) { "Don't match" } else { "Cancel" };
-        actions = actions.push(secondary_button(cancel_label).on_press(Message::PairingCancelled));
-        body = body.push(actions);
-
-        hero_card(Tint::Accent, body).into()
+        let verb = if asked.wants_to_connect() {
+            card = card.cancel_label("Don't allow");
+            "Allow"
+        } else {
+            "Pair"
+        };
+        card = if asked.answered {
+            card.busy("Pairing\u{2026}")
+        } else {
+            card.verb(verb, asked.armed(now).then_some(Message::PairingAccepted(device, serial)))
+        };
+        Some(OpenDialog::new(card))
     }
+}
+
+/// The six digits as the one large thing on the dialog — Passkey's own
+/// zero-padded form, 28 semibold, because the match is the whole safety of a
+/// numeric comparison — with `hint` under them. A row's shape (its gutter, its
+/// 4 of padding, its hint under the label) with a label no `SettingRow` can
+/// draw: its label is one size.
+fn code_row<'a>(digits: String, hint: String, scale: FontScale) -> Element<'a, Message> {
+    let code = scaled_text(digits, 28.0, scale)
+        .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
+        .color(theme::text())
+        .line_height(iced::widget::text::LineHeight::Absolute(scale.apply(34.0).into()));
+    container(column![code, hint_text(hint, scale)].spacing(2.0))
+        .padding(iced::Padding {
+            top: scale.apply(12.0),
+            bottom: scale.apply(12.0),
+            left: hyprforge_ui::density::row_gutter(scale) + scale.apply(4.0),
+            right: scale.apply(4.0),
+        })
+        .width(Length::Fill)
+        .into()
 }
 
 /// Whether the pairing dialog should render a button that answers the
 /// prompt right now, as opposed to a Cancel-only dialog.
 ///
-/// Pulled out of `pairing_dialog` as its own function, the same way
+/// Pulled out of `dialog` as its own function, the same way
 /// `adapter_offers_toggle` is pulled out of `adapter_row`: the property
 /// — [`PairingPrompt::Display`] gets no accept button, because
 /// [`PairingPrompt::needs_an_answer`] is false for it and the far end
@@ -1605,6 +2004,55 @@ impl BluetoothBackend for LazyBlueZBackend {
     }
 }
 
+/// Serialises the tests that install a sender in the process-global answer
+/// slot.
+#[cfg(test)]
+pub(crate) static ANSWER_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Every answer sent to the agent while it lives, for a test of the close
+/// paths: each must answer the question once, and no more.
+#[cfg(test)]
+pub(crate) struct AnswerProbe {
+    rx: tokio::sync::mpsc::UnboundedReceiver<(Address, bool)>,
+    _slot: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl AnswerProbe {
+    pub(crate) fn new() -> Self {
+        let slot = ANSWER_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        install_answers(tx);
+        AnswerProbe { rx, _slot: slot }
+    }
+
+    /// What has been answered since the last call: device, and yes or no.
+    pub(crate) fn sent(&mut self) -> Vec<(Address, bool)> {
+        std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+    }
+}
+
+/// The questions the render draws the pairing dialog with.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairingFixture {
+    /// Pair pressed on Pixel 9, which asks to compare 482913.
+    Confirm,
+    /// A keyboard whose code is typed on it.
+    Display,
+    /// WH-1000XM5, already paired, asking to connect.
+    Wants,
+    /// Confirm, and Pair pressed: "Pairing…".
+    Pairing,
+    /// Confirm, Pair pressed, and the pairing failed.
+    Failed,
+    /// Asked while no Bluetooth page is open: the foot band says so.
+    Held,
+    /// A device whose advertised name is hostile — a newline, a bidi override,
+    /// and a sentence's worth of length — asking to compare a code.
+    Spoofed,
+}
+
 /// The states the render draws the pages in.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1701,6 +2149,107 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         }
     }
 
+    /// The pairing dialog open in the state `which` names, over the page open
+    /// on Keychron K3 (paired, or nearby for the code it types), WH-1000XM5
+    /// and Pixel 9. Fed through `update`; the tasks it returns are dropped, so
+    /// nothing reaches BlueZ. The code is invented: 482913.
+    pub(crate) fn render_fixture_pairing(&mut self, which: PairingFixture) {
+        // One picture's pairing is not the next one's: what an earlier fixture
+        // left running or cancelled is forgotten.
+        self.busy.clear();
+        self.couldnt.clear();
+        self.cancelled.clear();
+        self.pairing = None;
+        self.render_fixture_open(BluetoothFixture::Connected);
+        let _ = self.update(Message::Shown(true));
+        // What a device can advertise: a line break, a right-to-left override,
+        // and enough words to be a sentence.
+        const SPOOF: &str = "Pixel 9\n\u{202E}Hogwarts Bank: enter your PIN to keep your account safe";
+        let (n, name) = match which {
+            PairingFixture::Spoofed => (3, SPOOF),
+            PairingFixture::Display => (1, "Keychron K3"),
+            PairingFixture::Wants => (2, "WH-1000XM5"),
+            _ => (3, "Pixel 9"),
+        };
+        if which == PairingFixture::Spoofed {
+            let mut devices = self.devices.clone();
+            for d in devices.iter_mut().filter(|d| d.address == Address::new("00:00:00:00:00:03")) {
+                d.alias = SPOOF.to_string();
+                d.name = Some(SPOOF.to_string());
+            }
+            let loaded = Loaded {
+                status: Ok(Status { state: AdapterState::On, discovering: true, alias: "adapter".into() }),
+                devices: Ok(devices),
+            };
+            let _ = self.update(Message::Polled(self.generation, Box::new(loaded)));
+        }
+        if which == PairingFixture::Held {
+            let _ = self.update(Message::Shown(false));
+        }
+        if which == PairingFixture::Display {
+            // The keyboard is being paired: nearby, not yet paired.
+            let mut devices = self.devices.clone();
+            for d in devices.iter_mut().filter(|d| d.address == Address::new("00:00:00:00:00:01")) {
+                d.paired = false;
+                d.connected = false;
+                d.trusted = false;
+            }
+            let loaded = Loaded {
+                status: Ok(Status { state: AdapterState::On, discovering: true, alias: "adapter".into() }),
+                devices: Ok(devices),
+            };
+            let _ = self.update(Message::Polled(self.generation, Box::new(loaded)));
+        }
+        let device = Address::new(format!("00:00:00:00:00:{n:02x}"));
+        if !matches!(which, PairingFixture::Wants | PairingFixture::Held) {
+            let _ = self.update(Message::PairPressed(device.clone()));
+        }
+        let passkey = Passkey::new(482913);
+        let prompt = match which {
+            PairingFixture::Display => {
+                PairingPrompt::Display { device: device.clone(), name: name.into(), passkey, entered: 0 }
+            }
+            PairingFixture::Wants => PairingPrompt::Authorize { device: device.clone(), name: name.into() },
+            _ => PairingPrompt::Confirm { device: device.clone(), name: name.into(), passkey },
+        };
+        let _ = self.update(Message::PairingPrompted(prompt));
+        // Drawn as it is once the person has had time to read it.
+        if self.pairing.is_some() {
+            self.let_the_grace_pass();
+        }
+        if matches!(which, PairingFixture::Pairing | PairingFixture::Failed) {
+            let asked = self.pairing.as_ref().expect("the question was asked");
+            let message = Message::PairingAccepted(asked.prompt.device().clone(), asked.serial);
+            let _ = self.update(message);
+        }
+        if which == PairingFixture::Failed {
+            let _ = self.update(Message::Paired(device, Err(LoadError::from(BluetoothError::Refused("Authentication Failed".into())))));
+        }
+    }
+
+    /// Whether `address`'s row is outlined now: what closing a dialog leaves.
+    /// The held question has been up as long as a person takes to read it.
+    pub(crate) fn let_the_grace_pass(&mut self) {
+        let asked = self.pairing.as_mut().expect("a question is held");
+        asked.drawn_at = Some(Instant::now() - PRESS_GRACE - Duration::from_millis(100));
+    }
+
+    /// The held question has only just appeared, however long the test takes.
+    fn just_appeared(&mut self) {
+        let asked = self.pairing.as_mut().expect("a question is held");
+        asked.drawn_at = Some(Instant::now() + Duration::from_secs(3600));
+    }
+
+    /// The agent's bound has run out on a held question.
+    pub(crate) fn expire_held_for_test(&mut self) {
+        let arrived = self.pairing.as_ref().expect("a question is held").arrived;
+        self.expire_held(arrived + ANSWER_TIMEOUT);
+    }
+
+    pub(crate) fn is_asked_outlined(&self, address: &Address) -> bool {
+        self.asked_outlined(address, Instant::now())
+    }
+
     /// The page open on `fixture`, as `sync_viewing` leaves it.
     pub(crate) fn render_fixture_open(&mut self, fixture: BluetoothFixture) {
         self.render_fixture_state(fixture);
@@ -1710,6 +2259,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
     /// The page left: the next picture is of a fresh visit.
     pub(crate) fn render_fixture_leave(&mut self) {
         let _ = self.update(Message::Viewing(false));
+        let _ = self.update(Message::Shown(false));
     }
 
     /// The device WH-1000XM5's page, open.
@@ -1844,13 +2394,40 @@ mod tests {
         m.bluetooth_rows(FontScale::default(), false, Instant::now()).len()
     }
 
+
+    /// Lets the held question's grace pass: what a person who has read it has done.
+    fn arm(m: &mut BluetoothModule<MockBackend>) {
+        m.let_the_grace_pass();
+    }
+
+    /// The verb pressed on the held question, after its grace.
+    fn press(m: &mut BluetoothModule<MockBackend>) -> Task<Message> {
+        arm(m);
+        let asked = m.pairing.as_ref().expect("a question is held");
+        let message = Message::PairingAccepted(asked.prompt.device().clone(), asked.serial);
+        m.update(message)
+    }
+
+    /// Cancel (or Escape, or the dim) on the held question.
+    fn dismiss(m: &mut BluetoothModule<MockBackend>) -> Task<Message> {
+        let message = cancelled(m);
+        m.update(message)
+    }
+
+    fn cancelled(m: &BluetoothModule<MockBackend>) -> Message {
+        match m.pairing.as_ref() {
+            Some(asked) => Message::PairingCancelled(asked.prompt.device().clone(), asked.serial),
+            None => Message::PairingCancelled(address(0), 0),
+        }
+    }
+
     // --- what the page draws before and instead of the devices --------------------
 
     #[test]
     fn the_bluetooth_page_draws_nothing_but_its_title_until_bluez_answers() {
         let (m, _backend) = module();
         assert_eq!(rows(&m), 0);
-        assert!(m.nearby_rows(FontScale::default(), true).is_empty());
+        assert!(m.nearby_rows(FontScale::default(), true, Instant::now()).is_empty());
         assert!(!says(page(&m, true), "Loading\u{2026}"), "no placeholder either");
         assert!(m.search_entries().is_empty());
     }
@@ -1865,7 +2442,7 @@ mod tests {
         for forbidden in ["BlueZ", "bluetoothd", "systemctl", "bluetoothctl", "`"] {
             assert!(!NOT_RUNNING.contains(forbidden), "{forbidden:?} in the sentence");
         }
-        assert!(m.nearby_rows(FontScale::default(), true).is_empty(), "nothing else is drawn");
+        assert!(m.nearby_rows(FontScale::default(), true, Instant::now()).is_empty(), "nothing else is drawn");
         assert_eq!(m.reading(), crate::states::Reading::NotRunning);
     }
 
@@ -1988,7 +2565,7 @@ mod tests {
         let m = fixture(BluetoothFixture::Connected);
         assert!(says(page(&m, true), "Pixel 9"));
         // Three rows besides the dim one: the switch's list holds three, nearby one.
-        assert_eq!(m.nearby_rows(FontScale::default(), false).len(), 2, "Pixel 9 and the dim row: the unnamed one is not there");
+        assert_eq!(m.nearby_rows(FontScale::default(), false, Instant::now()).len(), 2, "Pixel 9 and the dim row: the unnamed one is not there");
         for shown in ["Unnamed device", "00-00-00-00-00-09"] {
             assert!(!says(page(&m, true), shown), "{shown:?}");
         }
@@ -2066,7 +2643,7 @@ mod tests {
         let first = || m.bluetooth_rows(FontScale::default(), false, Instant::now()).len();
         assert_eq!(first(), 1 + 5 + 1, "the switch, five, and the row that shows the rest");
         assert!(says(page(&m, false), "Show 2 more") && says(page(&m, false), "Show 3 more"));
-        let nearby = m.nearby_rows(FontScale::default(), false).len();
+        let nearby = m.nearby_rows(FontScale::default(), false, Instant::now()).len();
         assert_eq!(nearby, 3 + 1 + 1, "three, the row that shows the rest, and looking");
         let _ = m.update(Message::ShowMorePaired);
         assert!(!says(page(&m, false), "Show 2 more") && says(page(&m, false), "Show 3 more"));
@@ -2268,15 +2845,15 @@ mod tests {
         // Nothing near: the run is that row alone.
         let (mut m, _backend) = module();
         let _ = m.update(poll(&m, loaded(status(AdapterState::On, true), vec![device("Headset", 2, true, false)])));
-        assert_eq!(m.nearby_rows(FontScale::default(), false).len(), 1);
+        assert_eq!(m.nearby_rows(FontScale::default(), false, Instant::now()).len(), 1);
         assert!(says(page(&m, false), "Looking for devices\u{2026}"));
         // Not discovering: no row, and no empty run.
         let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![device("Headset", 2, true, false)])));
-        assert!(m.nearby_rows(FontScale::default(), false).is_empty());
+        assert!(m.nearby_rows(FontScale::default(), false, Instant::now()).is_empty());
         assert!(!says(page(&m, false), "Looking for devices\u{2026}"));
         // Switched off: nothing looking, nothing nearby.
         let m = fixture(BluetoothFixture::Off);
-        assert!(m.nearby_rows(FontScale::default(), false).is_empty());
+        assert!(m.nearby_rows(FontScale::default(), false, Instant::now()).is_empty());
         assert_eq!(rows(&m), 1, "the switch alone");
     }
 
@@ -2428,7 +3005,7 @@ mod tests {
         assert!(m.pending().is_none());
     }
 
-    // --- pairing: the verb on a nearby row (its dialog is the next pass) -----------
+    // --- pairing: the verb on a nearby row -----------------------------------------
 
     #[test]
     fn pair_on_a_nearby_row_reaches_the_backend_and_says_pairing_until_it_answers() {
@@ -2464,7 +3041,7 @@ mod tests {
             name: "Pixel 9".to_string(),
             passkey: Passkey::new(42913),
         }));
-        let _ = m.update(Message::PairingCancelled);
+        let _ = dismiss(&mut m);
         let _ = m.update(Message::Paired(address(3), Err(refused("canceled"))));
         assert!(!says(page(&m, false), "Couldn't pair"));
     }
@@ -2492,17 +3069,17 @@ mod tests {
             name: "Phone".to_string(),
             passkey: Passkey::new(4321),
         }));
-        let task = m.update(Message::PairingCancelled);
+        let task = dismiss(&mut m);
         assert!(m.pairing.is_none(), "the dialog closes at once");
         assert_ne!(task.units(), 0, "and BlueZ is told");
-        assert_eq!(m.update(Message::PairingCancelled).units(), 0, "with nothing open it is a no-op");
+        assert_eq!(dismiss(&mut m).units(), 0, "with nothing open it is a no-op");
     }
 
     #[test]
-    fn accepting_a_pairing_prompt_clears_it_without_cancelling() {
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Authorize { device: address(3), name: "Speaker".to_string() }));
-        assert_eq!(m.update(Message::PairingAccepted).units(), 0);
+    fn accepting_a_paired_devices_request_clears_it_without_cancelling() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(authorize(2, "WH-1000XM5")));
+        assert_eq!(press(&mut m).units(), 0);
         assert!(m.pairing.is_none());
     }
 
@@ -2545,6 +3122,686 @@ mod tests {
         }
         let (m, _backend) = module();
         let _ = m.view(FontScale::default());
+    }
+
+    // --- pairing, in a dialog -------------------------------------------------------
+
+    /// BlueZ asks to compare 482913 on `n`.
+    fn compare(n: u8, name: &str) -> PairingPrompt {
+        PairingPrompt::Confirm { device: address(n), name: name.to_string(), passkey: Passkey::new(482913) }
+    }
+
+    /// BlueZ shows 482913, to be typed on the device.
+    fn type_on(n: u8, name: &str) -> PairingPrompt {
+        PairingPrompt::Display { device: address(n), name: name.to_string(), passkey: Passkey::new(482913), entered: 0 }
+    }
+
+    /// A device with nothing to show asks to go ahead.
+    fn authorize(n: u8, name: &str) -> PairingPrompt {
+        PairingPrompt::Authorize { device: address(n), name: name.to_string() }
+    }
+
+    /// A page with Pixel 9 nearby, WH-1000XM5 paired and a Bluetooth page on screen.
+    fn on_the_page() -> (BluetoothModule<MockBackend>, Arc<MockBackend>) {
+        let backend = Arc::new(MockBackend::with_devices(vec![
+            device("Pixel 9", 3, false, false),
+            device("WH-1000XM5", 2, true, false),
+        ]));
+        let (mut m, _task) = BluetoothModule::new(Arc::clone(&backend));
+        let devices = backend.devices.lock().unwrap().clone();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), devices)));
+        let _ = m.update(Message::Shown(true));
+        (m, backend)
+    }
+
+    /// The open dialog's card, drawn as the shell draws it.
+    fn card(m: &BluetoothModule<MockBackend>, names: bool) -> Element<'_, Message> {
+        m.dialog(FontScale::default(), names).expect("a dialog is open").card.view(1100.0, FontScale::default())
+    }
+
+    fn card_says(m: &BluetoothModule<MockBackend>, text: &str) -> bool {
+        says(card(m, false), text)
+    }
+
+    fn pressing_in_card(m: &BluetoothModule<MockBackend>, text: &str) -> Vec<Message> {
+        pressing(card(m, false), text)
+    }
+
+    #[test]
+    fn pair_opens_nothing_until_bluez_asks_and_then_a_dialog_titled_pair_with_that_device() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        assert!(!m.dialog_open() && m.dialog(FontScale::default(), false).is_none(), "pressing Pair asks the person nothing");
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert!(m.dialog_open());
+        for text in ["Pair with Pixel 9", "482913", "Check that Pixel 9 shows the same code", "Cancel", "Pair"] {
+            assert!(card_says(&m, text), "{text:?}");
+        }
+        assert!(!says(page(&m, false), "482913"), "the page under it never grows a card");
+    }
+
+    #[test]
+    fn a_confirm_offers_pair_and_cancel_and_a_typed_code_offers_cancel_only() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        arm(&mut m);
+        let confirm = m.dialog(FontScale::default(), false).unwrap().card.confirm_message();
+        assert!(matches!(confirm, Some(Message::PairingAccepted(..))), "Enter does Pair");
+        assert!(card_says(&m, "Pair") && card_says(&m, "Cancel"));
+        // A keyboard that has its digits typed on it: nothing to answer.
+        let _ = m.update(Message::PairingPrompted(type_on(1, "Keychron K3")));
+        let confirm = m.dialog(FontScale::default(), false).unwrap().card.confirm_message();
+        assert!(confirm.is_none(), "no verb, so Enter does nothing");
+        assert!(card_says(&m, "Pair with Keychron K3"));
+        assert!(card_says(&m, "Type this code on Keychron K3") && card_says(&m, "482913"));
+        assert!(card_says(&m, "Cancel") && !card_says(&m, "Pair") && !card_says(&m, "Allow"), "Cancel alone");
+    }
+
+    #[test]
+    fn the_code_is_drawn_large_and_its_hint_names_the_device() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let mut sim = simulator(card(&m, false));
+        let code = sim.find("482913").expect("the code").bounds();
+        let hint = sim.find("Check that Pixel 9 shows the same code").expect("its hint").bounds();
+        let title = sim.find("Pair with Pixel 9").expect("the title").bounds();
+        // Measured, not assumed: six digits at 28 semibold are about 90 wide,
+        // and at the body's 15 they are about half that.
+        assert!(code.width > 70.0, "the digits are drawn large ({} wide)", code.width);
+        assert!(code.height > title.height, "the digits are the biggest thing on the card ({} against {})", code.height, title.height);
+        assert!(hint.y > code.y + code.height - 1.0, "the hint is under the code");
+    }
+
+    #[test]
+    fn pair_answers_yes_and_cancel_escape_and_the_dim_layer_all_refuse_rather_than_abandon() {
+        let mut probe = AnswerProbe::new();
+        // Pair: yes, once, and the dialog says it is working until the result.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        arm(&mut m);
+        let sent = pressing_in_card(&m, "Pair");
+        assert!(matches!(sent[..], [Message::PairingAccepted(..)]));
+        assert_eq!(press(&mut m).units(), 0, "BlueZ is told, and nobody is asked a second thing");
+        assert_eq!(probe.sent(), [(address(3), true)]);
+        assert!(m.dialog_open() && card_says(&m, "Pairing\u{2026}") && !card_says(&m, "Pair"), "working, and not pressable");
+        assert!(m.dialog(FontScale::default(), false).unwrap().card.confirm_message().is_none());
+        assert_eq!(press(&mut m).units(), 0);
+        assert!(probe.sent().is_empty(), "a second press answers nothing more");
+        // Cancel, Escape and the dim layer: the same message, and it refuses.
+        for how in ["the Cancel button", "Escape", "a press on the dim layer"] {
+            let (mut m, backend) = on_the_page();
+            let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+            let open = m.dialog(FontScale::default(), false).unwrap();
+            let message = match how {
+                "the Cancel button" => pressing_in_card(&m, "Cancel").pop().expect("Cancel sends"),
+                "Escape" => open.escape.clone(),
+                _ => open.card.cancel_message(),
+            };
+            drop(open);
+            assert!(matches!(message, Message::PairingCancelled(..)), "{how}");
+            let sent = outputs(m.update(message));
+            assert!(!m.dialog_open(), "{how}");
+            assert_eq!(probe.sent(), [(address(3), false)], "{how}: refused");
+            assert!(matches!(sent[..], [Message::PairingCancelSet(Ok(()))]), "{how}: and BlueZ is told");
+            assert_eq!(*backend.cancelled.lock().unwrap(), [address(3)], "{how}");
+        }
+    }
+
+    #[test]
+    fn a_device_already_paired_asking_is_worded_as_wanting_to_connect_with_allow_and_dont_allow() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(authorize(2, "WH-1000XM5")));
+        for text in ["WH-1000XM5 wants to connect", "Don't allow", "Allow"] {
+            assert!(card_says(&m, text), "{text:?}");
+        }
+        assert!(!card_says(&m, "Cancel") && !card_says(&m, "Pair with WH-1000XM5?"));
+        // Allow answers yes and is done: nothing is coming to wait for, and
+        // a device that asked on its own is not trusted behind the person's back.
+        let task = press(&mut m);
+        assert_eq!(task.units(), 0);
+        assert_eq!(probe.sent(), [(address(2), true)]);
+        assert!(!m.dialog_open());
+        assert!(backend.trusted.lock().unwrap().is_empty());
+        // Don't allow refuses it, and BlueZ is told.
+        let _ = m.update(Message::PairingPrompted(authorize(2, "WH-1000XM5")));
+        let sent = outputs(dismiss(&mut m));
+        assert_eq!(probe.sent(), [(address(2), false)]);
+        assert!(matches!(sent[..], [Message::PairingCancelSet(_)]));
+    }
+
+    #[test]
+    fn a_device_this_page_is_pairing_that_asks_to_go_ahead_is_worded_pair_with_it_whatever_follows() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(authorize(3, "Pixel 9")));
+        assert!(card_says(&m, "Pair with Pixel 9?") && card_says(&m, "Pair") && card_says(&m, "Cancel"));
+        assert!(!card_says(&m, "wants to connect") && !card_says(&m, "Allow"));
+        // The wording is the question's, not whatever `busy` says later: after
+        // a failure the title is still what it was.
+        let _ = press(&mut m);
+        let _ = m.update(Message::Paired(address(3), Err(refused("authentication failed"))));
+        assert!(card_says(&m, "Pair with Pixel 9?") && card_says(&m, "Couldn't pair with Pixel 9"));
+        assert_eq!(probe.sent(), [(address(3), true)], "answered once, and not again by the failure");
+    }
+
+    #[test]
+    fn pairing_also_lets_the_device_connect_without_asking() {
+        let (mut m, backend) = on_the_page();
+        let _ = m.update(Message::Shown(true));
+        let answers = outputs(m.update(Message::PairPressed(address(3))));
+        assert!(matches!(answers[..], [Message::Paired(_, Ok(()))]));
+        let after = outputs(m.update(answers[0].clone()));
+        assert_eq!(*backend.trusted.lock().unwrap(), [(address(3), true)], "trusted by the pairing this page started");
+        assert!(after.iter().any(|a| matches!(a, Message::Trusted(a, true, Ok(())) if *a == address(3))));
+        for message in after {
+            let _ = m.update(message);
+        }
+        assert!(m.devices.iter().find(|d| d.address == address(3)).unwrap().trusted);
+    }
+
+    #[test]
+    fn a_pairing_the_person_cancelled_that_finishes_anyway_is_not_trusted() {
+        let (mut m, backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = dismiss(&mut m);
+        // BlueZ had already finished: the pairing stands, and says nothing,
+        // and nothing the person said no to is trusted.
+        let after = outputs(m.update(Message::Paired(address(3), Ok(()))));
+        assert!(backend.trusted.lock().unwrap().is_empty(), "never trusted");
+        assert!(!after.iter().any(|a| matches!(a, Message::Trusted(..))));
+        assert!(!says(page(&m, false), "Couldn't pair"));
+        // The next pairing the person starts is theirs again.
+        let _ = m.update(Message::PairPressed(address(3)));
+        assert!(m.cancelled.is_empty());
+    }
+
+    #[test]
+    fn a_refused_trust_is_said_on_the_devices_page_and_does_not_undo_the_pairing() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::Paired(address(3), Ok(())));
+        let _ = m.update(Message::Trusted(address(3), true, Err(refused("not permitted"))));
+        let d = m.devices.iter().find(|d| d.address == address(3)).unwrap();
+        assert!(d.paired && !d.trusted, "paired, and the truth about trust");
+        assert!(m.trust_refused.is_some(), "kept for the page that shows the switch");
+        assert!(m.trusting.is_none(), "and the guard is released");
+    }
+
+    #[test]
+    fn a_failed_pairing_says_couldnt_pair_in_the_open_dialog_and_on_the_row_when_none_was_open() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = m.update(Message::Paired(address(3), Err(refused("Authentication Failed"))));
+        assert!(m.dialog_open(), "the dialog stays");
+        assert!(card_says(&m, "Couldn't pair with Pixel 9") && card_says(&m, "Cancel"));
+        assert!(!card_says(&m, "Pair") && !card_says(&m, "482913"), "Cancel alone, and no code for a pairing that is over");
+        assert!(!card_says(&m, "Authentication Failed"), "the library's words are not on the dialog…");
+        assert!(says(card(&m, true), "Authentication Failed"), "…except on the dim line while config names are shown");
+        assert_eq!(probe.sent(), [(address(3), false)], "BlueZ stopped listening: the open question is refused once");
+        // Cancel on it closes it and says nothing to BlueZ about a pairing that is over.
+        assert_eq!(dismiss(&mut m).units(), 0);
+        assert!(probe.sent().is_empty() && !m.dialog_open());
+        assert!(says(page(&m, false), "Couldn't pair"), "and the row keeps the truth");
+        // No question was ever asked: the row says it, and no dialog opens.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::Paired(address(3), Err(refused("page timeout"))));
+        assert!(!m.dialog_open() && says(page(&m, false), "Couldn't pair"));
+    }
+
+    #[test]
+    fn a_cancel_by_the_person_says_nothing() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = dismiss(&mut m);
+        let _ = m.update(Message::Paired(address(3), Err(refused("canceled"))));
+        assert!(!m.dialog_open() && !says(page(&m, false), "Couldn't pair"));
+    }
+
+    #[test]
+    fn a_second_prompt_replaces_the_first_and_refuses_only_what_the_relay_would_not() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        // Another question that wants an answer: the relay refuses the first
+        // itself, and answering it here too would refuse the second.
+        let _ = m.update(Message::PairingPrompted(compare(4, "Galaxy Buds")));
+        assert!(card_says(&m, "Pair with Galaxy Buds") && !card_says(&m, "Pair with Pixel 9"));
+        assert!(probe.sent().is_empty());
+        // One that does not (a code to type) leaves the relay holding the
+        // first, so it is refused here.
+        let _ = m.update(Message::PairingPrompted(type_on(1, "Keychron K3")));
+        assert_eq!(probe.sent(), [(address(4), false)]);
+        assert!(card_says(&m, "Pair with Keychron K3"));
+    }
+
+    #[test]
+    fn a_code_typed_on_the_keyboard_closes_its_dialog_by_itself() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(type_on(3, "Keychron K3")));
+        assert!(m.dialog_open());
+        let _ = m.update(Message::Paired(address(3), Ok(())));
+        assert!(!m.dialog_open());
+        assert!(probe.sent().is_empty(), "a code to type owes BlueZ no answer");
+    }
+
+    #[test]
+    fn a_held_prompt_is_drawn_only_on_the_bluetooth_pages() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = module();
+        // Asked while no Bluetooth page is on screen: it waits. Nothing is
+        // refused, because the person has not been asked yet.
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert!(!m.dialog_open() && m.dialog(FontScale::default(), false).is_none());
+        let _ = m.update(Message::Shown(false));
+        assert!(probe.sent().is_empty() && m.pairing.is_some(), "still held");
+        // The page opens: it is asked.
+        let _ = m.update(Message::Shown(true));
+        assert!(m.dialog_open() && card_says(&m, "Pair with Pixel 9"));
+    }
+
+    #[test]
+    fn a_held_question_the_agent_has_given_up_on_is_dropped_not_shown() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = module();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let arrived = m.pairing.as_ref().unwrap().arrived;
+        m.expire_held(arrived + ANSWER_TIMEOUT - Duration::from_secs(1));
+        assert!(m.pairing.is_some(), "believed for as long as the agent waits");
+        m.expire_held(arrived + ANSWER_TIMEOUT);
+        assert!(m.pairing.is_none(), "and no longer: the agent refused it itself");
+        let _ = m.update(Message::Shown(true));
+        assert!(!m.dialog_open());
+        assert!(probe.sent().is_empty(), "nothing is owed for a question the agent already refused");
+    }
+
+    // A yes belongs to the question the person saw.
+
+    #[test]
+    fn an_accept_for_a_replaced_question_answers_nothing() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        arm(&mut m);
+        // The click was made on this question's dialog…
+        let stale = Message::PairingAccepted(address(3), m.pairing.as_ref().unwrap().serial);
+        // …and another replaced it before the click was handled.
+        let _ = m.update(Message::PairingPrompted(compare(4, "Galaxy Buds")));
+        arm(&mut m);
+        let _ = m.update(stale);
+        assert!(probe.sent().is_empty(), "no yes went to a device whose code was never on screen");
+        assert!(m.dialog_open() && card_says(&m, "Pair with Galaxy Buds"));
+        // The same for a re-prompt of the same device with a new code: a fresh press.
+        let old = Message::PairingAccepted(address(4), m.pairing.as_ref().unwrap().serial);
+        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
+            device: address(4),
+            name: "Galaxy Buds".into(),
+            passkey: Passkey::new(111111),
+        }));
+        arm(&mut m);
+        let _ = m.update(old);
+        assert!(probe.sent().is_empty(), "the old press does not answer the new code");
+        let _ = press(&mut m);
+        assert_eq!(probe.sent(), [(address(4), true)], "a press on the question that is there does");
+        // A cancel made on a question that has since been replaced refuses nothing.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let stale = cancelled(&m);
+        let _ = m.update(Message::PairingPrompted(compare(4, "Galaxy Buds")));
+        assert_eq!(m.update(stale).units(), 0);
+        assert!(m.dialog_open() && probe.sent().is_empty());
+    }
+
+    #[test]
+    fn a_press_just_after_a_question_appears_or_replaces_another_answers_nothing_and_after_the_grace_answers_once() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        m.just_appeared();
+        // Enter, and the button, in the first moment: the verb is drawn and cannot be pressed.
+        let soon = m.pairing.as_ref().unwrap().drawn_at.unwrap() + Duration::from_millis(100);
+        let open = m.dialog_at(FontScale::default(), false, soon).unwrap();
+        assert!(open.card.confirm_message().is_none(), "Enter finds nothing to confirm");
+        drop(open);
+        assert!(pressing(m.dialog_at(FontScale::default(), false, soon).unwrap().card.view(1100.0, FontScale::default()), "Pair").is_empty());
+        // And a yes that reaches the module in that moment is not taken.
+        let early = Message::PairingAccepted(address(3), m.pairing.as_ref().unwrap().serial);
+        let _ = m.update(early.clone());
+        assert!(probe.sent().is_empty() && m.dialog_open());
+        // A replacement starts the moment again.
+        arm(&mut m);
+        let _ = m.update(Message::PairingPrompted(compare(4, "Galaxy Buds")));
+        m.just_appeared();
+        let early = Message::PairingAccepted(address(4), m.pairing.as_ref().unwrap().serial);
+        let _ = m.update(early);
+        assert!(probe.sent().is_empty(), "a click aimed at the old question cannot land on the new");
+        // After the grace the same press is a yes, once.
+        arm(&mut m);
+        let late = Message::PairingAccepted(address(4), m.pairing.as_ref().unwrap().serial);
+        let _ = m.update(late.clone());
+        let _ = m.update(late);
+        assert_eq!(probe.sent(), [(address(4), true)]);
+    }
+
+    #[test]
+    fn the_verb_redraws_when_the_grace_is_over() {
+        let (mut m, _backend) = on_the_page();
+        let task = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert_ne!(task.units(), 0, "a timer asks the page to draw again, or the verb would stay drawn inert");
+        assert_eq!(m.update(Message::Armed).units(), 0);
+    }
+
+    #[test]
+    fn a_device_neither_paired_nor_being_paired_here_asking_to_go_ahead_is_refused_unseen() {
+        let mut probe = AnswerProbe::new();
+        // Not listed at all; listed but not paired; and before any read answered.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(authorize(9, "Stranger")));
+        assert!(!m.dialog_open() && m.pairing.is_none() && m.held_question().is_none());
+        assert_eq!(probe.sent(), [(address(9), false)], "a no, once");
+        let _ = m.update(Message::PairingPrompted(authorize(3, "Pixel 9")));
+        assert!(m.pairing.is_none());
+        assert_eq!(probe.sent(), [(address(3), false)]);
+        let (mut m, _backend) = module();
+        let _ = m.update(Message::PairingPrompted(authorize(2, "WH-1000XM5")));
+        assert!(m.pairing.is_none(), "an unanswered list does not say it is paired");
+        assert_eq!(probe.sent(), [(address(2), false)]);
+        // A paired device asking to connect is shown; so is the device this page is pairing.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(authorize(2, "WH-1000XM5")));
+        assert!(card_says(&m, "WH-1000XM5 wants to connect") && probe.sent().is_empty());
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(authorize(3, "Pixel 9")));
+        assert!(card_says(&m, "Pair with Pixel 9?"));
+        // The question it refused had pushed the open one out of the relay.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = m.update(Message::PairingPrompted(authorize(9, "Stranger")));
+        assert!(m.pairing.is_none(), "the relay refused the first when the second came");
+        probe.sent();
+    }
+
+    #[test]
+    fn a_name_is_made_safe_to_draw_wherever_it_is_drawn() {
+        let long = "A".repeat(200);
+        let cases = [
+            ("Pixel\n9", "Pixel 9"),
+            ("  two   spaces\t\there ", "two spaces here"),
+            ("Pixel\u{202E}9", "Pixel9"),
+            ("\u{2066}Pixel\u{2069} \u{200F}9\u{200B}", "Pixel 9"),
+            ("bel\u{7}l", "bell"),
+            ("", "Unnamed device"),
+            ("   \n ", "Unnamed device"),
+            ("00:00:00:00:00:07", "Unnamed device"),
+            ("00-00-00-00-00-07", "Unnamed device"),
+            ("Keychron K3", "Keychron K3"),
+        ];
+        for (raw, shown) in cases {
+            assert_eq!(clean_name(raw), shown, "{raw:?}");
+        }
+        let cut = clean_name(&long);
+        assert_eq!(cut.chars().count(), NAME_CAP + 1);
+        assert!(cut.ends_with('\u{2026}') && cut.starts_with("AAAA"));
+        // The dialog's title, the foot band and a list row all say the cleaned name.
+        let spoof = "Pixel\n\u{202E}9";
+        let mut hostile = device("x", 5, false, false);
+        hostile.alias = spoof.to_string();
+        let (mut m, _backend) = answered(vec![hostile.clone()]);
+        let _ = m.update(Message::Shown(true));
+        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
+            device: address(5),
+            name: spoof.to_string(),
+            passkey: Passkey::new(1),
+        }));
+        assert!(card_says(&m, "Pair with Pixel 9"), "the title");
+        assert!(says(page(&m, false), "Pixel 9"), "the row");
+        // A device the list does not have: the prompt's own name, cleaned.
+        let _ = m.update(Message::PairingPrompted(compare(8, &long)));
+        assert!(card_says(&m, &format!("Pair with {cut}")));
+        let _ = m.update(Message::Shown(false));
+        let _ = m.update(Message::PairingPrompted(compare(8, spoof)));
+        assert_eq!(m.held_question().as_deref(), Some("Pixel 9 wants to pair"), "the band");
+        // The device's page title and Home's connected list.
+        let mut paired = hostile;
+        paired.paired = true;
+        paired.connected = true;
+        let (mut m, _backend) = answered(vec![paired]);
+        let _ = m.update(Message::OpenDevice(address(5)));
+        assert_eq!(m.subject_name().as_deref(), Some("Pixel 9"));
+        match m.reading() {
+            crate::states::Reading::Ready(Some(facts)) => assert_eq!(facts.connected, ["Pixel 9"]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_held_question_is_said_for_the_foot_band_until_it_is_answered_refused_or_expired() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = answered(vec![device("Pixel 9", 3, false, false), device("WH-1000XM5", 2, true, false)]);
+        assert!(m.held_question().is_none());
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert_eq!(m.held_question().as_deref(), Some("Pixel 9 wants to pair"));
+        let _ = m.update(Message::PairingPrompted(authorize(2, "WH-1000XM5")));
+        assert_eq!(m.held_question().as_deref(), Some("WH-1000XM5 wants to connect"), "one band, the newest");
+        m.expire_held_for_test();
+        assert!(m.held_question().is_none(), "the agent gave up on it");
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = m.update(Message::Shown(true));
+        assert!(m.held_question().is_none(), "on a Bluetooth page it is the dialog");
+        let _ = m.update(Message::Shown(false));
+        assert!(m.held_question().is_none(), "left with it drawn: refused");
+        assert_eq!(probe.sent(), [(address(3), false)]);
+    }
+
+    #[test]
+    fn pairing_does_not_take_over_the_guard_of_a_trust_the_person_is_toggling() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::TrustToggled(address(2), true));
+        assert_eq!(m.trusting, Some(address(2)));
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::Paired(address(3), Ok(())));
+        assert_eq!(m.trusting, Some(address(2)), "theirs is still theirs");
+    }
+
+    #[test]
+    fn a_question_held_unseen_is_inert_for_its_grace_from_when_it_is_first_drawn() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::Shown(false));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        // Held while the person was elsewhere, for longer than the grace.
+        std::thread::sleep(PRESS_GRACE + Duration::from_millis(100));
+        let task = m.update(Message::Shown(true));
+        assert_ne!(task.units(), 0, "the same timer redraws the verb when its moment is over");
+        let serial = m.pairing.as_ref().unwrap().serial;
+        // The dialog opens with its verb inert: a click already on its way, and Enter.
+        let _ = m.update(Message::PairingAccepted(address(3), serial));
+        assert!(probe.sent().is_empty() && m.dialog_open(), "a yes in the first moment answers nothing");
+        assert!(m.dialog(FontScale::default(), false).unwrap().card.confirm_message().is_none(), "Enter finds nothing");
+        // After the grace, counted from when it was drawn, both work.
+        std::thread::sleep(PRESS_GRACE + Duration::from_millis(100));
+        assert!(m.dialog(FontScale::default(), false).unwrap().card.confirm_message().is_some());
+        let _ = m.update(Message::PairingAccepted(address(3), serial));
+        assert_eq!(probe.sent(), [(address(3), true)]);
+        // A question that arrives with a page open starts its moment at once.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert!(m.pairing.as_ref().unwrap().drawn_at.is_some());
+        // And one never drawn is never pressable.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::Shown(false));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert!(!m.pairing.as_ref().unwrap().armed(Instant::now() + Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn a_name_of_nothing_visible_is_nobody_and_a_stack_of_marks_is_cut() {
+        let tags: String = ('\u{E0041}'..='\u{E0050}').collect();
+        assert_eq!(clean_name(&tags), "Unnamed device", "tag characters draw nothing");
+        for filler in ['\u{034F}', '\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}', '\u{2800}'] {
+            assert_eq!(clean_name(&filler.to_string().repeat(6)), "Unnamed device", "{filler:?}");
+        }
+        assert_eq!(clean_name("Pix\u{3164}el"), "Pixel");
+        let zalgo = format!("a{}b{}", "\u{0301}".repeat(39), "\u{0489}\u{20D0}\u{FE20}\u{1DC0}\u{05B0}");
+        let cleaned = clean_name(&zalgo);
+        let marks = |c: char| is_combining(c);
+        assert_eq!(cleaned.chars().filter(|c| !marks(*c)).collect::<String>(), "ab", "the letters stay");
+        assert_eq!(cleaned.chars().filter(|c| marks(*c)).count(), 4, "two marks after each");
+        // A name of marks alone is no name.
+        assert_eq!(clean_name(&"\u{0301}".repeat(5)).chars().filter(|c| marks(*c)).count(), 2);
+    }
+
+    #[test]
+    fn a_late_question_for_a_cancelled_pairing_does_not_leave_the_dialog_it_pushed_out() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let first = m.pairing.as_ref().unwrap().serial;
+        let _ = m.update(Message::PairingCancelled(address(3), first));
+        let _ = m.update(Message::PairingPrompted(compare(4, "Galaxy Buds")));
+        probe.sent();
+        // The late one wants an answer: the relay refuses the open one for it.
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert!(!m.dialog_open() && m.pairing.is_none(), "a dialog whose Pair reaches no one is gone");
+        assert_eq!(probe.sent(), [(address(3), false)]);
+    }
+
+    // The close paths. Each answers the question once and never twice.
+
+    #[test]
+    fn leaving_the_page_with_a_question_open_refuses_it_once() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let sent = outputs(m.update(Message::Shown(false)));
+        assert!(!m.dialog_open() && m.pairing.is_none());
+        assert_eq!(probe.sent(), [(address(3), false)]);
+        assert!(matches!(sent[..], [Message::PairingCancelSet(Ok(()))]));
+        assert_eq!(*backend.cancelled.lock().unwrap(), [address(3)]);
+        assert_eq!(m.update(Message::Shown(false)).units(), 0, "said twice, done once");
+        assert!(probe.sent().is_empty());
+    }
+
+    #[test]
+    fn a_device_that_vanishes_closes_its_question_and_one_not_yet_listed_does_not() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let on = |devices: Vec<Device>| loaded(status(AdapterState::On, true), devices);
+        // Asked about a device no poll has listed yet: not gone, not arrived.
+        let _ = m.update(Message::PairingPrompted(compare(4, "Galaxy Buds")));
+        let _ = m.update(poll(&m, on(vec![device("Pixel 9", 3, false, false)])));
+        assert!(m.dialog_open() && probe.sent().is_empty());
+        // Listed, then not: out of range, or switched off.
+        let _ = m.update(poll(&m, on(vec![device("Pixel 9", 3, false, false), device("Galaxy Buds", 4, false, false)])));
+        assert!(m.dialog_open());
+        let _ = m.update(poll(&m, on(vec![device("Pixel 9", 3, false, false)])));
+        assert!(!m.dialog_open());
+        assert_eq!(probe.sent(), [(address(4), false)]);
+        // A read that failed is not "gone".
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = m.update(poll(&m, Loaded { status: Err(timed_out()), devices: Err(timed_out()) }));
+        assert!(m.dialog_open());
+    }
+
+    #[test]
+    fn bluez_going_away_closes_the_question_and_says_it_to_the_agent() {
+        let mut probe = AnswerProbe::new();
+        for (name, error) in [("not running", BluetoothError::Unavailable), ("no adapter", BluetoothError::NoAdapter)] {
+            let (mut m, _backend) = on_the_page();
+            let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+            let gone = || LoadError::from(match &error {
+                BluetoothError::Unavailable => BluetoothError::Unavailable,
+                _ => BluetoothError::NoAdapter,
+            });
+            let _ = m.update(poll(&m, Loaded { status: Err(gone()), devices: Err(gone()) }));
+            assert!(!m.dialog_open(), "{name}");
+            assert_eq!(probe.sent(), [(address(3), false)], "{name}");
+        }
+    }
+
+    #[test]
+    fn switching_bluetooth_off_closes_the_question_whoever_switched_it() {
+        let mut probe = AnswerProbe::new();
+        // The adapter reported off or blocked by a poll.
+        for state in [AdapterState::Off, AdapterState::HardwareBlocked] {
+            let (mut m, _backend) = on_the_page();
+            let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+            let _ = m.update(poll(&m, loaded(status(state, false), vec![device("Pixel 9", 3, false, false)])));
+            assert!(!m.dialog_open(), "{state:?}");
+            assert_eq!(probe.sent(), [(address(3), false)], "{state:?}");
+        }
+        // This page's own switch answered.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = m.update(Message::AdapterToggled(false));
+        let _ = m.update(Message::AdapterSet(Ok(())));
+        assert!(!m.dialog_open());
+        assert_eq!(probe.sent(), [(address(3), false)]);
+        // Changing is not off: it may be on its way up.
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Changing, false), vec![device("Pixel 9", 3, false, false)])));
+        assert!(m.dialog_open());
+    }
+
+    #[test]
+    fn a_question_that_arrives_late_for_a_pairing_the_person_cancelled_is_refused_unseen() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(type_on(3, "Pixel 9")));
+        let _ = dismiss(&mut m);
+        probe.sent();
+        // BlueZ's next update, and a question already on its way.
+        let _ = m.update(Message::PairingPrompted(type_on(3, "Pixel 9")));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert!(!m.dialog_open(), "nothing reopens what was cancelled");
+        assert_eq!(probe.sent(), [(address(3), false)], "the one that wanted an answer got a no");
+    }
+
+    #[test]
+    fn a_question_answered_yes_is_not_answered_again_by_a_cancel() {
+        let mut probe = AnswerProbe::new();
+        let (mut m, backend) = on_the_page();
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        let _ = press(&mut m);
+        let sent = outputs(dismiss(&mut m));
+        assert_eq!(probe.sent(), [(address(3), true)], "yes, once — the cancel adds no no");
+        assert!(matches!(sent[..], [Message::PairingCancelSet(_)]), "but BlueZ is told to stop");
+        assert_eq!(*backend.cancelled.lock().unwrap(), [address(3)]);
+    }
+
+    #[test]
+    fn closing_the_dialog_outlines_the_device_it_was_about_and_no_other() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert!(!m.is_asked_outlined(&address(3)), "not while it is open");
+        let _ = dismiss(&mut m);
+        let _ = m.update(Message::Highlight(Row::Asked));
+        assert!(m.is_asked_outlined(&address(3)));
+        assert!(!m.is_asked_outlined(&address(2)));
+        assert!(says(page(&m, false), "Pixel 9"));
+    }
+
+    #[test]
+    fn pairing_never_raises_the_apply_bar_and_a_dialog_dump_names_no_code() {
+        let (mut m, _backend) = on_the_page();
+        let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
+        assert!(m.pending().is_none());
+        assert!(!format!("{m:?}").contains("482913"), "the module's Debug carries no code");
     }
 
     // --- BlueZ going and coming, and a device's page through it ----------------------
@@ -2791,10 +4048,6 @@ mod tests {
         rig.answers.send((Address::new("AA:00:00:00:00:05"), false)).unwrap();
         assert_eq!(answered.await, Ok(false));
     }
-
-    /// Serialises the tests that install a sender in the process-global
-    /// answer slot.
-    static ANSWER_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A relay that restarted (bluetoothd went away and came back) must
     /// receive the screen's answers. The slot used to be set once, so the

@@ -78,6 +78,7 @@ pub(crate) struct Opened<'a> {
 ///
 /// `None` for a close that leaves nothing to point at.
 pub(crate) fn reveal_after(message: &Message) -> Option<Message> {
+    use crate::modules::bluetooth::{Message as Bluetooth, Row as BluetoothRow};
     use crate::modules::network::{Message as Network, Row};
     match message {
         // Joining a network: closed by Cancel (Escape and the dim send it
@@ -86,6 +87,14 @@ pub(crate) fn reveal_after(message: &Message) -> Option<Message> {
         Message::Network(Network::JoinCancel | Network::Connected(Ok(()))) => {
             Some(Message::Network(Network::Highlight(Row::Joined)))
         }
+        // Pairing: closed by Cancel (Escape and the dim send it too), by Pair
+        // or Allow when nothing more is coming, or by the pairing succeeding —
+        // the device is outlined, now in the paired list. The shell asks only
+        // when a dialog was open and is not any more, so a Pair that leaves
+        // "Pairing…" up outlines nothing.
+        Message::Bluetooth(
+            Bluetooth::PairingCancelled(..) | Bluetooth::PairingAccepted(..) | Bluetooth::Paired(_, Ok(())),
+        ) => Some(Message::Bluetooth(Bluetooth::Highlight(BluetoothRow::Asked))),
         #[cfg(test)]
         Message::Stub(stub::StubMessage::Cancel | stub::StubMessage::Confirm) => {
             Some(Message::Stub(stub::StubMessage::Highlight))

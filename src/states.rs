@@ -511,6 +511,10 @@ pub fn home_rows(facts: &Facts) -> Vec<Row> {
 pub fn group_rows(facts: &Facts, pages: &[Page]) -> Vec<Row> {
     pages
         .iter()
+        // A machine BlueZ said has no adapter has no Bluetooth page to offer,
+        // as Home already says. Not running, or not answering, keeps its row:
+        // those are states, not an absence.
+        .filter(|page| !(**page == Page::Bluetooth && matches!(facts.bluetooth, Reading::Ready(None))))
         .map(|page| {
             let label = match page {
                 Page::BatteryAndPower if matches!(facts.battery, Reading::Ready(None)) => "Power mode",
@@ -848,6 +852,22 @@ mod tests {
         assert_eq!(says(&facts), None);
         facts.keep_awake = None;
         assert_eq!(says(&facts), None);
+    }
+
+    #[test]
+    fn without_a_bluetooth_adapter_the_connections_page_has_no_bluetooth_row() {
+        let pages = [Page::Network, Page::Bluetooth, Page::Sharing];
+        let opens = |facts: &Facts| group_rows(facts, &pages).into_iter().map(|r| r.opens).collect::<Vec<_>>();
+        let mut facts = laptop();
+        assert_eq!(opens(&facts), pages, "with an adapter the row is there");
+        facts.bluetooth = Reading::Ready(None);
+        assert_eq!(opens(&facts), [Page::Network, Page::Sharing], "BlueZ answered: there is none, as on Home");
+        assert!(home_rows(&facts).iter().all(|r| r.opens != Page::Bluetooth));
+        // Not running, not answering and not yet known are not an absence.
+        for reading in [Reading::NotRunning, Reading::Silent, Reading::Pending] {
+            facts.bluetooth = reading;
+            assert!(opens(&facts).contains(&Page::Bluetooth));
+        }
     }
 
     #[test]

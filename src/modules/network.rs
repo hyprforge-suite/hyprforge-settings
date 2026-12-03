@@ -2058,6 +2058,11 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
         self.joining.as_ref().is_some_and(|j| j.connecting)
     }
 
+    /// Whether this visit has asked for its one scan: for the shell's tests.
+    pub(crate) fn scan_was_asked(&self) -> bool {
+        self.scan_asked
+    }
+
     /// Whether the Wi-Fi row is outlined now: for the shell's tests.
     pub(crate) fn is_wifi_outlined(&self) -> bool {
         self.outlined(Row::Wifi, Instant::now())

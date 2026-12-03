@@ -283,6 +283,14 @@ fn inset_bar(bar: Element<'_, Message>, scale: FontScale) -> Element<'_, Message
 /// in a narrow window or at a large font scale the sentence wraps beside the
 /// button and the band grows to hold it, rather than cutting it.
 fn notice_band(scale: FontScale) -> Element<'static, Message> {
+    foot_band(SIDEBAR_NOT_SAVED.to_string(), "Dismiss", Message::DismissSidebarNotice, scale)
+}
+
+/// One line at the foot of the pane and the one button that answers it: the
+/// shape the sidebar notice and a pairing question held while the person is
+/// elsewhere share. Neither draws a dot or the warning colour; a band never
+/// does what its button offers on its own.
+fn foot_band(sentence: String, button: &'static str, on_press: Message, scale: FontScale) -> Element<'static, Message> {
     let vertical = scale.apply(NOTICE_BAND_PADDING);
     // The floor, as `SettingRow` makes one: a strut the least height less
     // the padding, which a taller sentence outgrows. One pixel wide: a
@@ -294,10 +302,10 @@ fn notice_band(scale: FontScale) -> Element<'static, Message> {
     // where the sentence starts.
     let sentence = row![
         strut,
-        scaled_text(SIDEBAR_NOT_SAVED, density::ROW_TEXT_BASE, scale).color(text()).width(Length::Fill),
+        scaled_text(sentence, density::ROW_TEXT_BASE, scale).color(text()).width(Length::Fill),
     ]
     .align_y(iced::Alignment::Center);
-    let content = row![sentence.width(Length::Fill), secondary_button("Dismiss").on_press(Message::DismissSidebarNotice)]
+    let content = row![sentence.width(Length::Fill), secondary_button(button).on_press(on_press)]
     .spacing(spacing::MS)
     .align_y(iced::Alignment::Center);
     let held = container(content)
@@ -1026,8 +1034,44 @@ struct App {
     stub_dialog: dialog::stub::StubDialog,
 }
 
+/// What each module that does something only while its page is open is told
+/// about where the person is. The one place that decides it: `sync_viewing`
+/// sends it whenever the place changes, and `App::new_at` sends it for the
+/// place the app opens on — two copies of this drifted once, and a window
+/// opened straight onto Bluetooth never looked for devices.
+struct ViewingMessages {
+    power: modules::power::Message,
+    network: modules::network::Message,
+    /// The Bluetooth page itself: looking for devices is for the list, and
+    /// stops the moment it is left.
+    bluetooth: modules::bluetooth::Message,
+    /// Either Bluetooth page: the pairing dialog is drawn over both, and a
+    /// question already drawn is refused when neither is on screen.
+    bluetooth_pages: modules::bluetooth::Message,
+}
+
+fn viewing_messages(place: Place) -> ViewingMessages {
+    ViewingMessages {
+        power: modules::power::Message::Viewing(place == Place::Page(Page::BatteryAndPower)),
+        // Network is the page itself, not what it opens: leaving for its
+        // network's page or Saved networks drops what was typed toward a
+        // password.
+        network: modules::network::Message::Viewing(place == Place::Page(Page::Network)),
+        bluetooth: modules::bluetooth::Message::Viewing(place == Place::Page(Page::Bluetooth)),
+        bluetooth_pages: modules::bluetooth::Message::Shown(matches!(
+            place,
+            Place::Page(Page::Bluetooth | Page::BluetoothDevice)
+        )),
+    }
+}
+
 impl App {
     fn new() -> (Self, Task<Message>) {
+        Self::new_at(INITIAL_PLACE.get().copied().unwrap_or(Place::Home))
+    }
+
+    /// The app opened on `place`: `--screen`, or Home.
+    fn new_at(place: Place) -> (Self, Task<Message>) {
         // Settings draws at the generous sizes. Chosen here, the first
         // thing `new` does, rather than only in `main`, so a test or the
         // offscreen render that builds an `App` gets the same density a
@@ -1039,9 +1083,9 @@ impl App {
         let (window_rules, window_rules_task) = WindowRulesModule::new();
         let (shortcuts, shortcuts_task) = ShortcutsModule::new();
         let (input, input_task) = InputModule::new();
-        let (network, network_task) =
+        let (mut network, network_task) =
             NetworkModule::new(std::sync::Arc::new(LazyNetworkManagerBackend::new()));
-        let (bluetooth, bluetooth_task) =
+        let (mut bluetooth, bluetooth_task) =
             BluetoothModule::new(std::sync::Arc::new(LazyBlueZBackend::new()));
         let (mut power, power_task) = PowerModule::new(
             // Keep awake is held by a process of its own, so closing this
@@ -1057,11 +1101,17 @@ impl App {
         // Home, unless `--screen` named somewhere: a first launch no longer
         // moves the window to Set up — Home's first row says so while
         // steps are left.
-        let place = INITIAL_PLACE.get().copied().unwrap_or(Place::Home);
         let screen = App::screen_of(place);
-        // Opened on Battery and power (`--screen power`): its first answer
-        // asks for health and history, nothing has been answered yet.
-        let _ = power.update(modules::power::Message::Viewing(place == Place::Page(Page::BatteryAndPower)));
+        // Opened on a page that does something while it is open
+        // (`--screen power|network|bluetooth`): told exactly what `sync_viewing`
+        // tells them, from the one function that says it, and their tasks run.
+        let viewing = viewing_messages(place);
+        let viewing_tasks = Task::batch([
+            power.update(viewing.power).map(Message::Power),
+            network.update(viewing.network).map(Message::Network),
+            bluetooth.update(viewing.bluetooth).map(Message::Bluetooth),
+            bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
+        ]);
         let (mut appearance, appearance_task) = AppearanceModule::new();
         let (mut desktop, desktop_task) = DesktopModule::new();
         // The same as `open_tabs`, before there is an `App` to call it on.
@@ -1120,6 +1170,7 @@ impl App {
                 input_task.map(Message::Input),
                 network_task.map(Message::Network),
                 bluetooth_task.map(Message::Bluetooth),
+                viewing_tasks,
                 power_task.map(Message::Power),
                 tray_task.map(Message::Tray),
                 app_keys_task.map(Message::AppKeys),
@@ -1440,7 +1491,10 @@ impl App {
                     // the process end: a discovery left running drains the
                     // battery of both ends.
                     let stop = self.bluetooth.update(modules::bluetooth::Message::Viewing(false)).map(Message::Bluetooth);
-                    return stop.chain(iced::exit());
+                    // And a question left open is refused, so the device is
+                    // not left waiting on a window that is gone.
+                    let refuse = self.bluetooth.update(modules::bluetooth::Message::Shown(false)).map(Message::Bluetooth);
+                    return Task::batch([stop, refuse]).chain(iced::exit());
                 }
                 Task::none()
             }
@@ -1739,18 +1793,12 @@ impl App {
     /// of history are read only while Battery and power is, and at once when
     /// it opens. Called wherever the place changes.
     fn sync_viewing(&mut self) -> Task<Message> {
-        let power = self.place == Place::Page(Page::BatteryAndPower);
-        // Network is the page itself, not what it opens: leaving for its
-        // network's page or Saved networks drops what was typed toward a
-        // password.
-        let network = self.place == Place::Page(Page::Network);
-        // Bluetooth is the page itself too, and not a device's page: looking
-        // for devices is for the list, and stops the moment it is left.
-        let bluetooth = self.place == Place::Page(Page::Bluetooth);
+        let viewing = viewing_messages(self.place);
         Task::batch([
-            self.power.update(modules::power::Message::Viewing(power)).map(Message::Power),
-            self.network.update(modules::network::Message::Viewing(network)).map(Message::Network),
-            self.bluetooth.update(modules::bluetooth::Message::Viewing(bluetooth)).map(Message::Bluetooth),
+            self.power.update(viewing.power).map(Message::Power),
+            self.network.update(viewing.network).map(Message::Network),
+            self.bluetooth.update(viewing.bluetooth).map(Message::Bluetooth),
+            self.bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
         ])
     }
 
@@ -1940,9 +1988,15 @@ impl App {
         if self.stub_dialog.open && self.stub_dialog.page == Some(page) {
             return true;
         }
-        // Only Network opens a dialog. Leaving it drops what was typed
-        // (`Viewing(false)`), so a dialog never survives onto a sub-page.
-        page == Page::Network && self.network.dialog_open()
+        // Network and Bluetooth open dialogs. Leaving Network drops what was
+        // typed (`Viewing(false)`), so its dialog never survives onto a
+        // sub-page; Bluetooth's is drawn over its list and a device's page
+        // alike, and refused the moment neither is on screen (`Shown`).
+        match page {
+            Page::Network => self.network.dialog_open(),
+            Page::Bluetooth | Page::BluetoothDevice => self.bluetooth.dialog_open(),
+            _ => false,
+        }
     }
 
     /// The open dialog, drawn for this window, with what its keys send.
@@ -1961,9 +2015,10 @@ impl App {
                 .network
                 .dialog(scale, self.prefs.show_config_names)
                 .map(|open| open.into_shell(pane, scale, Message::Network)),
-            // Bluetooth's questions are still the card under its list; they
-            // become a dialog in the pairing pass.
-            Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => None,
+            Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => self
+                .bluetooth
+                .dialog(scale, self.prefs.show_config_names)
+                .map(|open| open.into_shell(pane, scale, Message::Bluetooth)),
             Body::Old(screen) => match screen.host() {
                 Host::Displays
                 | Host::WindowRules
@@ -2116,6 +2171,13 @@ impl App {
         // Apply bar when there is one: two bands, neither hiding the other.
         if self.sidebar_notice == Notice::Shown {
             page = page.push(notice_band(scale));
+        }
+        // A device asking to pair or connect while no Bluetooth page is open
+        // (`conn-request-elsewhere`): said here, wherever the person is, with
+        // one button that goes to where it is answered. One band, whatever
+        // replaces what.
+        if let Some(sentence) = self.bluetooth.held_question() {
+            page = page.push(foot_band(sentence, "Show", Message::Bluetooth(modules::bluetooth::Message::ShowPairing), scale));
         }
         if let Some(p) = pending {
             page = page.push(inset_bar(pending_bar(p.summary, p.preview, p.discard, p.apply, scale), scale));
@@ -4459,6 +4521,248 @@ mod search_tests {
         });
     }
 
+    use crate::modules::bluetooth::{BluetoothFixture as BtFixture, Message as BtMsg};
+    use hyprforge_bluetooth::Address;
+
+    /// BlueZ asks to compare a code on Pixel 9, which this page is pairing.
+    fn asks(app: &mut App) {
+        use hyprforge_bluetooth::{Passkey, PairingPrompt};
+        let pixel = Address::new("00:00:00:00:00:03");
+        let _ = app.bluetooth.update(BtMsg::PairPressed(pixel.clone()));
+        let _ = app.bluetooth.update(BtMsg::PairingPrompted(PairingPrompt::Confirm {
+            device: pixel,
+            name: "Pixel 9".into(),
+            passkey: Passkey::new(482913),
+        }));
+        // Read, as a person has by the time they press anything.
+        app.bluetooth.let_the_grace_pass();
+    }
+
+    /// A question BlueZ asks while some other page is open waits for the
+    /// Bluetooth page (`conn-request-elsewhere`): it is drawn over both of the
+    /// pages that are Bluetooth's and over nothing else.
+    #[test]
+    fn a_held_question_is_drawn_over_the_bluetooth_pages_and_no_other_page() {
+        app_in(|app| {
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            app.place = Place::Page(Page::Network);
+            let _ = app.update(Message::Go(Place::Page(Page::Network)));
+            asks(app);
+            for place in [Place::Home, Place::Page(Page::Network), Place::Page(Page::KeyboardAndMouse), Place::Page(Page::Bluetooth)] {
+                app.place = place;
+                let _ = app.update(Message::Go(place));
+                assert_eq!(app.dialog_open(), place == Place::Page(Page::Bluetooth), "{place:?}");
+                assert_eq!(app.open_dialog().is_some(), place == Place::Page(Page::Bluetooth), "{place:?}");
+            }
+            // And over a device's page: it is the same Bluetooth.
+            app.place = Place::Page(Page::Bluetooth);
+            let _ = app.update(Message::Bluetooth(BtMsg::OpenDevice(Address::new("00:00:00:00:00:02"))));
+            assert_eq!(app.place, Place::Page(Page::Bluetooth), "a dialog open: nothing beneath it is pressed");
+        });
+    }
+
+    /// The pairing dialog is the shell's: Escape and the dim refuse it, Enter
+    /// does its verb only when it can be pressed — and the person is not left
+    /// with a question open on a page they have gone from.
+    #[test]
+    fn the_pairing_dialog_is_the_shells_dialog_and_its_keys_are_the_shells() {
+        use crate::modules::bluetooth::AnswerProbe;
+        let pixel = Address::new("00:00:00:00:00:03");
+        let open = |app: &mut App| {
+            app.main_window = Some(window::Id::unique());
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            app.place = Place::Page(Page::Bluetooth);
+            let _ = app.bluetooth.update(BtMsg::Shown(true));
+            asks(app);
+            assert!(app.dialog_open() && app.open_dialog().is_some());
+        };
+        let mut probe = AnswerProbe::new();
+        // Escape, whether or not a field took it: refused once, the row outlined.
+        for status in [iced::event::Status::Captured, iced::event::Status::Ignored] {
+            app_in(|app| {
+                open(app);
+                let message = window_event(escape(), status, window::Id::unique(), true).unwrap();
+                let task = app.update(message);
+                assert!(!app.dialog_open(), "{status:?}");
+                assert_ne!(task.units(), 0, "{status:?}: BlueZ is told");
+                assert_eq!(probe.sent(), [(pixel.clone(), false)], "{status:?}");
+                assert!(app.bluetooth.is_asked_outlined(&pixel), "{status:?}: the row it was about");
+            });
+        }
+        // The dim layer.
+        app_in(|app| {
+            open(app);
+            let mut window = window_of(app);
+            let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(1090.0, 10.0));
+            drop(window);
+            assert!(sent.iter().any(|m| matches!(m, Message::Bluetooth(BtMsg::PairingCancelled(..)))));
+            for message in sent {
+                let _ = app.update(message);
+            }
+            assert!(!app.dialog_open());
+            assert_eq!(probe.sent(), [(pixel.clone(), false)]);
+        });
+        // Enter is Pair: yes, and the dialog stays saying so, outlining nothing yet.
+        app_in(|app| {
+            open(app);
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert_eq!(probe.sent(), [(pixel.clone(), true)]);
+            assert!(app.dialog_open() && !app.bluetooth.is_asked_outlined(&pixel));
+            // A second Enter finds the verb spent.
+            let _ = app.update(Message::DialogKey(DialogKey::Confirm));
+            assert!(probe.sent().is_empty());
+            // The result lands: the dialog closes and the device is outlined.
+            let _ = app.update(Message::Bluetooth(BtMsg::Paired(pixel.clone(), Ok(()))));
+            assert!(!app.dialog_open() && app.bluetooth.is_asked_outlined(&pixel));
+        });
+        // Never the Apply bar.
+        app_in(|app| {
+            open(app);
+            assert!(app.pending().is_none() && !app.has_pending(Page::Bluetooth));
+        });
+    }
+
+    /// BlueZ asks to compare a code on Pixel 9, which nobody here is pairing.
+    fn held(app: &mut App) {
+        use hyprforge_bluetooth::{Passkey, PairingPrompt};
+        let _ = app.bluetooth.update(BtMsg::PairingPrompted(PairingPrompt::Confirm {
+            device: Address::new("00:00:00:00:00:03"),
+            name: "Pixel 9".into(),
+            passkey: Passkey::new(482913),
+        }));
+    }
+
+    /// The owner's answer to `conn-request-elsewhere`: a question that arrives
+    /// while the person is elsewhere is said at the foot of the window, wherever
+    /// they are, with a Show that goes to where it is answered. The band never
+    /// answers it, goes when the question does, and is one band.
+    #[test]
+    fn a_question_held_while_elsewhere_is_one_band_at_the_foot_whose_show_opens_it() {
+        let size = iced::Size::new(1100.0, 760.0);
+        let is_show = |m: &Message| matches!(m, Message::Bluetooth(BtMsg::ShowPairing));
+        let band = |app: &App| press_finds(app, size, foot(size, 0.0, 64.0), is_show);
+        app_in(|app| {
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            for place in [Place::Home, Place::Group(Group::Power), Place::Page(Page::Network)] {
+                app.place = place;
+                assert!(band(app).is_none(), "{place:?}: nothing asked yet");
+            }
+            held(app);
+            for place in [Place::Home, Place::Group(Group::Power), Place::Page(Page::Network)] {
+                app.place = place;
+                assert!(band(app).is_some(), "{place:?}: the band");
+            }
+            assert_eq!(app.bluetooth.held_question().as_deref(), Some("Pixel 9 wants to pair"));
+            // A question that replaces it is still one band, and says the new one.
+            let _ = app.bluetooth.update(BtMsg::PairingPrompted(hyprforge_bluetooth::PairingPrompt::Authorize {
+                device: Address::new("00:00:00:00:00:02"),
+                name: "WH-1000XM5".into(),
+            }));
+            assert_eq!(app.bluetooth.held_question().as_deref(), Some("WH-1000XM5 wants to connect"));
+            // Show goes to Bluetooth, and the dialog is open there.
+            app.place = Place::Home;
+            let at = band(app).expect("the band");
+            let mut window = window_sized(app, size);
+            let (_, sent) = drive(&mut window, &left_press(), at);
+            drop(window);
+            for message in sent {
+                let _ = app.update(message);
+            }
+            assert_eq!(app.place, Place::Page(Page::Bluetooth));
+            assert!(app.dialog_open() && app.open_dialog().is_some(), "the dialog is open there");
+            assert!(band(app).is_none(), "and the band is gone: the dialog is where it is answered");
+        });
+    }
+
+    #[test]
+    fn the_band_goes_when_the_question_is_refused_expired_or_never_shown() {
+        use crate::modules::bluetooth::AnswerProbe;
+        let size = iced::Size::new(1100.0, 760.0);
+        let is_show = |m: &Message| matches!(m, Message::Bluetooth(BtMsg::ShowPairing));
+        let band = |app: &App| press_finds(app, size, foot(size, 0.0, 64.0), is_show);
+        let _probe = AnswerProbe::new();
+        // Refused unseen: a device nobody here is pairing, not known to be paired.
+        app_in(|app| {
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            app.place = Place::Home;
+            let _ = app.bluetooth.update(BtMsg::PairingPrompted(hyprforge_bluetooth::PairingPrompt::Authorize {
+                device: Address::new("00:00:00:00:00:03"),
+                name: "Pixel 9".into(),
+            }));
+            assert!(band(app).is_none() && app.bluetooth.held_question().is_none());
+        });
+        // Expired: the agent refused it itself.
+        app_in(|app| {
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            app.place = Place::Home;
+            held(app);
+            assert!(band(app).is_some());
+            app.bluetooth.expire_held_for_test();
+            assert!(band(app).is_none());
+        });
+        // On a Bluetooth page it is the dialog, not a band.
+        app_in(|app| {
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            app.place = Place::Page(Page::Bluetooth);
+            let _ = app.bluetooth.update(BtMsg::Shown(true));
+            held(app);
+            assert!(band(app).is_none() && app.dialog_open());
+        });
+    }
+
+    /// A window opened straight onto a page is told what `sync_viewing` tells
+    /// the modules when the person arrives: the same function says both.
+    #[test]
+    fn opening_straight_onto_bluetooth_or_network_starts_what_arriving_there_starts() {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new_at(Place::Page(Page::Bluetooth));
+            assert!(app.bluetooth.is_viewing(), "the Bluetooth page is on screen from the first");
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            assert_eq!(app.bluetooth.discovery_state(), "starting", "a poll that says On starts looking");
+            let (mut app, _) = App::new_at(Place::Page(Page::Network));
+            app.network.render_fixture_state(crate::modules::network::NetworkFixture::Connected);
+            assert!(app.network.scan_was_asked(), "the scan on opening is asked");
+            let (mut app, _) = App::new_at(Place::Home);
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            assert_eq!(app.bluetooth.discovery_state(), "off", "and from Home nothing starts");
+            assert!(!app.network.scan_was_asked());
+        });
+    }
+
+    /// Every way off the page that is not Escape: an external request for
+    /// another page, and the window closing. Each refuses the question, once.
+    #[test]
+    fn leaving_the_bluetooth_pages_or_closing_the_window_refuses_the_question_once() {
+        use crate::modules::bluetooth::AnswerProbe;
+        let pixel = Address::new("00:00:00:00:00:03");
+        let mut probe = AnswerProbe::new();
+        let open = |app: &mut App| {
+            app.bluetooth.render_fixture_state(BtFixture::Connected);
+            app.place = Place::Page(Page::Bluetooth);
+            let _ = app.bluetooth.update(BtMsg::Shown(true));
+            asks(app);
+            assert!(app.dialog_open());
+        };
+        app_in(|app| {
+            open(app);
+            let _ = app.update(Message::ExternalRequest(ipc::Signal::ShowScreen("power".into())));
+            assert!(!app.dialog_open() && app.place != Place::Page(Page::Bluetooth));
+            assert_eq!(probe.sent(), [(pixel.clone(), false)]);
+            // Coming back does not resurrect it.
+            let _ = app.update(Message::Go(Place::Page(Page::Bluetooth)));
+            assert!(!app.dialog_open());
+        });
+        app_in(|app| {
+            open(app);
+            let id = window::Id::unique();
+            app.main_window = Some(id);
+            let task = app.update(Message::WindowClosed(id));
+            assert_ne!(task.units(), 0);
+            assert_eq!(probe.sent(), [(pixel.clone(), false)], "refused before the process ends");
+        });
+    }
+
+
     /// iced recomputes its subscriptions only after `update`, so a key that
     /// arrives in the same batch as the press that opened a dialog still goes
     /// to the listeners from before it. Swapping them is not the only guard:
@@ -5172,7 +5476,7 @@ mod render {
     //! empty here ("Not available on this desktop") and never in the app.
 
     use super::*;
-    use crate::modules::bluetooth::BluetoothFixture;
+    use crate::modules::bluetooth::{BluetoothFixture, PairingFixture};
     use crate::modules::network::NetworkFixture;
     use iced::{Color, Rectangle};
     use iced_runtime::core::renderer::Style;
@@ -5480,6 +5784,44 @@ mod render {
                 app.bluetooth.render_fixture_open(state);
                 draw(&app, &shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
                 draw(&app, &shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
+                app.bluetooth.render_fixture_leave();
+            }
+            // Pairing, in the dialog over the page: a code to compare, a code
+            // to type on the device, a device that asks on its own, Pair
+            // pressed, and a pairing that failed; and at the width where the
+            // card fills the pane. The code is invented.
+            {
+                for (name, which) in [
+                    ("pairing", PairingFixture::Confirm),
+                    ("typing-code", PairingFixture::Display),
+                    ("wants-to-connect", PairingFixture::Wants),
+                    ("pairing-in-progress", PairingFixture::Pairing),
+                    ("pairing-failed", PairingFixture::Failed),
+                ] {
+                    app.place = Place::Page(Page::Bluetooth);
+                    app.bluetooth.render_fixture_pairing(which);
+                    assert!(app.dialog_open(), "{name}: the dialog is open");
+                    draw(&app, &shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
+                    app.bluetooth.render_fixture_leave();
+                }
+                // Asked while the person is on Home: the band at the foot, and
+                // the same question with a hostile name, cleaned.
+                for (name, place, which) in [
+                    ("held-band", Place::Home, PairingFixture::Held),
+                    ("spoofed-name", Place::Page(Page::Bluetooth), PairingFixture::Spoofed),
+                ] {
+                    app.place = place;
+                    app.bluetooth.render_fixture_pairing(which);
+                    draw(&app, &shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
+                    app.bluetooth.render_fixture_leave();
+                }
+                app.place = Place::Page(Page::Bluetooth);
+                app.bluetooth.render_fixture_pairing(PairingFixture::Confirm);
+                app.window_width = 600.0;
+                draw(&app, &shots, "page-bluetooth-pairing-narrow", 600.0, 760.0, 1.0);
+                app.window_width = 1000.0;
                 app.bluetooth.render_fixture_leave();
             }
             // The device's page where its read did not answer, and where

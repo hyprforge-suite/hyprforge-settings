@@ -706,7 +706,6 @@ enum Screen {
     Monitors,
     Input,
     DefaultApps,
-    Bluetooth,
     WindowsWorkspaces,
     Shortcuts,
     Animations,
@@ -730,11 +729,10 @@ impl Screen {
     /// Every screen, for tests that walk them. Kept honest by an
     /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
     #[cfg(test)]
-    const ALL: [Screen; 21] = [
+    const ALL: [Screen; 20] = [
         Screen::Monitors,
         Screen::Input,
         Screen::DefaultApps,
-        Screen::Bluetooth,
         Screen::WindowsWorkspaces,
         Screen::Shortcuts,
         Screen::Animations,
@@ -760,7 +758,6 @@ impl Screen {
             Screen::Monitors => Host::Displays,
             Screen::Input => Host::Input,
             Screen::DefaultApps => Host::DefaultApps,
-            Screen::Bluetooth => Host::Bluetooth,
             Screen::Shortcuts => Host::Shortcuts,
             Screen::WindowRules => Host::WindowRules,
             Screen::Startup | Screen::Environment | Screen::Gestures | Screen::Permissions => Host::Session,
@@ -855,6 +852,10 @@ enum Composed {
     /// The network in use: its addresses, Disconnect, Forget.
     NetworkDetails,
     SavedNetworks,
+    /// The Bluetooth switch, the devices paired here and those nearby.
+    Bluetooth,
+    /// A paired device: Disconnect or Connect, trust, Forget.
+    BluetoothDevice,
 }
 
 impl Body {
@@ -872,6 +873,7 @@ impl Body {
             Body::Old(screen) => screen.host(),
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => Host::Power,
             Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => Host::Network,
+            Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => Host::Bluetooth,
         }
     }
 }
@@ -883,7 +885,8 @@ fn body(page: Page) -> Body {
         Page::Network => Body::Composed(Composed::Network),
         Page::NetworkDetails => Body::Composed(Composed::NetworkDetails),
         Page::SavedNetworks => Body::Composed(Composed::SavedNetworks),
-        Page::Bluetooth => Body::Old(Screen::Bluetooth),
+        Page::Bluetooth => Body::Composed(Composed::Bluetooth),
+        Page::BluetoothDevice => Body::Composed(Composed::BluetoothDevice),
         Page::Sharing => Body::Old(Screen::Sharing),
         Page::Displays => Body::Old(Screen::Monitors),
         Page::NightLight => Body::Old(Screen::NightLight),
@@ -1392,7 +1395,16 @@ impl App {
                 let left = self.leave_vanished_subject();
                 Task::batch([task, opened, left])
             }
-            Message::Bluetooth(msg) => self.bluetooth.update(msg).map(Message::Bluetooth),
+            Message::Bluetooth(msg) => {
+                let opens = modules::bluetooth::opens(&msg);
+                let task = self.bluetooth.update(msg).map(Message::Bluetooth);
+                let opened = match opens {
+                    Some(page) => self.update(Message::Go(Place::Page(page))),
+                    None => Task::none(),
+                };
+                let left = self.leave_vanished_subject();
+                Task::batch([task, opened, left])
+            }
             Message::Power(msg) => self.power.update(msg).map(Message::Power),
             Message::Tray(msg) => self.tray.update(msg).map(Message::Tray),
             Message::AppKeys(msg) => self.app_keys.update(msg).map(Message::AppKeys),
@@ -1424,7 +1436,11 @@ impl App {
                     return Task::none();
                 }
                 if Some(id) == self.main_window {
-                    return iced::exit();
+                    // Looking for devices is stopped first, and only then does
+                    // the process end: a discovery left running drains the
+                    // battery of both ends.
+                    let stop = self.bluetooth.update(modules::bluetooth::Message::Viewing(false)).map(Message::Bluetooth);
+                    return stop.chain(iced::exit());
                 }
                 Task::none()
             }
@@ -1703,20 +1719,18 @@ impl App {
     }
 
     /// A page about one thing goes back to the page it was opened from when
-    /// the thing is gone — the network in use stopped being in use, or the
-    /// last saved network was forgotten. Only on an *answer*: a read that
-    /// failed leaves the page where it is.
+    /// the thing is gone — the network in use stopped being in use, the
+    /// last saved network was forgotten, or a device stopped being paired.
+    /// Only on an *answer*: a read that failed leaves the page where it is.
     fn leave_vanished_subject(&mut self) -> Task<Message> {
-        let gone = match self.place {
-            Place::Page(Page::NetworkDetails) => self.network.subject_gone(),
-            Place::Page(Page::SavedNetworks) => self.network.saved_gone(),
-            _ => false,
+        let back_to = match self.place {
+            Place::Page(Page::NetworkDetails) if self.network.subject_gone() => Page::Network,
+            Place::Page(Page::SavedNetworks) if self.network.saved_gone() => Page::Network,
+            Place::Page(Page::BluetoothDevice) if self.bluetooth.subject_gone() => Page::Bluetooth,
+            _ => return Task::none(),
         };
-        if !gone {
-            return Task::none();
-        }
-        self.place = Place::Page(Page::Network);
-        // Back on Network: it is the page on screen again, and says so.
+        self.place = Place::Page(back_to);
+        // Back on the parent: it is the page on screen again, and says so.
         self.sync_viewing()
     }
 
@@ -1730,9 +1744,13 @@ impl App {
         // network's page or Saved networks drops what was typed toward a
         // password.
         let network = self.place == Place::Page(Page::Network);
+        // Bluetooth is the page itself too, and not a device's page: looking
+        // for devices is for the list, and stops the moment it is left.
+        let bluetooth = self.place == Place::Page(Page::Bluetooth);
         Task::batch([
             self.power.update(modules::power::Message::Viewing(power)).map(Message::Power),
             self.network.update(modules::network::Message::Viewing(network)).map(Message::Network),
+            self.bluetooth.update(modules::bluetooth::Message::Viewing(bluetooth)).map(Message::Bluetooth),
         ])
     }
 
@@ -1795,6 +1813,13 @@ impl App {
                 .into_iter()
                 .map(|e| e.map(Message::Network))
                 .map(tag(Page::Network)),
+        );
+        all.extend(
+            self.bluetooth
+                .search_entries()
+                .into_iter()
+                .map(|e| e.map(Message::Bluetooth))
+                .map(tag(Page::Bluetooth)),
         );
         all.extend(
             self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Page::Advanced)),
@@ -1936,6 +1961,9 @@ impl App {
                 .network
                 .dialog(scale, self.prefs.show_config_names)
                 .map(|open| open.into_shell(pane, scale, Message::Network)),
+            // Bluetooth's questions are still the card under its list; they
+            // become a dialog in the pairing pass.
+            Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => None,
             Body::Old(screen) => match screen.host() {
                 Host::Displays
                 | Host::WindowRules
@@ -2006,6 +2034,10 @@ impl App {
             // A page about one network is called by it.
             Place::Page(Page::NetworkDetails) => {
                 self.network.connected_name().unwrap_or_else(|| Page::NetworkDetails.title().to_string())
+            }
+            // A page about one device is called by it.
+            Place::Page(Page::BluetoothDevice) => {
+                self.bluetooth.subject_name().unwrap_or_else(|| Page::BluetoothDevice.title().to_string())
             }
             place => place.title().to_string(),
         }
@@ -2173,6 +2205,9 @@ impl App {
             Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => {
                 return self.network.pending().is_some();
             }
+            Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => {
+                return self.bluetooth.pending().is_some();
+            }
         };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
@@ -2209,6 +2244,8 @@ impl App {
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => return false,
             // NetworkManager is asked, not read from a file.
             Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => return false,
+            // BlueZ is asked, not read from a file.
+            Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => return false,
         };
         if let Some(tab) = screen.desktop_tab() {
             return self.desktop.unreadable_in(tab);
@@ -2342,6 +2379,15 @@ impl App {
             }
             Body::Composed(Composed::SavedNetworks) => {
                 return self.network.saved_page(scale, self.prefs.show_config_names).map(Message::Network);
+            }
+            Body::Composed(Composed::Bluetooth) => {
+                return self
+                    .bluetooth
+                    .bluetooth_page(scale, self.prefs.show_config_names, std::time::Instant::now())
+                    .map(Message::Bluetooth);
+            }
+            Body::Composed(Composed::BluetoothDevice) => {
+                return self.bluetooth.device_page(scale, self.prefs.show_config_names).map(Message::Bluetooth);
             }
             Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
         };
@@ -2858,7 +2904,7 @@ mod cli_tests {
             // `ALL` and to this match before the suite builds.
             match screen {
                 Screen::Monitors | Screen::Input | Screen::DefaultApps
-                | Screen::Bluetooth | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
+                | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
                 | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
                 | Screen::Gestures | Screen::Permissions | Screen::System | Screen::Appearance
                 | Screen::Wallpaper | Screen::NightLight | Screen::Sharing | Screen::Tray
@@ -2867,7 +2913,7 @@ mod cli_tests {
             let times = drawn.iter().filter(|d| **d == screen).count();
             assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
         }
-        assert_eq!(Screen::ALL.len(), 21);
+        assert_eq!(Screen::ALL.len(), 20);
     }
 
     /// Every old screen can be reached from the sidebar in two clicks: a
@@ -4892,6 +4938,198 @@ mod network_page_tests {
 }
 
 #[cfg(test)]
+mod bluetooth_page_tests {
+    use super::*;
+    use crate::modules::bluetooth::{BluetoothFixture, Message as BluetoothMessage};
+    use hyprforge_bluetooth::Address;
+
+    fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            f(&mut app)
+        })
+    }
+
+    /// Something harmless to say to the Bluetooth module, for the shell to look
+    /// at the answer after.
+    fn nudge() -> Message {
+        Message::Bluetooth(BluetoothMessage::OutlineEnded(std::time::Instant::now()))
+    }
+
+    fn wh() -> Address {
+        Address::new("00:00:00:00:00:02")
+    }
+
+    #[test]
+    fn a_devices_page_is_titled_with_its_name_and_its_crumbs_end_at_bluetooth() {
+        app_in(|app| {
+            let place = Place::Page(Page::BluetoothDevice);
+            assert_eq!(app.place_title_of(place), "Bluetooth device", "before anything is known");
+            app.bluetooth.render_fixture_device();
+            assert_eq!(app.place_title_of(place), "WH-1000XM5");
+            assert_eq!(place.crumbs(), vec![Place::Group(Group::Connections), Place::Page(Page::Bluetooth)]);
+            // Pressing a paired device's row opens its page, and the page above it is Bluetooth.
+            app.bluetooth.render_fixture_state(BluetoothFixture::Connected);
+            app.place = Place::Page(Page::Bluetooth);
+            let _ = app.update(Message::Bluetooth(BluetoothMessage::OpenDevice(wh())));
+            assert_eq!(app.place, place);
+            assert_eq!(place.up(), Some(Place::Page(Page::Bluetooth)));
+        });
+    }
+
+    #[test]
+    fn a_devices_own_page_is_never_a_search_result_a_foot_link_or_a_screen_name() {
+        app_in(|app| {
+            app.bluetooth.render_fixture_device();
+            for query in ["bluetooth device", "WH-1000XM5", "device"] {
+                app.search_query = query.into();
+                assert!(!app.results().pages.contains(&Page::BluetoothDevice), "{query:?} finds the page about one device");
+            }
+            assert!(app.foot_links(Page::Bluetooth).is_empty(), "no link at the foot of Bluetooth");
+            assert!(place_from_cli("bluetooth-device").is_none() && place_from_cli("Bluetooth device").is_none());
+        });
+    }
+
+    #[test]
+    fn a_device_that_stops_being_paired_takes_its_page_back_to_bluetooth() {
+        app_in(|app| {
+            app.bluetooth.render_fixture_device();
+            app.place = Place::Page(Page::BluetoothDevice);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::BluetoothDevice), "still paired: it stays");
+            // Forgotten here: the page has nothing left to be about.
+            let _ = app.bluetooth.update(BluetoothMessage::ForgetPressed(wh()));
+            let _ = app.bluetooth.update(BluetoothMessage::Forgotten(wh(), Ok(())));
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::Bluetooth), "forgetting goes back");
+        });
+    }
+
+    #[test]
+    fn a_failed_read_never_sends_the_device_page_back() {
+        app_in(|app| {
+            app.bluetooth.render_fixture_device();
+            app.place = Place::Page(Page::BluetoothDevice);
+            app.bluetooth.render_fixture_state(BluetoothFixture::NotAnswering);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::BluetoothDevice));
+            app.bluetooth.render_fixture_state(BluetoothFixture::NotRunning);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::BluetoothDevice), "nor is the service going away");
+        });
+    }
+
+    #[test]
+    fn a_dongle_pulled_while_a_devices_page_is_open_takes_the_page_back_to_bluetooth() {
+        app_in(|app| {
+            app.bluetooth.render_fixture_device();
+            app.place = Place::Page(Page::BluetoothDevice);
+            app.bluetooth.render_fixture_state(BluetoothFixture::NoAdapter);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::Bluetooth), "not two empty lists under a device's name");
+        });
+    }
+
+    #[test]
+    fn the_bluetooth_switch_is_found_by_search_and_outlined_when_opened() {
+        app_in(|app| {
+            app.bluetooth.render_fixture_state(BluetoothFixture::Connected);
+            app.search_query = "bluetooth".into();
+            let results = app.results();
+            let (page, entry) = results
+                .settings
+                .iter()
+                .find(|(_, e)| e.label == "Bluetooth")
+                .cloned()
+                .expect("the switch is a result");
+            assert_eq!(page, Page::Bluetooth);
+            assert!(!app.bluetooth.is_bluetooth_outlined());
+            let _ = app.update(Message::Reveal(page, entry.reveal));
+            assert_eq!(app.place, Place::Page(Page::Bluetooth));
+            assert!(app.bluetooth.is_bluetooth_outlined());
+        });
+    }
+
+    #[test]
+    fn bluetooth_never_raises_the_apply_bar_or_a_waiting_dot() {
+        app_in(|app| {
+            app.bluetooth.render_fixture_state(BluetoothFixture::Connected);
+            for page in [Page::Bluetooth, Page::BluetoothDevice] {
+                assert!(!app.has_pending(page), "{page:?}");
+                assert!(!app.page_unreadable(page), "{page:?}");
+                app.place = Place::Page(page);
+                assert!(app.pending().is_none(), "{page:?}");
+            }
+        });
+    }
+
+    /// The bar every way out of the page has to clear: opening it with the
+    /// adapter on starts looking, and each of these stops what it started. The
+    /// tasks are never run (this is the real app); the module's own state says
+    /// whether a stop was asked for.
+    fn looking(app: &mut App) {
+        app.bluetooth.render_fixture_state(BluetoothFixture::Connected);
+        let _ = app.update(Message::Go(Place::Page(Page::Bluetooth)));
+        assert_eq!(app.bluetooth.discovery_state(), "starting", "opening the page starts it");
+        let _ = app.bluetooth.update(BluetoothMessage::DiscoverySet(true, Ok(())));
+        assert_eq!(app.bluetooth.discovery_state(), "on");
+    }
+
+    #[test]
+    fn every_way_of_leaving_the_bluetooth_page_stops_looking() {
+        type Way = (&'static str, fn(&mut App));
+        let ways: [Way; 6] = [
+            ("Go to Home", |app| {
+                let _ = app.update(Message::Go(Place::Home));
+            }),
+            ("Back", |app| {
+                let _ = app.update(Message::Back);
+            }),
+            ("an external request", |app| {
+                let _ = app.update(Message::ExternalRequest(ipc::Signal::ShowScreen("power".into())));
+            }),
+            ("a search result on another page", |app| {
+                let _ = app.update(Message::Reveal(Page::BatteryAndPower, vec![Message::Noop]));
+            }),
+            ("a device's own page", |app| {
+                let _ = app.update(Message::Bluetooth(BluetoothMessage::OpenDevice(Address::new("00:00:00:00:00:02"))));
+            }),
+            ("closing the window", |app| {
+                let id = window::Id::unique();
+                app.main_window = Some(id);
+                let _ = app.update(Message::WindowClosed(id));
+            }),
+        ];
+        for (name, leave) in ways {
+            app_in(|app| {
+                looking(app);
+                leave(app);
+                assert!(!app.bluetooth.is_viewing(), "{name}: the page is not on screen");
+                assert_eq!(app.bluetooth.discovery_state(), "stopping", "{name}: a stop was asked for");
+            });
+        }
+    }
+
+    #[test]
+    fn looking_starts_only_from_the_bluetooth_page_being_open() {
+        app_in(|app| {
+            app.bluetooth.render_fixture_state(BluetoothFixture::Connected);
+            // Not from Home, a group's page, the device's page, a refresh or a search.
+            for place in [Place::Home, Place::Group(Group::Connections), Place::Page(Page::BluetoothDevice), Place::Page(Page::Network)] {
+                let _ = app.update(Message::Go(place));
+                assert_eq!(app.bluetooth.discovery_state(), "off", "{place:?}");
+            }
+            let _ = app.update(Message::RefreshActive);
+            let _ = app.update(Message::Bluetooth(BluetoothMessage::Refresh));
+            assert_eq!(app.bluetooth.discovery_state(), "off");
+            // And once from the page, not again for being told again.
+            let _ = app.update(Message::Go(Place::Page(Page::Bluetooth)));
+            assert_eq!(app.bluetooth.discovery_state(), "starting");
+        });
+    }
+}
+
+#[cfg(test)]
 mod revert_tests {
     use super::*;
 
@@ -4934,6 +5172,7 @@ mod render {
     //! empty here ("Not available on this desktop") and never in the app.
 
     use super::*;
+    use crate::modules::bluetooth::BluetoothFixture;
     use crate::modules::network::NetworkFixture;
     use iced::{Color, Rectangle};
     use iced_runtime::core::renderer::Style;
@@ -5121,6 +5360,9 @@ mod render {
                         Place::Page(Page::NetworkDetails) => app.network.render_fixture_state(NetworkFixture::Details),
                         Place::Page(Page::SavedNetworks) => app.network.render_fixture_state(NetworkFixture::Saved),
                         Place::Page(Page::Network) => app.network.render_fixture(),
+                        // The device's page is WH-1000XM5's.
+                        Place::Page(Page::BluetoothDevice) => app.bluetooth.render_fixture_device(),
+                        Place::Page(Page::Bluetooth) => app.bluetooth.render_fixture_open(BluetoothFixture::Connected),
                         _ => {}
                     }
                     let name = format!("{}{}", slug(place), if collapsed { "-collapsed" } else { "" });
@@ -5221,6 +5463,52 @@ mod render {
                 }
             }
             app.network.render_fixture();
+            // The Bluetooth page in the other states its pictures cover: off,
+            // a switch on the computer turning it off, BlueZ not running, no
+            // adapter, the reads not answering (names stay, claims go), and
+            // more devices than a list shows at first.
+            app.bluetooth.render_fixture_leave();
+            for (name, state) in [
+                ("off", BluetoothFixture::Off),
+                ("hard-off", BluetoothFixture::HardOff),
+                ("not-running", BluetoothFixture::NotRunning),
+                ("no-adapter", BluetoothFixture::NoAdapter),
+                ("not-answering", BluetoothFixture::NotAnswering),
+                ("many", BluetoothFixture::Many),
+            ] {
+                app.place = Place::Page(Page::Bluetooth);
+                app.bluetooth.render_fixture_open(state);
+                draw(&app, &shots, &format!("page-bluetooth-{name}"), 1280.0, 800.0, 1.6);
+                draw(&app, &shots, &format!("page-bluetooth-{name}-mock"), 1100.0, 760.0, 1.0);
+                app.bluetooth.render_fixture_leave();
+            }
+            // The device's page where its read did not answer, and where
+            // BlueZ is not running: never blank, never a claim.
+            for (name, then) in [
+                ("page-bluetooth-device-read-failed", BluetoothFixture::NotAnswering),
+                ("page-bluetooth-device-not-running", BluetoothFixture::NotRunning),
+            ] {
+                app.bluetooth.render_fixture_device();
+                app.bluetooth.render_fixture_state(then);
+                app.place = Place::Page(Page::BluetoothDevice);
+                draw(&app, &shots, name, 1280.0, 800.0, 1.6);
+                draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+            }
+            // The device's page with the adapter off (no Connect to press), and
+            // after the adapter went: the shell takes the page back, to the
+            // Bluetooth page saying there is none, and never leaves it blank.
+            app.bluetooth.render_fixture_device();
+            app.bluetooth.render_fixture_state(BluetoothFixture::Off);
+            app.place = Place::Page(Page::BluetoothDevice);
+            draw(&app, &shots, "page-bluetooth-device-adapter-off", 1280.0, 800.0, 1.6);
+            draw(&app, &shots, "page-bluetooth-device-adapter-off-mock", 1100.0, 760.0, 1.0);
+            app.bluetooth.render_fixture_device();
+            app.bluetooth.render_fixture_state(BluetoothFixture::NoAdapter);
+            let _ = app.update(Message::Bluetooth(modules::bluetooth::Message::OutlineEnded(std::time::Instant::now())));
+            assert_eq!(app.place, Place::Page(Page::Bluetooth));
+            draw(&app, &shots, "page-bluetooth-device-after-no-adapter", 1280.0, 800.0, 1.6);
+            draw(&app, &shots, "page-bluetooth-device-after-no-adapter-mock", 1100.0, 760.0, 1.0);
+            app.bluetooth.render_fixture();
             app.place = Place::Home;
 
             // Home with Keep awake held, a group's page and the sidebar

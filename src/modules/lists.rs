@@ -4,8 +4,8 @@
 
 use hyprforge_ui::density;
 use hyprforge_ui::theme::{self, FontScale};
-use hyprforge_ui::widgets::scaled_text;
-use iced::widget::container;
+use hyprforge_ui::widgets::{hint_text, scaled_text, SettingRow};
+use iced::widget::{column, container};
 use iced::{Element, Length};
 
 /// A row that only says something, quietly: "Looking for networks…", "No
@@ -33,6 +33,25 @@ fn label_left(scale: FontScale) -> f32 {
         density::Density::Comfortable => density::row_gutter(scale) + scale.apply(4.0),
         density::Density::Compact => scale.apply(14.0),
     }
+}
+
+/// A dim line under a row's label, in the warning colour.
+pub(crate) fn warning_hint<'a, M: 'a>(text: &str, scale: FontScale) -> Element<'a, M> {
+    hint_text(text.to_string(), scale).color(theme::warning()).into()
+}
+
+/// A row's hint: whatever lines it has, one above the other.
+pub(crate) fn stacked<'a, M: 'a>(lines: Vec<Element<'a, M>>) -> Option<Element<'a, M>> {
+    match lines.len() {
+        0 => None,
+        1 => lines.into_iter().next(),
+        _ => Some(column(lines).spacing(2.0).into()),
+    }
+}
+
+/// A row that only says something: a label, nothing else.
+pub(crate) fn plain_row<'a, M: 'a>(label: &str, scale: FontScale) -> Element<'a, M> {
+    SettingRow::new(label.to_string(), scale).into()
 }
 
 /// How many of a run's `total` entries to draw: `first` of them until it is

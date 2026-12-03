@@ -870,6 +870,13 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
             // for the adapter to say it has finished.
             Message::Scanned(_, before, Ok(())) => {
                 self.scan_before = before;
+                // Without the baseline no stamp can show the scan finished, so
+                // there is nothing to wait for: "Looking…" goes at once, and
+                // nothing is claimed either way.
+                if before.is_none() {
+                    self.looking = false;
+                    return Task::none();
+                }
                 self.scan_check_task()
             }
             Message::ScanChecked(_, at, read) => {
@@ -3611,15 +3618,14 @@ mod tests {
     fn a_backend_that_cannot_say_when_a_scan_finished_never_yields_the_claim() {
         let (mut m, _backend) = viewing_with(vec![]);
         let started = m.scan_started.unwrap();
-        // The baseline could not be read (the default refusal, an older daemon).
-        let _ = m.update(Message::Scanned(m.visit, None, Ok(())));
+        // The baseline could not be read (the default refusal, an older daemon):
+        // nothing can show the scan finished, so there is nothing to wait for.
+        let task = m.update(Message::Scanned(m.visit, None, Ok(())));
+        assert!(!m.looking, "\"Looking…\" goes at once");
+        assert_eq!(task.units(), 0, "and nothing is read for twenty seconds to no end");
+        // A stamp that turns up anyway is compared with nothing and says nothing.
         let _ = m.update(Message::ScanChecked(m.visit, started, Ok(stamp(9_000))));
-        assert!(m.looking, "a stamp with nothing to compare it to says nothing");
-        // A failed re-read says nothing either.
-        let _ = m.update(Message::ScanChecked(m.visit, started, Err(timed_out())));
-        assert!(m.looking);
-        let _ = m.update(Message::ScanChecked(m.visit, started + SCAN_BOUND, Err(timed_out())));
-        assert!(!m.looking, "it goes at the bound");
+        assert!(!m.scan_advanced);
         let _ = m.update(Message::ScanPolled(m.visit, m.generation, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
         assert!(!says(network_page(&m, false), "No networks found"));
     }

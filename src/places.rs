@@ -113,6 +113,10 @@ pub enum Page {
     NetworkDetails,
     SavedNetworks,
     Bluetooth,
+    /// A paired device: Disconnect or Connect, whether it may connect without
+    /// asking, Forget. About one thing, so reached from that device's row only
+    /// ([`Page::has_subject`]).
+    BluetoothDevice,
     Sharing,
     Displays,
     NightLight,
@@ -151,6 +155,7 @@ impl Page {
         Page::NetworkDetails,
         Page::SavedNetworks,
         Page::Bluetooth,
+        Page::BluetoothDevice,
         Page::Sharing,
         Page::Displays,
         Page::NightLight,
@@ -182,6 +187,7 @@ impl Page {
             Page::NetworkDetails => "Network details",
             Page::SavedNetworks => "Saved networks",
             Page::Bluetooth => "Bluetooth",
+            Page::BluetoothDevice => "Bluetooth device",
             Page::Sharing => "Sharing",
             Page::Displays => "Displays",
             Page::NightLight => "Night light",
@@ -212,6 +218,7 @@ impl Page {
             Page::Network | Page::Bluetooth | Page::Sharing => Parent::Group(Group::Connections),
             Page::Displays | Page::KeyboardAndMouse => Parent::Group(Group::Devices),
             Page::NetworkDetails | Page::SavedNetworks => Parent::Page(Page::Network),
+            Page::BluetoothDevice => Parent::Page(Page::Bluetooth),
             Page::NightLight => Parent::Page(Page::Displays),
             Page::MoreSleepSettings => Parent::Page(Page::SleepAndHibernate),
             Page::TouchpadGestures => Parent::Page(Page::KeyboardAndMouse),
@@ -244,7 +251,7 @@ impl Page {
     /// from nowhere else: not a link at its parent's foot, not a search
     /// result, not a `--screen` name.
     pub fn has_subject(self) -> bool {
-        matches!(self, Page::NetworkDetails)
+        matches!(self, Page::NetworkDetails | Page::BluetoothDevice)
     }
 
     /// The sub-pages linked from the foot of this page, in order.
@@ -268,7 +275,9 @@ impl Page {
             // Never found: it has no name until a network is chosen.
             Page::NetworkDetails => &[],
             Page::SavedNetworks => &["saved networks", "saved-networks", "forget network", "known networks"],
-            Page::Bluetooth => &["bt"],
+            Page::Bluetooth => &["bt", "pair", "headphones", "keyboard", "devices"],
+            // Never found: it has no name until a device is chosen.
+            Page::BluetoothDevice => &[],
             Page::Sharing => &["screen-sharing", "screensharing", "screen sharing", "screencast"],
             Page::Displays => &["monitors", "monitor", "screens", "resolution", "scaling", "refresh rate"],
             Page::NightLight => &["nightlight", "night-light", "blue light", "warmer"],
@@ -308,7 +317,7 @@ impl Page {
     pub fn sign(self) -> Sign {
         match self {
             Page::Network | Page::NetworkDetails | Page::SavedNetworks => Sign::Page(PageMark::Network),
-            Page::Bluetooth => Sign::Page(PageMark::Bluetooth),
+            Page::Bluetooth | Page::BluetoothDevice => Sign::Page(PageMark::Bluetooth),
             Page::Sharing => Sign::Page(PageMark::ScreenSharing),
             Page::Displays => Sign::Page(PageMark::Display),
             Page::NightLight => Sign::Page(PageMark::NightLight),
@@ -498,8 +507,8 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_six_pages_and_each_is_listed_once() {
-        assert_eq!(Page::ALL.len(), 26);
+    fn there_are_twenty_seven_pages_and_each_is_listed_once() {
+        assert_eq!(Page::ALL.len(), 27);
         for (i, page) in Page::ALL.iter().enumerate() {
             assert!(!Page::ALL[i + 1..].contains(page), "{page:?} is listed twice");
         }
@@ -702,8 +711,8 @@ mod tests {
     /// no words of its own to be found by, and nothing to be named by.
     #[test]
     fn a_page_about_one_thing_has_no_words_and_no_screen_name() {
-        assert!(Page::NetworkDetails.has_subject());
-        assert!(Page::NetworkDetails.words().is_empty());
+        assert!(Page::NetworkDetails.has_subject() && Page::BluetoothDevice.has_subject());
+        assert!(Page::NetworkDetails.words().is_empty() && Page::BluetoothDevice.words().is_empty());
         assert!(!Page::SavedNetworks.has_subject(), "the list of them is an ordinary sub-page");
         for page in Page::ALL.iter().filter(|p| p.has_subject()) {
             assert!(place_from_cli(page.title()).is_none(), "{page:?} opens by its title");

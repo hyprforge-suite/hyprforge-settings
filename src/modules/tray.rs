@@ -11,8 +11,9 @@
 //! # Other screens write this file too
 //!
 //! `desktop.rs` carries a "Show in tray" switch for each of the two icons
-//! its pages own (Night light, Keep awake), and `bluetooth.rs` still
-//! carries one for its own icon; every one saves through
+//! its pages own (Night light, Keep awake); the Network and Bluetooth pages
+//! carry none — this page is the only place their icons are switched. Every
+//! one saves through
 //! `hyprforge_tray::prefs::update` for the reason documented on that
 //! function: this file has more than one writer inside a single
 //! `hyprforge-settings` process, and a save built from a copy loaded at
@@ -208,11 +209,10 @@ impl SettingsModule for TrayModule {
 }
 
 impl TrayModule {
-    /// The seven icon toggles, one group — mirrors the "Show in tray"
-    /// switch Network and Bluetooth each already carry for their own
-    /// icon, gathered here alongside the five that have no such switch
-    /// anywhere else (keep-awake, night light, battery and power profile,
-    /// display layouts, and pressure).
+    /// The seven icon toggles, one group: the only place Network's and
+    /// Bluetooth's icons are switched, beside keep-awake, night light, battery
+    /// and power profile, display layouts, and pressure (the first two of
+    /// which also have a switch on their own pages).
     fn icons_section(&self, scale: FontScale) -> Element<'_, Message> {
         let rows: Vec<Element<'_, Message>> = match &self.tray_prefs {
             Ok(prefs) => [

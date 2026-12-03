@@ -1,61 +1,115 @@
-//! Bluetooth: the adapter, discovery, and the device list — over BlueZ.
+//! The Bluetooth pages: the adapter's switch, the devices paired here, the
+//! ones nearby, and a paired device's own page — over BlueZ.
 //!
-//! Same shape as `modules::network`: everything that talks to BlueZ lives
-//! in `hyprforge-bluetooth` already, this module is the screen on top of
-//! it, and it is generic over [`BluetoothBackend`] so the tests below can
-//! drive a `MockBackend` (behind the `mock` feature) while `main.rs` drives the real one.
+//! Same shape as `modules::network`: everything that talks to BlueZ lives in
+//! `hyprforge-bluetooth` already, this module is the pages on top of it, and
+//! it is generic over [`BluetoothBackend`] so the tests drive a `MockBackend`
+//! while `main.rs` drives the real one. The shell draws the pages from this
+//! module's rows (`bluetooth_page`, `device_page`) and goes where [`opens`]
+//! says after a message.
+//!
+//! What a verb does, it does at once: a busy guard keeps a second press from
+//! racing the first, a generation counter keeps a poll asked before the verb
+//! finished from putting the old state back, and a refusal is said on the row
+//! that was refused — never in a banner.
+//!
+//! # Looking for devices
+//!
+//! **While the page is open, and only then** (the owner's answer,
+//! `conn-bt-discovery`, 2026-12-02). This reverses what this module said
+//! before, that discovery starts from nothing but an explicit Scan switch: the
+//! page has no such switch now, and BlueZ only lists strangers while someone
+//! is looking. Opening the page with the adapter on starts it; the adapter
+//! coming on while the page is open starts it; every way of leaving the page
+//! stops it — going elsewhere, Back, an external request, the window closing —
+//! and only what this page started is stopped. It is asked at most once per
+//! visit, never from a refresh or a poll, never from the device's own page, and
+//! never by anything but this page being the one on screen. Discovery costs
+//! airtime and battery on both ends, so a discovery left running is the
+//! mistake worth a test for each way out.
 
 use hyprforge_bluetooth::backend::{for_display, BluetoothBackend};
 use hyprforge_bluetooth::{Address, AdapterState, BluetoothError, Device, PairingPrompt, Passkey, Status};
-use hyprforge_tray::Prefs as TrayPrefs;
-use hyprforge_ui::theme::{self, spacing, FontScale, BASE_TEXT_SIZE};
+use hyprforge_ui::theme::{self, spacing, FontScale};
 use hyprforge_ui::widgets::{
-    hero_card, hint_text, meta_text, primary_button, scaled_text, secondary_button, section_label,
-    setting_list, setting_row, status_dot, toggle, Tint,
+    chevron_space, config_line, hero_card, hint_text, meta_text, primary_button, scaled_text, secondary_button,
+    setting_list, show_more_row, toggle, LinkRow, SettingRow, Tint,
 };
-use iced::widget::{column, row, Space};
+use iced::widget::{column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::module::SettingsModule;
+use crate::modules::lists::{dim_row, plain_row, shown_of, stacked, warning_hint};
+use crate::modules::reveal;
+use crate::module::{SearchEntry, SettingsModule};
+use crate::places::Page;
 
-/// How often the screen re-polls status and devices while it's open, so a
-/// device that appeared, connected, or disconnected elsewhere shows up
-/// without the user hitting a refresh button. Same interval as the Network
-/// screen; independent of [`Message::ScanToggled`], which is the one thing
-/// this poll must never touch — see the comment on that variant.
+/// How often the pages re-poll status and devices while open, so a device that
+/// appeared, connected or disconnected elsewhere shows up without anyone
+/// asking. The poll never touches discovery: see the module's note.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// A load-time failure, reduced to what the screen needs: text to show,
-/// and whether it's the one kind of failure ([`BluetoothError::Unavailable`])
-/// that must never be confused with an empty device list.
+/// The one row when BlueZ is not running. Settings' own words: no program, no
+/// command — the library's text names both.
+const NOT_RUNNING: &str = "Bluetooth isn't available because its service isn't running";
+/// A machine BlueZ answered for, with no adapter in it.
+const NO_ADAPTER: &str = "This computer has no Bluetooth";
+/// Paired devices drawn before "Show N more".
+const FIRST_PAIRED: usize = 5;
+/// Nearby devices drawn before "Show N more".
+const FIRST_NEARBY: usize = 3;
+
+/// Why a call failed, reduced to what the pages decide on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// BlueZ is not running: never an empty list.
+    Unavailable,
+    /// BlueZ answered that this machine has no adapter: a kind of machine, not
+    /// a failure.
+    NoAdapter,
+    HardwareBlocked,
+    TimedOut,
+    Refused,
+}
+
+/// A failure, reduced to what the pages need: which kind, and the library's
+/// own words — which only ever reach the dim config line.
 ///
-/// `BluetoothError` itself isn't `Clone` — this is the boundary where a
-/// borrowed error becomes an owned value a `Message` can carry, same as
-/// `network::LoadError`.
+/// `BluetoothError` itself isn't `Clone`: this is the boundary where a borrowed
+/// error becomes an owned value a `Message` can carry.
 #[derive(Debug, Clone)]
 pub struct LoadError {
     message: String,
-    unavailable: bool,
-    /// [`BluetoothError::NoAdapter`]: BlueZ is running and this machine has
-    /// no Bluetooth adapter — a kind of machine, not a failure.
-    no_adapter: bool,
+    kind: Failure,
+}
+
+impl LoadError {
+    fn unavailable(&self) -> bool {
+        self.kind == Failure::Unavailable
+    }
+
+    fn no_adapter(&self) -> bool {
+        self.kind == Failure::NoAdapter
+    }
 }
 
 impl From<BluetoothError> for LoadError {
     fn from(e: BluetoothError) -> Self {
-        LoadError {
-            unavailable: matches!(e, BluetoothError::Unavailable),
-            no_adapter: matches!(e, BluetoothError::NoAdapter),
-            message: e.to_string(),
-        }
+        let kind = match &e {
+            BluetoothError::Unavailable => Failure::Unavailable,
+            BluetoothError::NoAdapter => Failure::NoAdapter,
+            BluetoothError::HardwareBlocked => Failure::HardwareBlocked,
+            BluetoothError::TimedOut(_) => Failure::TimedOut,
+            BluetoothError::Refused(_) => Failure::Refused,
+        };
+        LoadError { kind, message: e.to_string() }
     }
 }
 
-/// The result of one refresh: two independent calls, two independent
-/// outcomes. A failure in `devices` must not discard a successful
-/// `status`, and vice versa.
+/// The result of one refresh: two independent calls, two independent outcomes.
+/// A failure in `devices` must not discard a successful `status`, and vice versa.
 #[derive(Debug, Clone)]
 pub struct Loaded {
     status: Result<Status, LoadError>,
@@ -69,134 +123,182 @@ async fn load<B: BluetoothBackend + ?Sized>(backend: Arc<B>) -> Loaded {
     }
 }
 
-/// Whether the adapter row gets a control that can actually do something.
+/// Whether the switch gets a control that can actually do something.
 ///
-/// `AdapterState::HardwareBlocked` means a rfkill switch has to move — no
-/// D-Bus call changes that — so this is `false` there and nowhere else.
-/// `AdapterState::Changing` also gets no toggle: the state is mid-flight,
-/// and a control offered while it's unknown which way it will land just
-/// invites a second click that races the first.
-///
-/// Pulled out as its own function, rather than left as an inline match arm
-/// in `adapter_row`, for the same reason `network::radio_offers_toggle`
-/// is: the property is something a test can assert directly.
+/// `AdapterState::HardwareBlocked` means a rfkill switch has to move — no D-Bus
+/// call changes that. `AdapterState::Changing` is mid-flight, and a control
+/// offered while it is unknown which way it will land invites a second click
+/// that races the first.
 fn adapter_offers_toggle(state: Option<AdapterState>) -> bool {
     matches!(state, Some(AdapterState::On) | Some(AdapterState::Off))
+}
+
+/// The verb a device's row is running or failed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Connect,
+    Disconnect,
+    Pair,
+}
+
+/// Where this page's discovery stands, so that leaving can stop exactly what
+/// was started: a start still in flight when the page is left is stopped when
+/// it lands, and a stop still in flight is never undone by a start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    /// Nothing of ours is running.
+    Off,
+    /// `StartDiscovery` is in flight.
+    Starting,
+    /// Ours is running.
+    On,
+    /// `StopDiscovery` is in flight.
+    Stopping,
+}
+
+/// A row of the Bluetooth page that something can bring into view: a search
+/// result, in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Row {
+    Bluetooth,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Refresh,
-    Loaded(Loaded),
+    /// An answer, with the generation it was asked under: one asked before a
+    /// verb finished is not believed after it.
+    Polled(u64, Box<Loaded>),
+    /// The Bluetooth page is (not) the one on screen. Its sub-page, the
+    /// device's, is not: looking is for the list of devices.
+    Viewing(bool),
     AdapterToggled(bool),
     AdapterSet(Result<(), LoadError>),
-    /// Discovery, started or stopped. This is the *only* place a discovery
-    /// call is made — never from `Refresh`, and never from entering the
-    /// screen (see [`BluetoothModule::new`]). Discovery costs airtime and
-    /// battery on both ends, and `hyprforge-bluetooth::BluetoothBackend`
-    /// already documents why it's a separate call from listing devices;
-    /// starting it implicitly here would quietly turn every ten-second
-    /// poll, and every app launch, into a radio-on event the user never
-    /// asked for.
-    ScanToggled(bool),
-    ScanSet(Result<(), LoadError>),
+    /// Discovery was started (`true`) or stopped (`false`), by this page.
+    DiscoverySet(bool, Result<(), LoadError>),
     ConnectPressed(Address),
     Connected(Address, Result<(), LoadError>),
     DisconnectPressed(Address),
     Disconnected(Address, Result<(), LoadError>),
     ForgetPressed(Address),
     Forgotten(Address, Result<(), LoadError>),
-    /// Trusting a device is what lets it reconnect on its own — a headset
-    /// that comes back when it's switched on rather than needing a click
-    /// here every time. See `BluetoothBackend::set_trusted`.
+    /// "Let it connect without asking": BlueZ's `Trusted`, which is what lets a
+    /// device come back when it is switched on rather than needing a click here.
     TrustToggled(Address, bool),
-    /// Carries the target `trusted` value along with the result: BlueZ's
-    /// reply is just success/failure, and the row needs to know what it
-    /// asked for in order to show the outcome without waiting on the next
-    /// poll to re-read it.
+    /// Carries what was asked along with the answer: BlueZ's reply is just
+    /// success or failure.
     Trusted(Address, bool, Result<(), LoadError>),
-    /// Whether `hyprforge-trayd` should show the Bluetooth icon. Only
-    /// reachable from a loaded [`TrayPrefs`], guarded again in `update`.
-    TrayToggled(bool),
+    /// A paired device's row: its own page.
+    OpenDevice(Address),
+    /// "Show N more" under the paired devices / the nearby ones.
+    ShowMorePaired,
+    ShowMoreNearby,
 
     // --- Pairing ------------------------------------------------------
     //
-    // `Device::unsupported_reason` used to be the whole story for an
-    // unpaired device: a string telling the user to run `bluetoothctl`.
-    // Pairing is wired up here now, and that method has since been
-    // deleted from `hyprforge-bluetooth` — the follow-up this comment
-    // used to ask for is done. The `unsupported_reason` still in the
-    // tree belongs to `hyprforge-network` and is a different thing: a
-    // Wi-Fi security mode this suite genuinely cannot join.
+    // Pairing's own dialog is the next pass; until then a question BlueZ asks
+    // is the card under the list it was. Pair itself is a verb on a nearby row.
     /// The device a Pair button was pressed for.
     PairPressed(Address),
     Paired(Address, Result<(), LoadError>),
     /// A prompt BlueZ wants answered, relayed from whatever agent is
-    /// registered — `org.bluez.Agent1`, driven by
-    /// `hyprforge_bluetooth::agent`.
+    /// registered — `org.bluez.Agent1`, driven by `hyprforge_bluetooth::agent`.
     ///
-    /// Carries only the [`PairingPrompt`], never the request: the prompt
-    /// is plain data every test below builds directly, and a request's
-    /// constructor is private to `hyprforge-bluetooth`. `pairing_stream`
-    /// sends this; the answer goes back through `answer_pairing`.
+    /// Carries only the [`PairingPrompt`], never the request: the prompt is
+    /// plain data every test builds directly, and a request's constructor is
+    /// private to `hyprforge-bluetooth`.
     PairingPrompted(PairingPrompt),
     /// Match (on a [`PairingPrompt::Confirm`]) or Accept (on
-    /// [`PairingPrompt::Authorize`]) — answering the prompt
-    /// affirmatively. Never produced for [`PairingPrompt::Display`],
-    /// whose dialog has no button that would send it — see
-    /// [`PairingPrompt::needs_an_answer`].
+    /// [`PairingPrompt::Authorize`]). Never produced for
+    /// [`PairingPrompt::Display`], which has no button that would send it.
     PairingAccepted,
-    /// Don't match, Cancel, or dismissing the dialog by any other means
-    /// — all the same action underneath: give up on this pairing and
-    /// tell BlueZ, so a dismissed dialog doesn't leave it waiting on an
-    /// answer that will never come.
+    /// Don't match, Cancel, or dismissing the dialog by any other means: give
+    /// up on this pairing and tell BlueZ, so it is not left waiting.
     PairingCancelled,
     PairingCancelSet(Result<(), LoadError>),
+    /// Outline a row for a moment: what a search result for it sends.
+    Highlight(Row),
+    /// The outline's time is up; carries when it was drawn.
+    OutlineEnded(Instant),
+}
+
+/// Where the shell goes after the module has taken `message`: a paired
+/// device's own page is opened from its row.
+pub(crate) fn opens(message: &Message) -> Option<Page> {
+    match message {
+        Message::OpenDevice(_) => Some(Page::BluetoothDevice),
+        _ => None,
+    }
 }
 
 pub struct BluetoothModule<B: BluetoothBackend + 'static> {
     backend: Arc<B>,
-    /// `true` until the first [`Message::Loaded`] lands, so the screen can
-    /// say "loading" instead of "no devices" while the first round trip is
-    /// still in flight.
+    /// `true` until the first answer lands, so the page draws nothing but its
+    /// title rather than "no devices" while the first round trip is in flight.
     loading: bool,
-    /// Set only from [`BluetoothError::Unavailable`], and rendered as its
-    /// own state rather than folded into `devices` being empty — the
-    /// distinction `hyprforge-bluetooth` was written to keep.
-    unavailable: Option<String>,
-    /// Anything else that went wrong: a connect that failed, a forget that
-    /// didn't take. Cleared on the next successful action, not on every
-    /// refresh, so it doesn't flash away before it's been read.
-    error: Option<String>,
+    /// BlueZ is not running: drawn as its own state, never folded into the
+    /// device list being empty.
+    unavailable: bool,
     status: Option<Status>,
-    /// BlueZ answered that there is no adapter. Kept apart from `error`,
-    /// which Home must not read: a machine without Bluetooth has no
-    /// Bluetooth row, and one that failed to answer has not said so.
+    /// BlueZ answered that there is no adapter. Kept apart from a failure:
+    /// Home must not read a failed read as "no Bluetooth".
     no_adapter: bool,
-    /// The last load's status or device call failed for a reason other than
-    /// BlueZ being absent or there being no adapter, so `status` and
-    /// `devices` hold the load before — which Home must not repeat.
+    /// The last load's status or device read failed for a reason other than
+    /// BlueZ being absent or there being no adapter, so `status` and `devices`
+    /// hold the load before — which nothing may repeat.
     silent: bool,
-    /// Already grouped and sorted by [`for_display`] — this module does
-    /// not re-implement that.
+    /// Already grouped and sorted by [`for_display`].
     devices: Vec<Device>,
-    /// The on-disk `tray.toml`, loaded once at construction. Kept
-    /// as the whole [`TrayPrefs`] so a toggle here can write back
-    /// `network` unchanged, and `Err` (a file that exists and would not
-    /// parse) renders no checkbox at all rather than guessing a value.
-    tray_prefs: Result<TrayPrefs, String>,
-    /// The pairing conversation currently in front of the user, if any —
-    /// set by [`Message::PairingPrompted`] and cleared by an answer, a
-    /// cancel, or the underlying `pair()` call resolving one way or the
-    /// other. At most one at a time: the screen shows one dialog, the
-    /// same way `network::NetworkModule::joining` is one draft at a time.
+    /// The devices read has answered since BlueZ was last there. An empty list
+    /// means "none" only when it has.
+    devices_answered: bool,
+    /// Bumped by every verb that worked, so a poll asked earlier cannot put
+    /// the old state back.
+    generation: u64,
+    /// The switch has a change in flight, which way, and whether the last one
+    /// was refused (and which way it was asked).
+    adapter_busy: bool,
+    adapter_asked: Option<bool>,
+    /// Where this page sent the adapter, kept until a poll reports it arrived:
+    /// BlueZ may still say "changing" after the call returned.
+    adapter_going: Option<bool>,
+    adapter_refused: Option<bool>,
+    /// The verb running on each device, and the last that failed (with the
+    /// library's words, for the config line). Cleared by the next attempt.
+    busy: HashMap<Address, Verb>,
+    couldnt: HashMap<Address, (Verb, String)>,
+    /// "Let it connect without asking" has a change in flight for this device,
+    /// and the last one that was refused.
+    trusting: Option<Address>,
+    trust_refused: Option<(Address, bool)>,
+    /// A Forget is in flight, and the last one that was refused.
+    forgetting: Option<Address>,
+    forget_failed: Option<(Address, String)>,
+    /// The device whose page is open (or was last opened).
+    subject: Option<Address>,
+    /// The device that was just forgotten here: its page has nothing left to be
+    /// about, whatever the next read says.
+    forgotten: Option<Address>,
+    /// Whether the Bluetooth page is the one on screen.
+    viewing: bool,
+    discovery: Discovery,
+    /// Discovery is asked for at most once per visit.
+    discovery_asked: bool,
+    expanded_paired: bool,
+    expanded_nearby: bool,
+    highlight: Option<reveal::Highlighted<Row>>,
+    /// The pairing conversation currently in front of the user, if any — set
+    /// by [`Message::PairingPrompted`] and cleared by an answer, a cancel, or
+    /// the underlying `pair()` call resolving.
     pairing: Option<PairingPrompt>,
+    /// Devices whose pairing the person cancelled: its failure says nothing.
+    cancelled: HashSet<Address>,
 }
 
 impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
-    /// Closes the dialog for `device`'s pairing, if one is open, and
-    /// refuses it if it was a question. Refusing, never accepting: the
-    /// pairing this prompt belonged to is already over.
+    /// Closes the dialog for `device`'s pairing, if one is open, and refuses it
+    /// if it was a question. Refusing, never accepting: the pairing this prompt
+    /// belonged to is already over.
     fn close_prompt_for(&mut self, device: &Address) {
         if self.pairing.as_ref().is_some_and(|p| p.device() == device) {
             if let Some(prompt) = self.pairing.take() {
@@ -207,64 +309,56 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         }
     }
 
-    /// Builds the module around an already-usable backend and kicks off
-    /// the first load.
-    ///
-    /// The first load is `status` and `devices` only — never
-    /// `set_discovery`. Entering the screen must not itself start a scan;
-    /// that is `Message::ScanToggled`'s alone to do, from an explicit
-    /// click.
+    /// Builds the module around an already-usable backend and kicks off the
+    /// first load. The first load is `status` and `devices` only — never a
+    /// discovery: that is the page being open's, and only its.
     pub fn new(backend: Arc<B>) -> (Self, Task<Message>) {
-        // A missing file is first run and loads as defaults; a file that
-        // exists and will not parse is reported here, in the same banner
-        // every other load failure on this screen uses, rather than
-        // silently treated as "both icons shown".
-        let (tray_prefs, tray_error) = match hyprforge_tray::prefs::load() {
-            Ok(prefs) => (Ok(prefs), None),
-            Err(e) => (Err(e.to_string()), Some(e.to_string())),
-        };
         let module = BluetoothModule {
             backend,
             loading: true,
-            unavailable: None,
-            error: tray_error,
+            unavailable: false,
             status: None,
             no_adapter: false,
             silent: false,
             devices: Vec::new(),
-            tray_prefs,
+            devices_answered: false,
+            generation: 0,
+            adapter_busy: false,
+            adapter_asked: None,
+            adapter_going: None,
+            adapter_refused: None,
+            busy: HashMap::new(),
+            couldnt: HashMap::new(),
+            trusting: None,
+            trust_refused: None,
+            forgetting: None,
+            forget_failed: None,
+            subject: None,
+            forgotten: None,
+            viewing: false,
+            discovery: Discovery::Off,
+            discovery_asked: false,
+            expanded_paired: false,
+            expanded_nearby: false,
+            highlight: None,
             pairing: None,
+            cancelled: HashSet::new(),
         };
-        let task = Task::perform(load(Arc::clone(&module.backend)), Message::Loaded);
+        let task = module.refresh_task();
         (module, task)
     }
 
-    /// What the offscreen render shows of Home: an adapter that is on and
-    /// one connected keyboard. Invented, fed straight to `update`.
-    #[cfg(test)]
-    pub(crate) fn render_fixture(&mut self) {
-        let keyboard = Device {
-            address: Address::new("00:00:00:00:00:01"),
-            alias: "Keychron K3".into(),
-            name: Some("Keychron K3".into()),
-            kind: hyprforge_bluetooth::DeviceKind::Keyboard,
-            paired: true,
-            trusted: true,
-            connected: true,
-            rssi: Some(-50),
-        };
-        let _ = self.update(Message::Loaded(Loaded {
-            status: Ok(Status { state: AdapterState::On, discovering: false, alias: "adapter".into() }),
-            devices: Ok(vec![keyboard]),
-        }));
+    fn refresh_task(&self) -> Task<Message> {
+        let generation = self.generation;
+        Task::perform(load(Arc::clone(&self.backend)), move |loaded| Message::Polled(generation, Box::new(loaded)))
     }
 
-    /// What Home and the group pages say about Bluetooth, from what this
-    /// module already holds. `Ready(None)` is BlueZ saying there is no
-    /// adapter; `Pending` is everything else that is not an answer.
+    /// What Home and the group pages say about Bluetooth, from what this module
+    /// already holds. `Ready(None)` is BlueZ saying there is no adapter;
+    /// `Pending` is everything else that is not an answer.
     pub(crate) fn reading(&self) -> crate::states::Reading<Option<crate::states::BluetoothFacts>> {
         use crate::states::{Adapter, BluetoothFacts, Reading};
-        if self.unavailable.is_some() {
+        if self.unavailable {
             return Reading::NotRunning;
         }
         if self.no_adapter {
@@ -285,128 +379,328 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         }))
     }
 
-    fn refresh_task(&self) -> Task<Message> {
-        Task::perform(load(Arc::clone(&self.backend)), Message::Loaded)
+    fn adapter_on(&self) -> bool {
+        matches!(self.status.as_ref().map(|s| s.state), Some(AdapterState::On))
+    }
+
+    /// The paired device whose page is open, if it is still known.
+    fn subject_device(&self) -> Option<&Device> {
+        let address = self.subject.as_ref()?;
+        self.devices.iter().find(|d| &d.address == address && d.paired)
+    }
+
+    /// The name of the device whose page is open, for the page's title. `None`
+    /// until it is known.
+    pub(crate) fn subject_name(&self) -> Option<String> {
+        self.subject_device().map(shown_name)
+    }
+
+    /// Whether the device's page has lost its subject: an answer came back and
+    /// no longer lists it as paired. A failed read is not that — it leaves the
+    /// page where it is.
+    pub(crate) fn subject_gone(&self) -> bool {
+        let Some(subject) = &self.subject else { return false };
+        // Forgotten here: said by BlueZ's own answer to that, so a read that
+        // has failed since changes nothing.
+        if self.forgotten.as_ref() == Some(subject) {
+            return true;
+        }
+        if self.loading || self.unavailable || self.silent {
+            return false;
+        }
+        // BlueZ answered that there is no adapter (a dongle pulled): its
+        // devices went with it. That is an answer, unlike a read that failed.
+        if self.no_adapter {
+            return true;
+        }
+        self.devices_answered && self.subject_device().is_none()
+    }
+
+    // --- looking for devices --------------------------------------------------
+
+    /// The one discovery a visit asks for: the page is open, the adapter is
+    /// known to be on, and nothing of ours is running or being stopped. Asked
+    /// at most once per visit, so a poll, a refresh or a failed start never
+    /// becomes a loop of starts.
+    fn start_discovery_task(&mut self) -> Task<Message> {
+        if !self.viewing
+            || self.discovery_asked
+            || self.discovery != Discovery::Off
+            || self.unavailable
+            || self.no_adapter
+            || self.silent
+            || !self.adapter_on()
+        {
+            return Task::none();
+        }
+        self.discovery_asked = true;
+        self.discovery = Discovery::Starting;
+        let backend = Arc::clone(&self.backend);
+        Task::perform(
+            async move { backend.set_discovery(true).await.map_err(LoadError::from) },
+            |result| Message::DiscoverySet(true, result),
+        )
+    }
+
+    /// Stops what this page started, and only that. A start still in flight is
+    /// stopped when it lands (see `DiscoverySet`).
+    fn stop_discovery_task(&mut self) -> Task<Message> {
+        if self.discovery != Discovery::On {
+            return Task::none();
+        }
+        self.discovery = Discovery::Stopping;
+        let backend = Arc::clone(&self.backend);
+        Task::perform(
+            async move { backend.set_discovery(false).await.map_err(LoadError::from) },
+            |result| Message::DiscoverySet(false, result),
+        )
+    }
+
+    /// Takes one answer from BlueZ as the page's state.
+    fn apply_poll(&mut self, result: Loaded) -> Task<Message> {
+        self.loading = false;
+        // Either call can be the one that notices bluetoothd is gone — the mock
+        // fails both at once, the real backend fails whichever it was mid-call
+        // on. Whichever it is, it wins: an empty list must never stand in for it.
+        let unavailable = [result.status.as_ref().err(), result.devices.as_ref().err()]
+            .into_iter()
+            .flatten()
+            .any(|e| e.unavailable());
+        if unavailable {
+            self.unavailable = true;
+            self.status = None;
+            self.devices.clear();
+            self.devices_answered = false;
+            self.no_adapter = false;
+            self.silent = false;
+            // Whatever discovery was ours went with the daemon.
+            if self.discovery == Discovery::On {
+                self.discovery = Discovery::Off;
+                self.discovery_asked = false;
+            }
+            return Task::none();
+        }
+        self.unavailable = false;
+        let mut status_failed = false;
+        match result.status {
+            Ok(status) => {
+                self.no_adapter = false;
+                // Powering off ends discovery on BlueZ's side: ours is over,
+                // and asked again when the adapter comes back while the page
+                // is still open.
+                if status.state != AdapterState::On && self.discovery == Discovery::On {
+                    self.discovery = Discovery::Off;
+                    self.discovery_asked = false;
+                }
+                // It arrived: this page is no longer sending it anywhere.
+                if status.state != AdapterState::Changing {
+                    self.adapter_going = None;
+                }
+                self.status = Some(status);
+            }
+            // What was held from an adapter that has since gone is cleared, so
+            // neither this page nor Home shows it.
+            Err(e) if e.no_adapter() => {
+                self.no_adapter = true;
+                self.status = None;
+            }
+            Err(e) => {
+                status_failed = true;
+                tracing::debug!(kind = ?e.kind, "the adapter could not be read");
+            }
+        }
+        let mut devices_failed = false;
+        match result.devices {
+            Ok(devices) => {
+                self.devices_answered = true;
+                self.devices = for_display(devices);
+            }
+            // No adapter has no devices to list either: not a failure.
+            Err(e) if e.no_adapter() => {
+                self.devices.clear();
+                self.devices_answered = true;
+            }
+            Err(e) => {
+                devices_failed = true;
+                tracing::debug!(kind = ?e.kind, "the devices could not be read");
+            }
+        }
+        self.silent = status_failed || devices_failed;
+        // The adapter came on behind this page's back while it is open.
+        self.start_discovery_task()
+    }
+}
+
+/// Written by hand, and short: nothing in the module is worth dumping that a
+/// pairing code or an address would ride in on.
+impl<B: BluetoothBackend + 'static> std::fmt::Debug for BluetoothModule<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BluetoothModule")
+            .field("loading", &self.loading)
+            .field("unavailable", &self.unavailable)
+            .field("silent", &self.silent)
+            .field("viewing", &self.viewing)
+            .field("discovery", &self.discovery)
+            .field("devices", &self.devices.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a failed `StopDiscovery` says there is nothing of ours to stop —
+/// BlueZ's own answer for a session that is not there, or no BlueZ or adapter
+/// at all — as against one that did not land and leaves it possibly running.
+fn stop_means_nothing_runs(e: &LoadError) -> bool {
+    match e.kind {
+        Failure::Unavailable | Failure::NoAdapter => true,
+        Failure::Refused => e.message.to_lowercase().contains("no discovery started"),
+        Failure::HardwareBlocked | Failure::TimedOut => false,
+    }
+}
+
+/// What a device is called: its alias — never its address. BlueZ's alias falls
+/// back to the address with dashes for a device that never told its name, and a
+/// row reading `00-00-00-00-00-01` presents an address as a name.
+fn shown_name(device: &Device) -> String {
+    // BlueZ's alias falls back to the address — dashes in the usual case, the
+    // colon form when it was absent — and neither is a name.
+    let address = device.address.to_string();
+    let is_address = device.alias.eq_ignore_ascii_case(&address)
+        || device.alias.eq_ignore_ascii_case(&address.replace(':', "-"));
+    if device.is_unnamed() && is_address {
+        "Unnamed device".to_string()
+    } else {
+        device.alias.clone()
     }
 }
 
 impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
     type Message = Message;
 
-    fn subtitle(&self) -> Option<String> {
-        Some("BlueZ".into())
-    }
-
-    fn header_actions(&self, _scale: FontScale) -> Option<Element<'_, Message>> {
-        Some(secondary_button("Refresh").on_press(Message::Refresh).into())
+    /// The switch, while it is drawn. No config key: it matches by its label.
+    fn search_entries(&self) -> Vec<SearchEntry<Message>> {
+        if self.loading || self.unavailable || self.no_adapter || self.silent {
+            return Vec::new();
+        }
+        let Some(status) = &self.status else { return Vec::new() };
+        if status.state == AdapterState::Changing {
+            return Vec::new();
+        }
+        vec![SearchEntry {
+            label: "Bluetooth",
+            key: "",
+            value: None,
+            shown: Some((if status.state == AdapterState::On { "On" } else { "Off" }).to_string()),
+            reveal: vec![Message::Highlight(Row::Bluetooth)],
+        }]
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Refresh => {
-                self.loading = self.status.is_none() && self.unavailable.is_none();
-                self.refresh_task()
+            Message::Refresh => self.refresh_task(),
+            Message::Viewing(on) => {
+                if on == self.viewing {
+                    // Told it is not on screen when it already was not: the
+                    // window closing says so too, and a stop that failed
+                    // earlier is asked again here.
+                    return if on { Task::none() } else { self.stop_discovery_task() };
+                }
+                self.viewing = on;
+                if on {
+                    self.discovery_asked = false;
+                    Task::batch([self.refresh_task(), self.start_discovery_task()])
+                } else {
+                    self.expanded_paired = false;
+                    self.expanded_nearby = false;
+                    self.stop_discovery_task()
+                }
             }
-            Message::Loaded(result) => {
-                self.loading = false;
-                // Either call can be the one that notices bluetoothd is
-                // gone — the mock fails both at once, the real backend
-                // fails whichever it was mid-call on. Whichever it is, it
-                // wins: an empty device list must never stand in for this.
-                let unavailable_msg = [result.status.as_ref().err(), result.devices.as_ref().err()]
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e.unavailable)
-                    .map(|e| e.message.clone());
-
-                if let Some(msg) = unavailable_msg {
-                    self.unavailable = Some(msg);
-                    self.status = None;
-                    self.devices.clear();
-                    return Task::none();
-                }
-                self.unavailable = None;
-                let mut status_failed = false;
-                match result.status {
-                    Ok(status) => {
-                        self.no_adapter = false;
-                        status_failed = false;
-                        self.status = Some(status);
-                    }
-                    // BlueZ says there is no adapter: what was held from an
-                    // adapter that has since gone is cleared, so neither
-                    // this page nor Home shows it.
-                    Err(e) if e.no_adapter => {
-                        self.no_adapter = true;
-                        self.status = None;
-                        self.error = Some(e.message);
-                    }
-                    Err(e) => {
-                        status_failed = true;
-                        self.error = Some(e.message);
-                    }
-                }
-                let mut devices_failed = false;
-                match result.devices {
-                    Ok(devices) => self.devices = for_display(devices),
-                    // No adapter has no devices to list either: not a failure.
-                    Err(e) if e.no_adapter => self.devices.clear(),
-                    Err(e) => {
-                        devices_failed = true;
-                        self.error = Some(e.message);
-                    }
-                }
-                self.silent = status_failed || devices_failed;
+            Message::Polled(asked, _) if asked != self.generation => {
+                tracing::debug!("a Bluetooth poll asked before a change finished was dropped");
                 Task::none()
             }
+            Message::Polled(_, result) => self.apply_poll(*result),
             Message::AdapterToggled(on) => {
-                // A blocked or already-changing adapter never reaches this
-                // arm because the view renders no toggle for either state
-                // — see `adapter_row` — but the check stays here too, so a
-                // stray message can never dispatch a call that can only
-                // fail or race.
-                if !adapter_offers_toggle(self.status.as_ref().map(|s| s.state)) {
+                // A blocked or already-changing adapter never reaches this arm
+                // because the page draws no control for either — but the check
+                // stays, so a stray message can never dispatch a call that can
+                // only fail or race.
+                if !adapter_offers_toggle(self.status.as_ref().map(|s| s.state)) || self.adapter_busy || self.silent {
                     return Task::none();
                 }
+                self.adapter_busy = true;
+                self.adapter_asked = Some(on);
+                self.adapter_going = Some(on);
+                self.adapter_refused = None;
                 let backend = Arc::clone(&self.backend);
                 Task::perform(
                     async move { backend.set_powered(on).await.map_err(LoadError::from) },
                     Message::AdapterSet,
                 )
             }
-            Message::AdapterSet(Ok(())) => self.refresh_task(),
+            Message::AdapterSet(Ok(())) => {
+                self.adapter_busy = false;
+                self.generation += 1;
+                if let (Some(on), Some(status)) = (self.adapter_asked.take(), &mut self.status) {
+                    status.state = if on { AdapterState::On } else { AdapterState::Off };
+                    if !on {
+                        // Powering off ends discovery.
+                        status.discovering = false;
+                        if self.discovery == Discovery::On {
+                            self.discovery = Discovery::Off;
+                            self.discovery_asked = false;
+                        }
+                    }
+                }
+                // The adapter coming on while the page is open starts looking.
+                Task::batch([self.refresh_task(), self.start_discovery_task()])
+            }
             Message::AdapterSet(Err(e)) => {
-                self.error = Some(e.message);
+                tracing::warn!(kind = ?e.kind, "turning Bluetooth on or off was refused");
+                self.adapter_busy = false;
+                self.adapter_going = None;
+                self.adapter_refused = self.adapter_asked.take();
                 Task::none()
             }
-            Message::ScanToggled(on) => {
-                let backend = Arc::clone(&self.backend);
-                Task::perform(
-                    async move { backend.set_discovery(on).await.map_err(LoadError::from) },
-                    Message::ScanSet,
-                )
+            Message::DiscoverySet(true, Ok(())) => {
+                self.discovery = Discovery::On;
+                // Left while the start was in flight: it is stopped now.
+                if self.viewing { self.refresh_task() } else { self.stop_discovery_task() }
             }
-            Message::ScanSet(Ok(())) => self.refresh_task(),
-            Message::ScanSet(Err(e)) => {
-                self.error = Some(e.message);
+            Message::DiscoverySet(true, Err(e)) => {
+                // Said at `debug`: nothing is shown for it, and it is not asked
+                // again this visit.
+                tracing::debug!(kind = ?e.kind, "looking for devices was not started");
+                self.discovery = Discovery::Off;
                 Task::none()
+            }
+            Message::DiscoverySet(false, result) => {
+                self.discovery = match result {
+                    Ok(()) => Discovery::Off,
+                    Err(e) if stop_means_nothing_runs(&e) => Discovery::Off,
+                    // A stop that did not land — a timeout, a refusal — leaves
+                    // BlueZ possibly still looking for us. The session stays
+                    // ours, so the next leave, or the window closing, asks
+                    // again; it is not retried on a timer.
+                    Err(e) => {
+                        tracing::debug!(kind = ?e.kind, "looking for devices was not stopped");
+                        Discovery::On
+                    }
+                };
+                // Left and come back before the stop landed: this visit looks.
+                self.start_discovery_task()
             }
             Message::ConnectPressed(address) => {
-                // An unpaired device is listed but its row has no Connect
-                // button wired to it — see `device_row` — so a stray
-                // message here still must not start a connection that can
-                // only fail. Same guard `network.rs` keeps for enterprise
-                // Wi-Fi. Checked as `!paired` directly rather than via
-                // `unsupported_reason()`, which no longer exists on
-                // `Device` at all — this guard never depended on text,
-                // which is why its deletion did not touch this line.
-                let Some(device) = self.devices.iter().find(|d| d.address == address) else {
-                    return Task::none();
-                };
-                if !device.paired {
+                // One at a time per device, and only a paired device on a page
+                // that read its state: a stray message must not start a
+                // connection that can only fail.
+                if self.silent
+                    || self.busy.contains_key(&address)
+                    || !self.devices.iter().any(|d| d.address == address && d.paired)
+                {
                     return Task::none();
                 }
-                self.error = None;
+                self.couldnt.remove(&address);
+                self.busy.insert(address.clone(), Verb::Connect);
                 let backend = Arc::clone(&self.backend);
                 let for_result = address.clone();
                 Task::perform(
@@ -415,23 +709,30 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 )
             }
             Message::Connected(address, Ok(())) => {
-                self.error = None;
-                // Reflected immediately rather than waiting on the refresh
-                // that follows: the round trip that just succeeded is
-                // itself proof of the new state, and ten seconds is a long
-                // time for a row to keep reading "disconnected" about a
-                // connection the user watched succeed.
+                self.busy.remove(&address);
+                self.generation += 1;
+                // Said by the answer, not waited for: the round trip that just
+                // succeeded is itself proof.
                 if let Some(d) = self.devices.iter_mut().find(|d| d.address == address) {
                     d.connected = true;
                 }
                 self.refresh_task()
             }
-            Message::Connected(_, Err(e)) => {
-                self.error = Some(e.message);
+            Message::Connected(address, Err(e)) => {
+                tracing::warn!(kind = ?e.kind, "connecting to a device was refused");
+                self.busy.remove(&address);
+                self.couldnt.insert(address, (Verb::Connect, e.message));
                 Task::none()
             }
             Message::DisconnectPressed(address) => {
-                self.error = None;
+                if self.silent
+                    || self.busy.contains_key(&address)
+                    || !self.devices.iter().any(|d| d.address == address && d.paired)
+                {
+                    return Task::none();
+                }
+                self.couldnt.remove(&address);
+                self.busy.insert(address.clone(), Verb::Disconnect);
                 let backend = Arc::clone(&self.backend);
                 let for_result = address.clone();
                 Task::perform(
@@ -440,17 +741,26 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 )
             }
             Message::Disconnected(address, Ok(())) => {
+                self.busy.remove(&address);
+                self.generation += 1;
                 if let Some(d) = self.devices.iter_mut().find(|d| d.address == address) {
                     d.connected = false;
                 }
                 self.refresh_task()
             }
-            Message::Disconnected(_, Err(e)) => {
-                self.error = Some(e.message);
+            Message::Disconnected(address, Err(e)) => {
+                tracing::warn!(kind = ?e.kind, "disconnecting a device was refused");
+                self.busy.remove(&address);
+                self.couldnt.insert(address, (Verb::Disconnect, e.message));
                 Task::none()
             }
+            Message::ForgetPressed(_) if self.forgetting.is_some() => Task::none(),
             Message::ForgetPressed(address) => {
-                self.error = None;
+                if !self.devices.iter().any(|d| d.address == address && d.paired) {
+                    return Task::none();
+                }
+                self.forgetting = Some(address.clone());
+                self.forget_failed = None;
                 let backend = Arc::clone(&self.backend);
                 let for_result = address.clone();
                 Task::perform(
@@ -459,58 +769,77 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 )
             }
             Message::Forgotten(address, Ok(())) => {
+                self.forgetting = None;
+                self.forgotten = Some(address.clone());
+                self.generation += 1;
                 self.devices.retain(|d| d.address != address);
+                self.busy.remove(&address);
+                self.couldnt.remove(&address);
+                self.refresh_task()
+            }
+            Message::Forgotten(address, Err(e)) => {
+                tracing::warn!(kind = ?e.kind, "forgetting a device was refused");
+                self.forgetting = None;
+                self.forget_failed = Some((address, e.message));
                 Task::none()
             }
-            Message::Forgotten(_, Err(e)) => {
-                self.error = Some(e.message);
-                Task::none()
-            }
+            Message::TrustToggled(_, _) if self.trusting.is_some() || self.silent => Task::none(),
             Message::TrustToggled(address, trusted) => {
-                self.error = None;
+                if !self.devices.iter().any(|d| d.address == address && d.paired) {
+                    return Task::none();
+                }
+                self.trusting = Some(address.clone());
+                self.trust_refused = None;
                 let backend = Arc::clone(&self.backend);
                 let for_result = address.clone();
                 Task::perform(
-                    async move {
-                        backend.set_trusted(&address, trusted).await.map_err(LoadError::from)
-                    },
+                    async move { backend.set_trusted(&address, trusted).await.map_err(LoadError::from) },
                     move |result| Message::Trusted(for_result.clone(), trusted, result),
                 )
             }
             Message::Trusted(address, trusted, Ok(())) => {
-                self.error = None;
+                self.trusting = None;
+                self.generation += 1;
                 if let Some(d) = self.devices.iter_mut().find(|d| d.address == address) {
                     d.trusted = trusted;
                 }
                 self.refresh_task()
             }
-            Message::Trusted(_, _, Err(e)) => {
-                self.error = Some(e.message);
+            Message::Trusted(address, trusted, Err(e)) => {
+                // Said on the switch's row, which goes back to where it was.
+                tracing::warn!(kind = ?e.kind, "letting a device connect without asking was refused");
+                self.trusting = None;
+                self.trust_refused = Some((address, trusted));
                 Task::none()
             }
-            Message::TrayToggled(shown) => {
-                // Read-modify-write — see `hyprforge_tray::prefs::update`'s own doc
-                // comment for why a save built from this screen's own
-                // (possibly stale) `tray_prefs` copy is not safe here.
-                match hyprforge_tray::prefs::update(|p| p.bluetooth = shown) {
-                    Ok(updated) => self.tray_prefs = Ok(updated),
-                    Err(e) => self.error = Some(e.to_string()),
-                }
+            // The shell goes there once the module has taken the message.
+            Message::OpenDevice(address) => {
+                self.forgotten = None;
+                self.subject = Some(address);
+                self.trust_refused = None;
+                self.forget_failed = None;
+                Task::none()
+            }
+            Message::ShowMorePaired => {
+                self.expanded_paired = true;
+                Task::none()
+            }
+            Message::ShowMoreNearby => {
+                self.expanded_nearby = true;
                 Task::none()
             }
             Message::PairPressed(address) => {
-                // The view renders no Pair button once a device is
-                // paired — see `device_row` — but the guard stays here
-                // too, for the same reason `ConnectPressed` keeps its
-                // own: a stray message must not reach the backend with a
-                // call that can only fail or race.
-                let Some(device) = self.devices.iter().find(|d| d.address == address) else {
-                    return Task::none();
-                };
-                if device.paired {
+                // Only a nearby device that has said its name, once at a time.
+                let nearby = self
+                    .devices
+                    .iter()
+                    .any(|d| d.address == address && !d.paired && !d.is_unnamed());
+                if self.silent || !nearby || self.busy.contains_key(&address) {
                     return Task::none();
                 }
-                self.error = None;
+                self.couldnt.remove(&address);
+                self.cancelled.remove(&address);
+                self.busy.insert(address.clone(), Verb::Pair);
                 let backend = Arc::clone(&self.backend);
                 let for_result = address.clone();
                 Task::perform(
@@ -519,28 +848,28 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 )
             }
             Message::Paired(address, Ok(())) => {
-                self.error = None;
-                // Same immediacy as `Connected`: the round trip that
-                // just succeeded is itself proof of the new state, and
-                // the row should read "paired" the moment it is, not up
-                // to ten seconds later.
+                self.busy.remove(&address);
+                self.generation += 1;
+                // Said by the answer, as for a connect.
                 if let Some(d) = self.devices.iter_mut().find(|d| d.address == address) {
                     d.paired = true;
                 }
-                // BlueZ would not report success while still waiting on
-                // an answer, so whatever prompt was open for this device
-                // is over now — but the relay is still holding it, so it
-                // is answered (no) rather than just closed. See `relay`.
+                // BlueZ would not report success while still waiting on an
+                // answer, so whatever prompt was open for this device is over —
+                // but the relay is still holding it, so it is answered (no)
+                // rather than just closed. See `relay`.
                 self.close_prompt_for(&address);
                 self.refresh_task()
             }
             Message::Paired(address, Err(e)) => {
-                self.error = Some(e.message);
-                // Nothing to revert — the device was never marked paired
-                // in the first place — but a dialog left open for a
-                // conversation that's already over would be asking the
-                // user to answer a question BlueZ has stopped listening
-                // for.
+                tracing::warn!(kind = ?e.kind, "pairing failed");
+                self.busy.remove(&address);
+                // A pairing the person cancelled is not a failure to tell them about.
+                if !self.cancelled.remove(&address) {
+                    self.couldnt.insert(address.clone(), (Verb::Pair, e.message));
+                }
+                // A dialog left open for a conversation already over would ask
+                // the user to answer a question BlueZ has stopped listening for.
                 self.close_prompt_for(&address);
                 Task::none()
             }
@@ -549,9 +878,7 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 Task::none()
             }
             Message::PairingAccepted => {
-                // BlueZ is blocked on this answer. The `pair()` call
-                // started by `PairPressed` does not complete until the
-                // conversation does, and `Message::Paired` is what
+                // BlueZ is blocked on this answer; `Message::Paired` is what
                 // updates the row afterwards.
                 if let Some(prompt) = self.pairing.take() {
                     answer_pairing(prompt.device(), true);
@@ -562,9 +889,10 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 let Some(prompt) = self.pairing.take() else {
                     return Task::none();
                 };
-                // Answer first, then cancel. BlueZ is waiting on the
-                // agent's reply, and `CancelPairing` on a conversation
-                // that is still blocked on us is the slower way round.
+                self.cancelled.insert(prompt.device().clone());
+                // Answer first, then cancel. BlueZ is waiting on the agent's
+                // reply, and `CancelPairing` on a conversation that is still
+                // blocked on us is the slower way round.
                 answer_pairing(prompt.device(), false);
                 let backend = Arc::clone(&self.backend);
                 let address = prompt.device().clone();
@@ -575,238 +903,359 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
             }
             Message::PairingCancelSet(Ok(())) => Task::none(),
             Message::PairingCancelSet(Err(e)) => {
-                self.error = Some(e.message);
+                tracing::debug!(kind = ?e.kind, "cancelling a pairing was not taken");
+                Task::none()
+            }
+            Message::Highlight(row) => reveal::start(&mut self.highlight, row, Message::OutlineEnded),
+            Message::OutlineEnded(at) => {
+                reveal::end(&mut self.highlight, at);
                 Task::none()
             }
         }
     }
 
     fn view(&self, scale: FontScale) -> Element<'_, Message> {
-        let mut content = column![].spacing(spacing::LG);
-
-        if let Some(msg) = &self.error {
-            content = content.push(scaled_text(msg.clone(), 13.0, scale).color(theme::warning()));
-        }
-
-        // Unavailable is a dead end, not a section among sections: there is
-        // nothing else useful to show underneath "Bluetooth isn't
-        // running", so the rest of the screen doesn't render at all —
-        // same call `network.rs` makes for NetworkManager being gone.
-        if let Some(msg) = &self.unavailable {
-            // The tray toggle stays reachable here. It is the one control
-            // on this screen that does not depend on the daemon being up
-            // — and it is wanted most when the daemon is down, because
-            // that is exactly when the tray icon is sitting there showing
-            // an error nobody can currently do anything about. Hiding the
-            // switch that turns it off is its own small dead end.
-            content = content.push(scaled_text(msg.clone(), BASE_TEXT_SIZE, scale));
-            content = content.push(group("Tray", vec![self.tray_row(0, scale)], scale));
-            return padded(content);
-        }
-
-        if self.loading {
-            content = content.push(meta_text("Loading…", BASE_TEXT_SIZE, scale));
-            return padded(content);
-        }
-
-        content = content.push(self.adapter_row(scale));
-
-        let adapter_on = matches!(self.status.as_ref().map(|s| s.state), Some(AdapterState::On));
-        if adapter_on {
-            content = content.push(self.scan_row(scale));
-            content = content.push(self.devices_section(scale));
-        }
-
-        if let Some(prompt) = &self.pairing {
-            content = content.push(self.pairing_dialog(prompt, scale));
-        }
-
-        padded(content)
+        self.bluetooth_page(scale, false, Instant::now())
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        if self.unavailable.is_some() {
-            return Subscription::none();
-        }
-        // The pairing agent runs alongside the poll rather than only
-        // while a dialog is open: BlueZ asks the agent *during* `pair()`,
-        // so an agent registered in response to the first prompt would
-        // already be too late.
+        // The poll always runs: with BlueZ gone there is no button to try again,
+        // so the poll is what brings the page back when it returns.
         //
-        // Safe to name here in tests as well — an iced `Subscription` is
-        // a description, and nothing connects to a bus until the runtime
-        // polls the stream.
-        Subscription::batch([
-            iced::time::every(POLL_INTERVAL).map(|_| Message::Refresh),
-            Subscription::run(pairing_stream),
-        ])
+        // The pairing agent runs alongside the poll rather than only while a
+        // dialog is open: BlueZ asks the agent *during* `pair()`, so an agent
+        // registered in response to the first prompt would already be too late.
+        // An iced `Subscription` is a description; nothing connects to a bus
+        // until the runtime polls the stream.
+        //
+        // But only while BlueZ is not known to be absent: with it gone
+        // `agent::register` fails, and `pairing_stream` would log its warning
+        // and retry every three seconds, on every page, for the life of the
+        // process, on every machine with no Bluetooth. The poll above is what
+        // finds BlueZ again, and the agent starts with it.
+        let poll = iced::time::every(POLL_INTERVAL).map(|_| Message::Refresh);
+        if self.unavailable {
+            poll
+        } else {
+            Subscription::batch([poll, Subscription::run(pairing_stream)])
+        }
+    }
+}
+
+// --- the pages ---------------------------------------------------------------
+
+impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
+    /// The Bluetooth page: the switch, the devices paired here, then those
+    /// nearby; and, while BlueZ is asking a question, the card for it.
+    pub(crate) fn bluetooth_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
+        let mut page = column![].width(Length::Fill);
+        let first = self.bluetooth_rows(scale, names, now);
+        let nearby = self.nearby_rows(scale, names);
+        let first_drawn = !first.is_empty();
+        if first_drawn {
+            page = page.push(setting_list(first));
+        }
+        if !nearby.is_empty() {
+            // The gap is between two lists: with nothing above it there is
+            // nothing to be a gap from.
+            let gap = if first_drawn { scale.apply(24.0) } else { 0.0 };
+            page = page.push(container(setting_list(nearby)).padding(iced::Padding { top: gap, ..iced::Padding::ZERO }));
+        }
+        if let Some(prompt) = &self.pairing {
+            page = page.push(container(self.pairing_dialog(prompt, scale)).padding(iced::Padding {
+                top: scale.apply(24.0),
+                ..iced::Padding::ZERO
+            }));
+        }
+        page.into()
+    }
+
+    /// The first list: the switch and the devices paired here.
+    ///
+    /// Nothing at all until BlueZ has answered — a row that arrived late would
+    /// push every row below it down under the pointer.
+    pub(crate) fn bluetooth_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
+        if self.loading {
+            return Vec::new();
+        }
+        if self.unavailable {
+            return vec![plain_row(NOT_RUNNING, scale)];
+        }
+        if self.no_adapter {
+            return vec![plain_row(NO_ADAPTER, scale)];
+        }
+        let mut rows: Vec<Element<'_, Message>> = vec![self.adapter_row(scale, now)];
+        if self.adapter_on() {
+            let paired = self.paired_in_order();
+            let (shown, hidden) = shown_of(paired.len(), FIRST_PAIRED, self.expanded_paired);
+            for device in &paired[..shown] {
+                rows.push(self.paired_row(device, scale, names));
+            }
+            if hidden > 0 {
+                rows.push(show_more_row(hidden, Message::ShowMorePaired, scale));
+            }
+        }
+        rows
+    }
+
+    /// Paired devices, connected first and then by name.
+    fn paired_in_order(&self) -> Vec<&Device> {
+        let mut paired: Vec<&Device> = self.devices.iter().filter(|d| d.paired).collect();
+        paired.sort_by_key(|d| (!d.connected, shown_name(d).to_lowercase()));
+        paired
+    }
+
+    /// The second list: devices nearby that could be paired, then the dim row
+    /// that says the page is still looking.
+    pub(crate) fn nearby_rows(&self, scale: FontScale, names: bool) -> Vec<Element<'_, Message>> {
+        // Nothing nearby is claimed while a read has failed, while the adapter
+        // is off, or before anything has answered.
+        if self.loading || self.unavailable || self.no_adapter || self.silent || !self.adapter_on() {
+            return Vec::new();
+        }
+        // A device that has not said its name is not listed, and one that is
+        // paired is in the other list.
+        let mut nearby: Vec<&Device> = self.devices.iter().filter(|d| !d.paired && !d.is_unnamed()).collect();
+        nearby.sort_by_key(|d| d.alias.to_lowercase());
+        let (shown, hidden) = shown_of(nearby.len(), FIRST_NEARBY, self.expanded_nearby);
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for device in &nearby[..shown] {
+            rows.push(self.nearby_row(device, scale, names));
+        }
+        if hidden > 0 {
+            rows.push(show_more_row(hidden, Message::ShowMoreNearby, scale));
+        }
+        if self.status.as_ref().is_some_and(|s| s.discovering) {
+            rows.push(dim_row("Looking for devices\u{2026}", scale));
+        }
+        rows
+    }
+
+    /// The Bluetooth switch.
+    ///
+    /// `AdapterState::HardwareBlocked` gets no switch: a rocker switch or an Fn
+    /// key is what has to move. `Changing` is drawn where it is going and not
+    /// pressable when this page asked, and says "Changing…" with no switch when
+    /// it did not (which way it is going is not known).
+    fn adapter_row(&self, scale: FontScale, now: Instant) -> Element<'_, Message> {
+        let state = self.status.as_ref().map(|s| s.state);
+        let mut row = SettingRow::new("Bluetooth", scale);
+        match state {
+            // A read that failed claims no state: no switch, and not "Off" either.
+            Some(_) if self.silent => {}
+            Some(AdapterState::HardwareBlocked) => {
+                row = row
+                    .hint(hint_text("Turned off by a switch or key on this computer", scale))
+                    .control(scaled_text("Off", hyprforge_ui::density::VALUE_TEXT_BASE, scale).color(theme::text_dim()));
+            }
+            Some(AdapterState::Changing) => match self.adapter_going {
+                Some(on) => {
+                    row = row.hint(hint_text(if on { "Turning on\u{2026}" } else { "Turning off\u{2026}" }, scale));
+                    row = row.control(toggle(on, scale).on_toggle_maybe(None::<fn(bool) -> Message>));
+                }
+                None => row = row.hint(hint_text("Changing\u{2026}", scale)),
+            },
+            Some(state) => {
+                if let Some(asked) = self.adapter_refused {
+                    row = row.hint(warning_hint(
+                        if asked { "Couldn't turn Bluetooth on" } else { "Couldn't turn Bluetooth off" },
+                        scale,
+                    ));
+                } else if self.adapter_busy {
+                    if let Some(on) = self.adapter_asked {
+                        row = row.hint(hint_text(if on { "Turning on\u{2026}" } else { "Turning off\u{2026}" }, scale));
+                    }
+                }
+                // While a change runs the switch is drawn where it is going,
+                // and cannot be pressed.
+                let shown = if self.adapter_busy {
+                    self.adapter_asked.unwrap_or(state == AdapterState::On)
+                } else {
+                    state == AdapterState::On
+                };
+                row = row.control(toggle(shown, scale).on_toggle_maybe((!self.adapter_busy).then_some(Message::AdapterToggled)));
+            }
+            None => {}
+        }
+        reveal::outline(row.into(), reveal::is_outlined(&self.highlight, Row::Bluetooth, now))
+    }
+
+    /// One paired device: a link to its own page, with the one verb it needs.
+    /// With a read that failed it keeps its name and chevron and claims nothing
+    /// — no state, no verb.
+    fn paired_row<'a>(&'a self, device: &'a Device, scale: FontScale, names: bool) -> Element<'a, Message> {
+        let mut link = LinkRow::new(shown_name(device), Message::OpenDevice(device.address.clone()), scale);
+        let failed = self.couldnt.get(&device.address);
+        let mut lines: Vec<Element<'a, Message>> = Vec::new();
+        if !self.silent {
+            lines.push(match (self.busy.get(&device.address), failed) {
+                (Some(Verb::Disconnect), _) => hint_text("Disconnecting\u{2026}", scale).into(),
+                (Some(_), _) => hint_text("Connecting\u{2026}", scale).into(),
+                (None, Some((Verb::Connect, _))) => warning_hint("Couldn't connect", scale),
+                (None, Some((Verb::Disconnect, _))) => warning_hint("Couldn't disconnect", scale),
+                (None, _) if device.connected => hint_text("Connected", scale).into(),
+                (None, _) => hint_text("Not connected", scale).into(),
+            });
+        }
+        if names {
+            let why = failed.map(|(_, why)| format!(" \u{b7} {why}")).unwrap_or_default();
+            lines.push(config_line(format!("{}{why}", device.address), scale).into());
+        }
+        if let Some(hint) = stacked(lines) {
+            link = link.hint(hint);
+        }
+        if !self.silent {
+            let verb: Element<'a, Message> = if device.connected {
+                secondary_button(if self.busy.get(&device.address) == Some(&Verb::Disconnect) { "Disconnecting\u{2026}" } else { "Disconnect" })
+                    .on_press_maybe(
+                        (!self.busy.contains_key(&device.address)).then(|| Message::DisconnectPressed(device.address.clone())),
+                    )
+                    .into()
+            } else {
+                secondary_button(if self.busy.get(&device.address) == Some(&Verb::Connect) { "Connecting\u{2026}" } else { "Connect" })
+                    .on_press_maybe(
+                        (!self.busy.contains_key(&device.address)).then(|| Message::ConnectPressed(device.address.clone())),
+                    )
+                    .into()
+            };
+            link = link.trailing(verb);
+        }
+        link.into()
+    }
+
+    /// One device nearby: its name, its kind, and Pair. Nothing else is said
+    /// that is not true now.
+    fn nearby_row<'a>(&'a self, device: &'a Device, scale: FontScale, names: bool) -> Element<'a, Message> {
+        let failed = self.couldnt.get(&device.address);
+        let busy = self.busy.get(&device.address) == Some(&Verb::Pair);
+        let mut lines: Vec<Element<'a, Message>> = vec![if busy {
+            hint_text("Pairing\u{2026}", scale).into()
+        } else if matches!(failed, Some((Verb::Pair, _))) {
+            warning_hint("Couldn't pair", scale)
+        } else {
+            hint_text(device.kind.label(), scale).into()
+        }];
+        if names {
+            let why = failed.map(|(_, why)| format!(" \u{b7} {why}")).unwrap_or_default();
+            lines.push(config_line(format!("{}{why}", device.address), scale).into());
+        }
+        // Pair, then a box as wide as the chevron a paired row ends in: the
+        // verbs stand in one column.
+        let control = row![
+            secondary_button("Pair")
+                .on_press_maybe((!self.busy.contains_key(&device.address)).then(|| Message::PairPressed(device.address.clone()))),
+            chevron_space(scale),
+        ]
+        .align_y(Alignment::Center);
+        let mut line = SettingRow::new(shown_name(device), scale).control(control);
+        if let Some(hint) = stacked(lines) {
+            line = line.hint(hint);
+        }
+        line.into()
+    }
+
+    /// A paired device on its own page: whether it is connected and the verb for
+    /// that, a gap, "Let it connect without asking", and Forget. Two lists a gap
+    /// apart.
+    pub(crate) fn device_page(&self, scale: FontScale, names: bool) -> Element<'_, Message> {
+        let [first, second] = self.device_rows(scale, names);
+        let first_drawn = !first.is_empty();
+        let mut page = column![].width(Length::Fill);
+        if first_drawn {
+            page = page.push(setting_list(first));
+        }
+        if !second.is_empty() {
+            let gap = if first_drawn { scale.apply(24.0) } else { 0.0 };
+            page = page.push(container(setting_list(second)).padding(iced::Padding { top: gap, ..iced::Padding::ZERO }));
+        }
+        page.into()
+    }
+
+    /// The device's page as two lists of rows. A page never goes blank: while
+    /// BlueZ is not running it says so, and after a read that failed it keeps
+    /// Forget (about the device held from the answer before) and drops what
+    /// would claim a state — connected or not, trusted or not.
+    pub(crate) fn device_rows(&self, scale: FontScale, names: bool) -> [Vec<Element<'_, Message>>; 2] {
+        let mut first: Vec<Element<'_, Message>> = Vec::new();
+        let mut second: Vec<Element<'_, Message>> = Vec::new();
+        if self.loading {
+            return [first, second];
+        }
+        if self.unavailable {
+            first.push(plain_row(NOT_RUNNING, scale));
+            return [first, second];
+        }
+        let Some(device) = self.subject_device() else { return [first, second] };
+        let address = &device.address;
+        if !self.silent {
+            let failed = self.couldnt.get(address);
+            let running = self.busy.get(address);
+            // With the adapter off or blocked a Connect can only fail, so there is
+            // no verb to press.
+            let mut state = SettingRow::new(if device.connected { "Connected" } else { "Not connected" }, scale);
+            if self.adapter_on() {
+                let verb: Element<'_, Message> = if device.connected {
+                    secondary_button(if running == Some(&Verb::Disconnect) { "Disconnecting\u{2026}" } else { "Disconnect" })
+                        .on_press_maybe(running.is_none().then(|| Message::DisconnectPressed(address.clone())))
+                        .into()
+                } else {
+                    secondary_button(if running == Some(&Verb::Connect) { "Connecting\u{2026}" } else { "Connect" })
+                        .on_press_maybe(running.is_none().then(|| Message::ConnectPressed(address.clone())))
+                        .into()
+                };
+                state = state.control(verb);
+            }
+            if let Some((verb, why)) = failed {
+                let mut lines = vec![warning_hint(if *verb == Verb::Disconnect { "Couldn't disconnect" } else { "Couldn't connect" }, scale)];
+                if names {
+                    lines.push(config_line(why.clone(), scale).into());
+                }
+                if let Some(hint) = stacked(lines) {
+                    state = state.hint(hint);
+                }
+            }
+            first.push(state.into());
+
+            // At once, behind a busy guard; a refusal puts the switch back and says so on its row.
+            let refused = self.trust_refused.as_ref().filter(|(a, _)| a == address);
+            let mut trust = SettingRow::new("Let it connect without asking", scale).control(
+                toggle(device.trusted, scale).on_toggle_maybe(
+                    self.trusting.is_none().then(|| {
+                        let address = address.clone();
+                        move |on| Message::TrustToggled(address.clone(), on)
+                    }),
+                ),
+            );
+            if refused.is_some() {
+                trust = trust.hint(warning_hint("Couldn't change this", scale));
+            }
+            second.push(trust.into());
+        }
+        second.push(self.forget_row(device, scale, names));
+        [first, second]
+    }
+
+    /// Forget, on a row: at once, and a refusal said on that row.
+    fn forget_row<'a>(&'a self, device: &'a Device, scale: FontScale, names: bool) -> Element<'a, Message> {
+        let failed = self.forget_failed.as_ref().filter(|(a, _)| *a == device.address);
+        let mut row = SettingRow::new("Forget this device", scale).control(
+            secondary_button("Forget")
+                .on_press_maybe(self.forgetting.is_none().then(|| Message::ForgetPressed(device.address.clone()))),
+        );
+        if let Some((_, why)) = failed {
+            let mut lines = vec![warning_hint("Couldn't forget", scale)];
+            if names {
+                lines.push(config_line(why.clone(), scale).into());
+            }
+            if let Some(hint) = stacked(lines) {
+                row = row.hint(hint);
+            }
+        }
+        row.into()
     }
 }
 
 impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
-    /// The Bluetooth on/off row.
-    ///
-    /// `AdapterState::HardwareBlocked` gets no toggle at all: a rfkill
-    /// switch is what has to move, and a control that dispatches a D-Bus
-    /// call which can't possibly change anything is worse than no control.
-    /// `AdapterState::Changing` gets no toggle either, shown as busy
-    /// instead — flicking a checkbox while the real state is still
-    /// mid-transition is how it snaps back under the pointer.
-    fn adapter_row(&self, scale: FontScale) -> Element<'_, Message> {
-        let state = self.status.as_ref().map(|s| s.state);
-        debug_assert_eq!(
-            matches!(state, Some(AdapterState::HardwareBlocked) | Some(AdapterState::Changing)),
-            !adapter_offers_toggle(state),
-            "the toggle arm and the no-toggle arms below must stay in sync with this helper",
-        );
-        let adapter = match state {
-            Some(AdapterState::HardwareBlocked) => setting_row(
-                0,
-                "Bluetooth is off",
-                Some(
-                    hint_text(
-                        "A physical switch or Fn key is blocking the radio. \
-                         Hyprforge can't turn it back on from here.",
-                        scale,
-                    )
-                    .into(),
-                ),
-                Space::new(),
-                scale,
-            ),
-            Some(AdapterState::Changing) => {
-                setting_row(0, "Bluetooth", Some(hint_text("Changing…", scale).into()), Space::new(), scale)
-            }
-            Some(state) => setting_row(
-                0,
-                "Bluetooth",
-                None,
-                toggle(state == AdapterState::On, scale).on_toggle(Message::AdapterToggled),
-                scale,
-            ),
-            None => setting_row(0, "Bluetooth", Some(hint_text("Status unknown.", scale).into()), Space::new(), scale),
-        };
-        group("Bluetooth", vec![adapter, self.tray_row(1, scale)], scale)
-    }
-
-    /// The "show in tray" row. Same shape and same reasoning as
-    /// `network::NetworkModule::tray_row`.
-    fn tray_row(&self, index: usize, scale: FontScale) -> Element<'_, Message> {
-        match &self.tray_prefs {
-            Ok(prefs) => setting_row(
-                index,
-                "Show in tray",
-                None,
-                toggle(prefs.bluetooth, scale).on_toggle(Message::TrayToggled),
-                scale,
-            ),
-            Err(_) => setting_row(
-                index,
-                "Show in tray",
-                Some(hint_text("Unavailable — see the error above.", scale).into()),
-                Space::new(),
-                scale,
-            ),
-        }
-    }
-
-    /// Discovery: an explicit toggle, never implied by a refresh or by
-    /// opening the screen. See the comment on [`Message::ScanToggled`].
-    fn scan_row(&self, scale: FontScale) -> Element<'_, Message> {
-        let discovering = self.status.as_ref().is_some_and(|s| s.discovering);
-        group(
-            "Scan",
-            vec![setting_row(
-                0,
-                if discovering { "Scanning for devices…" } else { "Scan for devices" },
-                None,
-                toggle(discovering, scale).on_toggle(Message::ScanToggled),
-                scale,
-            )],
-            scale,
-        )
-    }
-
-    fn devices_section(&self, scale: FontScale) -> Element<'_, Message> {
-        if self.devices.is_empty() {
-            return column![
-                section_label("Devices", scale),
-                meta_text("No devices yet. Turn on Scan to look for nearby ones.", BASE_TEXT_SIZE, scale),
-            ]
-            .spacing(spacing::SM)
-            .into();
-        }
-        let rows = self
-            .devices
-            .iter()
-            .enumerate()
-            .map(|(i, device)| self.device_row(i, device, scale))
-            .collect();
-        group("Devices", rows, scale)
-    }
-
-    fn device_row<'a>(&'a self, index: usize, device: &'a Device, scale: FontScale) -> Element<'a, Message> {
-        // A device that has never told us its name shows its address, and
-        // presenting that as though it were a name is worse than saying
-        // plainly that no name is known yet — same reasoning `Device` docs
-        // give for keeping `alias` and `name` separate.
-        let name = if device.is_unnamed() {
-            format!("Unnamed device ({})", device.address)
-        } else {
-            device.alias.clone()
-        };
-
-        // The kind, and a green dot while connected — the dot the sidebar
-        // shows for this page, on the row that earns it.
-        let mut facts = row![hint_text(device.kind.label(), scale)]
-            .spacing(spacing::SM)
-            .align_y(Alignment::Center);
-        if device.connected {
-            facts = facts.push(status_dot(Tint::Success, scale)).push(hint_text("Connected", scale));
-        }
-
-        // `Device::unsupported_reason` is *not* read here on purpose: its
-        // "use bluetoothctl" string is stale now that pairing has a
-        // screen of its own, and it should be deleted from
-        // `hyprforge-bluetooth` in a follow-up (that crate is off limits
-        // for this change). An unpaired device gets a Pair button
-        // instead of an explanation, the same way a device with nothing
-        // else to offer used to get only text.
-        if !device.paired {
-            return setting_row(
-                index,
-                name,
-                Some(facts.into()),
-                secondary_button("Pair").on_press(Message::PairPressed(device.address.clone())),
-                scale,
-            );
-        }
-
-        let connect_action: Element<'_, Message> = if device.connected {
-            secondary_button("Disconnect")
-                .on_press(Message::DisconnectPressed(device.address.clone()))
-                .into()
-        } else {
-            secondary_button("Connect")
-                .on_press(Message::ConnectPressed(device.address.clone()))
-                .into()
-        };
-
-        // Trust as a labelled switch beside the buttons: it is a setting
-        // of the device, on or off, not a thing to include.
-        let address = device.address.clone();
-        let actions = row![
-            hint_text("Trust", scale),
-            toggle(device.trusted, scale).on_toggle(move |v| Message::TrustToggled(address.clone(), v)),
-            connect_action,
-            secondary_button("Forget").on_press(Message::ForgetPressed(device.address.clone())),
-        ]
-        .spacing(spacing::SM)
-        .align_y(Alignment::Center);
-
-        setting_row(index, name, Some(facts.into()), actions, scale)
-    }
-
     /// The pairing conversation, shaped like `network::join_dialog` —
     /// one dialog, appended below the device list while it's open.
     ///
@@ -872,17 +1321,6 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
 
         hero_card(Tint::Accent, body).into()
     }
-}
-
-/// A section label over a stack of striped rows — this page's groups.
-fn group<'a>(label: &str, rows: Vec<Element<'a, Message>>, scale: FontScale) -> Element<'a, Message> {
-    column![section_label(label, scale), setting_list(rows)].spacing(spacing::SM).into()
-}
-
-/// The page's content, padded like every other page so its first group
-/// sits a gap below the title the shell draws.
-fn padded(content: iced::widget::Column<'_, Message>) -> Element<'_, Message> {
-    iced::widget::container(content).padding(spacing::LG).width(Length::Fill).into()
 }
 
 /// Whether the pairing dialog should render a button that answers the
@@ -1068,42 +1506,47 @@ async fn relay<R: Pending>(
 /// The real backend, connected lazily.
 ///
 /// `BlueZBackend::connect()` is async and fallible (no system bus, no
-/// `bluetoothd`), but `App::new` — like every module's — builds its
-/// screens synchronously and hands back a `Task` for anything that has to
-/// wait. Wrapping the connection behind [`BluetoothBackend`] itself means
+/// `bluetoothd`), but `App::new` — like every module's — builds its screens
+/// synchronously and hands back a `Task` for anything that has to wait.
+/// Wrapping the connection behind [`BluetoothBackend`] itself means
 /// `BluetoothModule` never needs an `Option` for "not connected yet":
 /// connecting is just what the first call does.
+///
+/// **Every trait method the pages use is forwarded here.** One that is not falls
+/// through to the trait's default, which refuses — and for a real machine that
+/// is the only answer it would ever give. A test forwards each one to a mock.
 pub struct LazyBlueZBackend {
     /// Only a *successful* connection is cached.
     ///
-    /// This is the one rule `network::LazyNetworkManagerBackend`'s doc
-    /// comment exists to keep, copied here rather than re-derived: caching
-    /// a *failed* connect means `BluetoothError::Unavailable` — which
-    /// tells the user to run `systemctl start bluetooth` — keeps being
-    /// shown after they do exactly that, because nothing ever retries the
-    /// connection that failed once. The ten-second refresh runs the whole
-    /// time and cannot help, because it's calling through the same cached
-    /// failure. A dead end whose exit is printed on it is worse than one
-    /// without.
-    inner: tokio::sync::Mutex<Option<Arc<hyprforge_bluetooth::BlueZBackend>>>,
+    /// Caching a *failed* connect means `BluetoothError::Unavailable` keeps
+    /// being the answer after bluetoothd is started, because nothing ever
+    /// retries the connection that failed once. The ten-second poll runs the
+    /// whole time and cannot help, because it is calling through the same cached
+    /// failure.
+    inner: tokio::sync::Mutex<Option<Arc<dyn BluetoothBackend>>>,
 }
 
 impl LazyBlueZBackend {
     pub fn new() -> Self {
-        LazyBlueZBackend {
-            inner: tokio::sync::Mutex::new(None),
-        }
+        LazyBlueZBackend { inner: tokio::sync::Mutex::new(None) }
     }
 
-    /// The lock is held across the connect so that a burst of calls — the
-    /// refresh tick fires status and devices together — opens one bus
-    /// connection rather than two.
-    async fn get(&self) -> Result<Arc<hyprforge_bluetooth::BlueZBackend>, BluetoothError> {
+    /// Already connected to `backend`: for the test that asks what this
+    /// forwards, which cannot connect to the real BlueZ.
+    #[cfg(test)]
+    fn connected_to(backend: Arc<dyn BluetoothBackend>) -> Self {
+        LazyBlueZBackend { inner: tokio::sync::Mutex::new(Some(backend)) }
+    }
+
+    /// The lock is held across the connect so that a burst of calls — the poll
+    /// fires status and devices together — opens one bus connection rather than
+    /// two.
+    async fn get(&self) -> Result<Arc<dyn BluetoothBackend>, BluetoothError> {
         let mut slot = self.inner.lock().await;
         if let Some(backend) = slot.as_ref() {
             return Ok(backend.clone());
         }
-        let backend = Arc::new(hyprforge_bluetooth::BlueZBackend::connect().await?);
+        let backend: Arc<dyn BluetoothBackend> = Arc::new(hyprforge_bluetooth::BlueZBackend::connect().await?);
         *slot = Some(backend.clone());
         Ok(backend)
     }
@@ -1156,17 +1599,160 @@ impl BluetoothBackend for LazyBlueZBackend {
     async fn forget(&self, address: &Address) -> Result<(), BluetoothError> {
         self.get().await?.forget(address).await
     }
+
+    async fn battery(&self, address: &Address) -> Result<Option<u8>, BluetoothError> {
+        self.get().await?.battery(address).await
+    }
+}
+
+/// The states the render draws the pages in.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BluetoothFixture {
+    /// On: Keychron K3 connected, WH-1000XM5 paired, Pixel 9 nearby, looking.
+    Connected,
+    /// Switched off.
+    Off,
+    /// A switch or key on the computer turned it off.
+    HardOff,
+    /// BlueZ is not running.
+    NotRunning,
+    /// BlueZ answered: no adapter.
+    NoAdapter,
+    /// As `Connected`, but the reads did not answer: what was held stays.
+    NotAnswering,
+    /// Seven paired and six nearby: five, then "Show 2 more", and three, then "Show 3 more".
+    Many,
+}
+
+#[cfg(test)]
+impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
+    /// What the offscreen render shows. Invented; nothing here comes from this
+    /// machine or reaches a service — the messages are fed straight to `update`
+    /// and the tasks it returns are dropped.
+    pub(crate) fn render_fixture_state(&mut self, fixture: BluetoothFixture) {
+        use hyprforge_bluetooth::DeviceKind;
+        let device = |alias: &str, n: u8, kind: DeviceKind, paired: bool, connected: bool| Device {
+            address: Address::new(format!("00:00:00:00:00:{n:02x}")),
+            alias: alias.to_string(),
+            name: Some(alias.to_string()),
+            kind,
+            paired,
+            trusted: paired,
+            connected,
+            rssi: Some(-55),
+        };
+        let unnamed = Device {
+            address: Address::new("00:00:00:00:00:09"),
+            alias: "00-00-00-00-00-09".to_string(),
+            name: None,
+            kind: DeviceKind::Unknown,
+            paired: false,
+            trusted: false,
+            connected: false,
+            rssi: Some(-80),
+        };
+        let on = |discovering: bool| Status { state: AdapterState::On, discovering, alias: "adapter".into() };
+        let base = vec![
+            device("Keychron K3", 1, DeviceKind::Keyboard, true, true),
+            device("WH-1000XM5", 2, DeviceKind::Headphones, true, false),
+            device("Pixel 9", 3, DeviceKind::Phone, false, false),
+            unnamed,
+        ];
+        let unavailable = || LoadError::from(BluetoothError::Unavailable);
+        let loaded = match fixture {
+            BluetoothFixture::Connected | BluetoothFixture::NotAnswering => {
+                Loaded { status: Ok(on(true)), devices: Ok(base) }
+            }
+            BluetoothFixture::Off => Loaded {
+                status: Ok(Status { state: AdapterState::Off, discovering: false, alias: "adapter".into() }),
+                devices: Ok(base),
+            },
+            BluetoothFixture::HardOff => Loaded {
+                status: Ok(Status { state: AdapterState::HardwareBlocked, discovering: false, alias: "adapter".into() }),
+                devices: Ok(base),
+            },
+            BluetoothFixture::NotRunning => Loaded { status: Err(unavailable()), devices: Err(unavailable()) },
+            BluetoothFixture::NoAdapter => Loaded {
+                status: Err(LoadError::from(BluetoothError::NoAdapter)),
+                devices: Err(LoadError::from(BluetoothError::NoAdapter)),
+            },
+            BluetoothFixture::Many => {
+                let paired = ["Keychron K3", "WH-1000XM5", "Logi MX Master", "Echo Dot", "Apple Watch", "Switch Pro", "Tile Mate"];
+                let nearby = ["Pixel 9", "Galaxy Buds", "JBL Flip", "Kindle", "Fitbit", "Roku Remote"];
+                let mut devices: Vec<Device> = paired
+                    .iter()
+                    .enumerate()
+                    .map(|(n, name)| device(name, n as u8 + 1, DeviceKind::Headset, true, n == 0))
+                    .collect();
+                devices.extend(
+                    nearby.iter().enumerate().map(|(n, name)| device(name, n as u8 + 20, DeviceKind::Phone, false, false)),
+                );
+                Loaded { status: Ok(on(true)), devices: Ok(devices) }
+            }
+        };
+        let _ = self.update(Message::Polled(self.generation, Box::new(loaded)));
+        if fixture == BluetoothFixture::NotAnswering {
+            let timed_out = || LoadError::from(BluetoothError::TimedOut(Duration::from_secs(5)));
+            let _ = self.update(Message::Polled(
+                self.generation,
+                Box::new(Loaded { status: Err(timed_out()), devices: Err(timed_out()) }),
+            ));
+        }
+    }
+
+    /// The page open on `fixture`, as `sync_viewing` leaves it.
+    pub(crate) fn render_fixture_open(&mut self, fixture: BluetoothFixture) {
+        self.render_fixture_state(fixture);
+        let _ = self.update(Message::Viewing(true));
+    }
+
+    /// The page left: the next picture is of a fresh visit.
+    pub(crate) fn render_fixture_leave(&mut self) {
+        let _ = self.update(Message::Viewing(false));
+    }
+
+    /// The device WH-1000XM5's page, open.
+    pub(crate) fn render_fixture_device(&mut self) {
+        self.render_fixture_state(BluetoothFixture::Connected);
+        let _ = self.update(Message::OpenDevice(Address::new("00:00:00:00:00:02")));
+    }
+
+    /// What Home shows of Bluetooth: an adapter that is on and one connected keyboard.
+    pub(crate) fn render_fixture(&mut self) {
+        self.render_fixture_state(BluetoothFixture::Connected);
+    }
+
+    pub(crate) fn is_viewing(&self) -> bool {
+        self.viewing
+    }
+
+    /// Where this page's discovery stands: "off", "starting", "on" or
+    /// "stopping". A stop is asked for exactly when it leaves "on".
+    pub(crate) fn discovery_state(&self) -> &'static str {
+        match self.discovery {
+            Discovery::Off => "off",
+            Discovery::Starting => "starting",
+            Discovery::On => "on",
+            Discovery::Stopping => "stopping",
+        }
+    }
+
+    pub(crate) fn is_bluetooth_outlined(&self) -> bool {
+        reveal::is_outlined(&self.highlight, Row::Bluetooth, Instant::now())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::testing::outputs;
     use hyprforge_bluetooth::backend::mock::MockBackend;
     use hyprforge_bluetooth::DeviceKind;
 
-    fn device(alias: &str, addr: &str, paired: bool, connected: bool) -> Device {
+    fn device(alias: &str, n: u8, paired: bool, connected: bool) -> Device {
         Device {
-            address: Address::new(addr),
+            address: Address::new(format!("00:00:00:00:00:{n:02x}")),
             alias: alias.to_string(),
             name: Some(alias.to_string()),
             kind: DeviceKind::Headset,
@@ -1177,492 +1763,919 @@ mod tests {
         }
     }
 
-    fn status(state: AdapterState, discovering: bool) -> Status {
-        Status { state, discovering, alias: "mock-adapter".to_string() }
+    fn address(n: u8) -> Address {
+        Address::new(format!("00:00:00:00:00:{n:02x}"))
     }
 
-    /// BlueZ answering "no adapter" after there was one clears what the
-    /// module held — this page's status and devices, and Home's row with
-    /// them — and a load that merely failed leaves Home saying nothing.
-    #[test]
-    fn no_adapter_clears_a_stale_status_and_a_failed_load_leaves_home_silent() {
-        use crate::states::Reading;
-        with_temp_config(|_| {
-            let (mut m, _backend) = module();
-            let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![device("K3", "AA:00", true, true)])));
-            assert!(matches!(m.reading(), Reading::Ready(Some(_))));
+    fn unnamed(n: u8, paired: bool) -> Device {
+        Device {
+            alias: format!("00-00-00-00-00-{n:02x}"),
+            name: None,
+            ..device("x", n, paired, false)
+        }
+    }
 
-            let timed_out = LoadError::from(BluetoothError::TimedOut(std::time::Duration::from_secs(5)));
-            let _ = m.update(Message::Loaded(Loaded { status: Err(timed_out), devices: Ok(vec![]) }));
-            assert_eq!(m.reading(), Reading::Silent, "no stale name, and the row stays");
-
-            let none = || LoadError::from(BluetoothError::NoAdapter);
-            let _ = m.update(Message::Loaded(Loaded { status: Err(none()), devices: Err(none()) }));
-            assert_eq!(m.reading(), Reading::Ready(None), "BlueZ said there is no adapter");
-            assert!(m.status.is_none() && m.devices.is_empty(), "nothing held from the adapter that went");
-        });
+    fn status(state: AdapterState, discovering: bool) -> Status {
+        Status { state, discovering, alias: "mock-adapter".to_string() }
     }
 
     fn loaded(status: Status, devices: Vec<Device>) -> Loaded {
         Loaded { status: Ok(status), devices: Ok(devices) }
     }
 
-    /// Builds a module with a fresh `MockBackend`, returning both — the
-    /// backend is kept so a test can inspect what the module actually
-    /// called it with, which a synchronous `update()` call can't show by
-    /// itself.
+    fn timed_out() -> LoadError {
+        LoadError::from(BluetoothError::TimedOut(Duration::from_secs(5)))
+    }
+
+    fn refused(why: &str) -> LoadError {
+        LoadError::from(BluetoothError::Refused(why.to_string()))
+    }
+
+    /// A poll under the generation the module is at: what a normal poll is.
+    fn poll(m: &BluetoothModule<MockBackend>, loaded: Loaded) -> Message {
+        Message::Polled(m.generation, Box::new(loaded))
+    }
+
+    /// A module with a fresh `MockBackend`, returning both: the backend is kept
+    /// so a test can see what the module asked it.
     fn module() -> (BluetoothModule<MockBackend>, Arc<MockBackend>) {
         let backend = Arc::new(MockBackend::new());
         let (module, _task) = BluetoothModule::new(Arc::clone(&backend));
         (module, backend)
     }
 
-    /// Isolated config home and greeter export dir — see
-    /// [`crate::modules::with_temp_env`].
-    fn with_temp_config<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
-        crate::modules::with_temp_env(f)
-    }
-
-    // --- tray preferences -------------------------------------------------
-
-    /// A missing `tray.toml` is first run: both icons read as shown, and
-    /// nothing about it is reported as an error.
-    #[test]
-    fn a_missing_tray_toml_is_first_run_and_reads_as_shown() {
-        with_temp_config(|_dir| {
-            let (m, _backend) = module();
-            let prefs = m.tray_prefs.as_ref().expect("a missing file is defaults, not an error");
-            assert!(prefs.network);
-            assert!(prefs.bluetooth);
-            assert!(m.error.is_none(), "a first run is not a load failure");
-        });
-    }
-
-    /// A `tray.toml` that exists and will not parse must be reported in
-    /// this screen's error banner too, and a toggle afterwards must not
-    /// overwrite it — the same property `network.rs` pins for its own
-    /// screen.
-    #[test]
-    fn an_unreadable_tray_toml_is_reported_and_not_overwritten_by_a_toggle() {
-        with_temp_config(|dir| {
-            let tray_toml = dir.join("hyprforge").join("tray.toml");
-            std::fs::create_dir_all(tray_toml.parent().unwrap()).unwrap();
-            std::fs::write(&tray_toml, "bluetooth = yes please\n").unwrap();
-
-            let (mut m, _backend) = module();
-            assert!(m.tray_prefs.is_err(), "a malformed file must not be treated as defaults");
-            assert!(
-                m.error.as_ref().is_some_and(|e| e.contains("tray.toml")),
-                "the failure must reach the screen's own error banner, got {:?}",
-                m.error
-            );
-
-            let before = std::fs::read_to_string(&tray_toml).unwrap();
-            let _ = m.update(Message::TrayToggled(false));
-            let after = std::fs::read_to_string(&tray_toml).unwrap();
-            assert_eq!(before, after, "a toggle must never overwrite a file it could not read");
-        });
-    }
-
-    /// The distinction `hyprforge-bluetooth` exists to keep, one layer up:
-    /// a daemon that isn't running must not render as an empty device list
-    /// on this screen either.
-    #[test]
-    fn an_unavailable_bluez_shows_its_message_rather_than_an_empty_device_list() {
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(Loaded {
-            status: Err(LoadError::from(BluetoothError::Unavailable)),
-            devices: Err(LoadError::from(BluetoothError::Unavailable)),
-        }));
-        assert!(m.unavailable.as_ref().is_some_and(|msg| msg.contains("isn't running")));
-        assert!(m.devices.is_empty(), "no devices to show while the daemon is gone");
-        let _ = m.view(FontScale::default());
-    }
-
-    /// The property `adapter_row` is built around: a rfkill switch is what
-    /// has to move, and no control here can do that.
-    #[test]
-    fn a_hardware_blocked_adapter_does_not_offer_a_toggle_that_cannot_work() {
-        assert!(!adapter_offers_toggle(Some(AdapterState::HardwareBlocked)));
-        assert!(adapter_offers_toggle(Some(AdapterState::On)));
-        assert!(adapter_offers_toggle(Some(AdapterState::Off)));
-
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded(
-            status(AdapterState::HardwareBlocked, false),
-            Vec::new(),
-        )));
-        // Toggling it must be a no-op even if some stray message reaches
-        // update — the view not rendering a control is not the only guard.
-        let task = m.update(Message::AdapterToggled(true));
-        assert_eq!(task.units(), 0, "a hardware-blocked adapter must dispatch nothing");
-        let _ = m.view(FontScale::default());
-    }
-
-    /// Unpaired devices are listed — a missing device is a bug report —
-    /// but this screen can't connect to them without a pairing agent, and
-    /// has to say why rather than pretend the row is like any other.
-    #[test]
-    fn an_unpaired_device_is_listed_but_offers_no_connect_action_and_says_why() {
-        let (mut m, _backend) = module();
-        let stranger = device("Stranger", "AA:BB:CC:DD:EE:01", false, false);
-        assert!(!stranger.paired, "precondition: this device has never been paired");
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![stranger.clone()])));
-        assert_eq!(m.devices.len(), 1, "still listed");
-
-        let task = m.update(Message::ConnectPressed(stranger.address.clone()));
-        assert_eq!(task.units(), 0, "connecting an unpaired device must not reach the backend");
-        let _ = m.view(FontScale::default());
-    }
-
-    /// Entering the screen builds the module and kicks off `status` and
-    /// `devices` only — never a discovery session. Discovery costs battery
-    /// and airtime on both ends and must be a deliberate click.
-    #[test]
-    fn entering_the_screen_does_not_start_discovery() {
-        let (_m, backend) = module();
-        assert!(
-            backend.discovery_calls.lock().unwrap().is_empty(),
-            "the module's own constructor must never call set_discovery"
-        );
-    }
-
-    /// Powering the adapter off also ends discovery on the backend's side
-    /// (see `MockBackend::set_powered`) — the screen must reflect that
-    /// truthfully rather than keep showing "Scanning…" over a radio that
-    /// is now off.
-    #[test]
-    fn powering_the_adapter_off_does_not_leave_the_screen_claiming_to_be_scanning() {
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, true), Vec::new())));
-        assert!(m.status.as_ref().unwrap().discovering);
-
-        let _ = m.update(Message::AdapterSet(Ok(())));
-        // AdapterSet(Ok(..)) triggers a refresh; simulate what that refresh
-        // would see now that the backend has turned the radio off.
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::Off, false), Vec::new())));
-        assert!(!m.status.as_ref().unwrap().discovering);
-        let _ = m.view(FontScale::default());
-    }
-
-    /// Connecting a paired device has to be reflected immediately — waiting
-    /// for the next poll would leave a device the user just told the app
-    /// to connect showing as disconnected for up to ten seconds. `update`
-    /// runs synchronously and the D-Bus call itself only happens once the
-    /// `Task` it returns is polled by iced's executor, which a unit test
-    /// never drives — so this delivers the `Connected` outcome directly,
-    /// the same way `network.rs`'s join-failure tests do for `Connected`.
-    #[test]
-    fn connecting_a_paired_device_updates_the_row() {
-        let (mut m, _backend) = module();
-        let paired = device("Headset", "AA:BB:CC:DD:EE:02", true, false);
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![paired.clone()])));
-        assert!(!m.devices[0].connected);
-
-        let _ = m.update(Message::ConnectPressed(paired.address.clone()));
-        let _ = m.update(Message::Connected(paired.address.clone(), Ok(())));
-        assert!(m.devices[0].connected, "the row must show connected without waiting on the next poll");
-    }
-
-    /// Forgetting has to be reflected immediately, not after the next poll.
-    #[test]
-    fn forgetting_a_device_removes_it_from_the_list() {
-        let (mut m, _backend) = module();
-        let paired = device("Headset", "AA:BB:CC:DD:EE:03", true, false);
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![paired.clone()])));
-        assert_eq!(m.devices.len(), 1);
-
-        let _ = m.update(Message::Forgotten(paired.address.clone(), Ok(())));
-        assert!(m.devices.is_empty());
-    }
-
-    /// A refused action — the mock's stand-in for BlueZ saying no — must
-    /// report why and leave the device exactly where it was, not vanish it
-    /// or silently pretend the action worked.
-    #[test]
-    fn a_refused_action_reports_why_and_leaves_the_device_in_place() {
+    /// A module BlueZ has answered for, with the adapter on.
+    fn answered(devices: Vec<Device>) -> (BluetoothModule<MockBackend>, Arc<MockBackend>) {
         let (mut m, backend) = module();
-        let paired = device("Headset", "AA:BB:CC:DD:EE:04", true, false);
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![paired.clone()])));
-
-        *backend.refuse.lock().unwrap() = Some("device is off".to_string());
-        let _ = m.update(Message::Connected(
-            paired.address.clone(),
-            Err(LoadError::from(BluetoothError::Refused("device is off".to_string()))),
-        ));
-
-        assert!(m.error.as_ref().is_some_and(|e| e.contains("device is off")));
-        assert_eq!(m.devices.len(), 1, "still there");
-        assert!(!m.devices[0].connected, "a refused connect must not be shown as connected");
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), devices)));
+        (m, backend)
     }
 
-    /// Every state the screen can be in has to build without panicking:
-    /// loading, unavailable, hardware-blocked, powered-off, and a
-    /// populated list mixing paired, connected, and unpaired devices.
-    #[test]
-    fn the_screen_builds_in_every_state() {
+    fn fixture(which: BluetoothFixture) -> BluetoothModule<MockBackend> {
         let (mut m, _backend) = module();
-        let scale = FontScale::default();
-        let _ = m.view(scale); // loading
+        m.render_fixture_state(which);
+        m
+    }
 
-        let _ = m.update(Message::Loaded(Loaded {
-            status: Err(LoadError::from(BluetoothError::Unavailable)),
-            devices: Err(LoadError::from(BluetoothError::Unavailable)),
+    fn simulator(element: Element<'_, Message>) -> iced_test::Simulator<'_, Message> {
+        iced_test::Simulator::with_size(iced::Settings::default(), iced::Size::new(900.0, 1800.0), element)
+    }
+
+    fn page(m: &BluetoothModule<MockBackend>, names: bool) -> Element<'_, Message> {
+        m.bluetooth_page(FontScale::default(), names, Instant::now())
+    }
+
+    fn says(element: Element<'_, Message>, text: &str) -> bool {
+        simulator(element).find(text).is_ok()
+    }
+
+    fn pressing(element: Element<'_, Message>, text: &str) -> Vec<Message> {
+        let mut sim = simulator(element);
+        sim.click(text).unwrap_or_else(|_| panic!("a row or button saying {text:?}"));
+        sim.into_messages().collect()
+    }
+
+    fn y_of(element: Element<'_, Message>, text: &str) -> f32 {
+        let mut sim = simulator(element);
+        crate::modules::testing::row_y(&mut sim, text)
+    }
+
+    fn rows(m: &BluetoothModule<MockBackend>) -> usize {
+        m.bluetooth_rows(FontScale::default(), false, Instant::now()).len()
+    }
+
+    // --- what the page draws before and instead of the devices --------------------
+
+    #[test]
+    fn the_bluetooth_page_draws_nothing_but_its_title_until_bluez_answers() {
+        let (m, _backend) = module();
+        assert_eq!(rows(&m), 0);
+        assert!(m.nearby_rows(FontScale::default(), true).is_empty());
+        assert!(!says(page(&m, true), "Loading\u{2026}"), "no placeholder either");
+        assert!(m.search_entries().is_empty());
+    }
+
+    #[test]
+    fn bluez_not_running_is_one_plain_row_that_names_no_program_or_command() {
+        let m = fixture(BluetoothFixture::NotRunning);
+        for names in [false, true] {
+            assert_eq!(m.bluetooth_rows(FontScale::default(), names, Instant::now()).len(), 1);
+            assert!(says(page(&m, names), NOT_RUNNING));
+        }
+        for forbidden in ["BlueZ", "bluetoothd", "systemctl", "bluetoothctl", "`"] {
+            assert!(!NOT_RUNNING.contains(forbidden), "{forbidden:?} in the sentence");
+        }
+        assert!(m.nearby_rows(FontScale::default(), true).is_empty(), "nothing else is drawn");
+        assert_eq!(m.reading(), crate::states::Reading::NotRunning);
+    }
+
+    #[test]
+    fn without_an_adapter_the_page_says_this_computer_has_no_bluetooth() {
+        let m = fixture(BluetoothFixture::NoAdapter);
+        assert_eq!(rows(&m), 1);
+        assert!(says(page(&m, false), "This computer has no Bluetooth"), "in exactly these words");
+        assert!(m.search_entries().is_empty());
+        assert_eq!(m.reading(), crate::states::Reading::Ready(None));
+    }
+
+    #[test]
+    fn a_hard_blocked_adapter_has_no_switch_and_says_a_switch_or_key_turned_it_off() {
+        assert!(!adapter_offers_toggle(Some(AdapterState::HardwareBlocked)));
+        assert!(adapter_offers_toggle(Some(AdapterState::On)) && adapter_offers_toggle(Some(AdapterState::Off)));
+        let mut m = fixture(BluetoothFixture::HardOff);
+        assert!(says(page(&m, false), "Turned off by a switch or key on this computer"));
+        assert!(says(page(&m, false), "Off"));
+        assert_eq!(rows(&m), 1, "no devices under it");
+        // A stray message cannot send what the page did not offer.
+        assert_eq!(m.update(Message::AdapterToggled(true)).units(), 0);
+        assert!(!m.adapter_busy);
+    }
+
+    #[test]
+    fn while_switching_the_switch_shows_where_it_is_going_and_says_turning_on_when_this_page_asked() {
+        let (mut m, _backend) = module();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Off, false), vec![])));
+        assert!(m.update(Message::AdapterToggled(true)).units() > 0);
+        assert!(m.adapter_busy);
+        assert!(says(page(&m, false), "Turning on\u{2026}"));
+        // Pressed again while the call is out and the adapter still reads Off: not taken.
+        let (mut busy, _backend) = module();
+        let _ = busy.update(poll(&busy, loaded(status(AdapterState::Off, false), vec![])));
+        let _ = busy.update(Message::AdapterToggled(true));
+        assert_eq!(busy.update(Message::AdapterToggled(false)).units(), 0, "the first call is still out");
+        assert_eq!(busy.adapter_asked, Some(true));
+        // BlueZ reports it mid-flight: still where this page is sending it.
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Changing, false), vec![])));
+        assert!(says(page(&m, false), "Turning on\u{2026}"));
+        // And not pressable: a second press is not taken.
+        assert_eq!(m.update(Message::AdapterToggled(false)).units(), 0);
+        assert_eq!(m.adapter_asked, Some(true), "the first is still what is asked");
+        // Off the other way, in the other words.
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::AdapterToggled(false));
+        assert!(says(page(&m, false), "Turning off\u{2026}"));
+    }
+
+    #[test]
+    fn a_change_this_page_did_not_ask_for_says_changing() {
+        let (mut m, _backend) = module();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Changing, false), vec![])));
+        assert!(says(page(&m, false), "Changing\u{2026}"));
+        assert!(!says(page(&m, false), "Turning on\u{2026}") && !says(page(&m, false), "Turning off\u{2026}"));
+        assert_eq!(m.update(Message::AdapterToggled(true)).units(), 0, "and there is no switch to press");
+    }
+
+    #[test]
+    fn a_refused_switch_goes_back_and_says_couldnt_turn_bluetooth_on() {
+        let (mut m, _backend) = module();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Off, false), vec![])));
+        let _ = m.update(Message::AdapterToggled(true));
+        let _ = m.update(Message::AdapterSet(Err(refused("no"))));
+        assert!(!m.adapter_busy, "it can be pressed again");
+        assert_eq!(m.status.as_ref().unwrap().state, AdapterState::Off, "and it is where it was");
+        assert!(says(page(&m, false), "Couldn't turn Bluetooth on"));
+        assert!(!says(page(&m, true), "no"), "the library's words are not on the row");
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::AdapterToggled(false));
+        let _ = m.update(Message::AdapterSet(Err(refused("no"))));
+        assert!(says(page(&m, false), "Couldn't turn Bluetooth off"));
+        // The next attempt clears it.
+        let _ = m.update(Message::AdapterToggled(false));
+        assert!(!says(page(&m, false), "Couldn't turn Bluetooth off"));
+    }
+
+    #[test]
+    fn a_poll_asked_before_the_switch_moved_cannot_move_it_back() {
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::AdapterToggled(false));
+        let _ = m.update(Message::AdapterSet(Ok(())));
+        assert_eq!(m.status.as_ref().unwrap().state, AdapterState::Off);
+        let _ = m.update(Message::Polled(0, Box::new(loaded(status(AdapterState::On, false), vec![]))));
+        assert_eq!(m.status.as_ref().unwrap().state, AdapterState::Off, "the late answer was dropped");
+    }
+
+    // --- the devices ----------------------------------------------------------------
+
+    #[test]
+    fn paired_devices_come_connected_first_then_by_name_each_with_one_verb_and_a_chevron() {
+        let m = fixture(BluetoothFixture::Connected);
+        let at = |text: &str| y_of(page(&m, false), text);
+        assert!(at("Keychron K3") < at("WH-1000XM5") && at("WH-1000XM5") < at("Pixel 9"), "paired, then nearby");
+        assert!(says(page(&m, false), "Connected") && says(page(&m, false), "Not connected"));
+        // One verb each: Disconnect for the connected, Connect for the other.
+        assert!(says(page(&m, false), "Disconnect") && says(page(&m, false), "Connect"));
+        let sent = pressing(page(&m, false), "Disconnect");
+        assert!(matches!(&sent[..], [Message::DisconnectPressed(a)] if *a == address(1)), "{sent:?}");
+        let sent = pressing(page(&m, false), "Connect");
+        assert!(matches!(&sent[..], [Message::ConnectPressed(a)] if *a == address(2)), "{sent:?}");
+        // The row is a link to the device's own page.
+        let sent = pressing(page(&m, false), "WH-1000XM5");
+        assert!(matches!(&sent[..], [Message::OpenDevice(a)] if *a == address(2)), "{sent:?}");
+        assert_eq!(opens(&sent[0]), Some(Page::BluetoothDevice));
+        assert_eq!(opens(&Message::Refresh), None);
+        // By name, connected first.
+        let (m, _backend) = answered(vec![
+            device("Zed", 1, true, false),
+            device("alpha", 2, true, false),
+            device("Mid", 3, true, true),
+        ]);
+        let order: Vec<String> = m.paired_in_order().iter().map(|d| d.alias.clone()).collect();
+        assert_eq!(order, ["Mid", "alpha", "Zed"]);
+    }
+
+    #[test]
+    fn nearby_devices_that_have_not_said_their_name_are_not_listed() {
+        let m = fixture(BluetoothFixture::Connected);
+        assert!(says(page(&m, true), "Pixel 9"));
+        // Three rows besides the dim one: the switch's list holds three, nearby one.
+        assert_eq!(m.nearby_rows(FontScale::default(), false).len(), 2, "Pixel 9 and the dim row: the unnamed one is not there");
+        for shown in ["Unnamed device", "00-00-00-00-00-09"] {
+            assert!(!says(page(&m, true), shown), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_paired_device_without_a_name_is_called_unnamed_device_and_never_its_address() {
+        let (m, _backend) = answered(vec![unnamed(7, true)]);
+        assert!(says(page(&m, false), "Unnamed device"));
+        assert!(!says(page(&m, false), "00-00-00-00-00-07") && !says(page(&m, false), "00:00:00:00:00:07"));
+        // A device the person named, with no name of its own, keeps its alias.
+        let mut aliased = unnamed(8, true);
+        aliased.alias = "Desk speaker".to_string();
+        assert_eq!(shown_name(&aliased), "Desk speaker");
+    }
+
+    #[test]
+    fn no_hardware_address_is_drawn_unless_config_names_are_shown() {
+        let m = fixture(BluetoothFixture::Connected);
+        for needle in ["00:00:00:00:00:01", "00:00:00:00:00:02", "00:00:00:00:00:03"] {
+            assert!(!says(page(&m, false), needle), "{needle:?} without config names");
+            assert!(says(page(&m, true), needle), "{needle:?} behind Show config names");
+        }
+        let device_page = |names| {
+            let mut m = fixture(BluetoothFixture::Connected);
+            let _ = m.update(Message::OpenDevice(address(2)));
+            (says(m.device_page(FontScale::default(), names), "00:00:00:00:00:02"), m.subject_name())
+        };
+        assert!(!device_page(false).0, "nor on the device's page");
+        assert_eq!(device_page(false).1.as_deref(), Some("WH-1000XM5"));
+    }
+
+    #[test]
+    fn a_device_that_failed_to_connect_says_couldnt_connect_until_the_next_attempt() {
+        let (mut m, _backend) = answered(vec![device("Headset", 2, true, false)]);
+        let _ = m.update(Message::ConnectPressed(address(2)));
+        assert!(says(page(&m, false), "Connecting\u{2026}"));
+        let _ = m.update(Message::Connected(address(2), Err(refused("device is off"))));
+        assert!(says(page(&m, false), "Couldn't connect"), "said on its own row");
+        assert!(!says(page(&m, false), "device is off"), "the library's words are not on it");
+        assert!(says(page(&m, true), "00:00:00:00:00:02 \u{b7} device is off"), "only behind Show config names");
+        assert!(!m.devices[0].connected, "and it is not shown as connected");
+        let _ = m.update(Message::ConnectPressed(address(2)));
+        assert!(!says(page(&m, false), "Couldn't connect"), "the next attempt clears it");
+    }
+
+    #[test]
+    fn a_second_press_on_a_device_while_its_verb_runs_does_nothing() {
+        let (mut m, _backend) = answered(vec![device("Headset", 2, true, false), device("Other", 3, true, false)]);
+        assert!(m.update(Message::ConnectPressed(address(2))).units() > 0);
+        assert_eq!(m.update(Message::ConnectPressed(address(2))).units(), 0, "the same device");
+        assert_eq!(m.update(Message::DisconnectPressed(address(2))).units(), 0, "or its opposite");
+        assert!(m.update(Message::ConnectPressed(address(3))).units() > 0, "another device is its own");
+        // A stray press for a device that is not paired reaches nothing.
+        let (mut m, _backend) = answered(vec![device("Stranger", 4, false, false)]);
+        assert_eq!(m.update(Message::ConnectPressed(address(4))).units(), 0);
+    }
+
+    #[test]
+    fn a_poll_asked_before_a_connect_finished_cannot_put_the_old_state_back() {
+        let (mut m, _backend) = answered(vec![device("Headset", 2, true, false)]);
+        let _ = m.update(Message::ConnectPressed(address(2)));
+        let _ = m.update(Message::Connected(address(2), Ok(())));
+        assert!(m.devices[0].connected);
+        let _ = m.update(Message::Polled(0, Box::new(loaded(status(AdapterState::On, false), vec![device("Headset", 2, true, false)]))));
+        assert!(m.devices[0].connected, "the late answer was dropped");
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![device("Headset", 2, true, false)])));
+        assert!(!m.devices[0].connected, "one asked after it is believed");
+    }
+
+    #[test]
+    fn five_paired_then_show_n_more_and_three_nearby_then_show_n_more() {
+        let mut m = fixture(BluetoothFixture::Many);
+        m.render_fixture_state(BluetoothFixture::Many);
+        let first = || m.bluetooth_rows(FontScale::default(), false, Instant::now()).len();
+        assert_eq!(first(), 1 + 5 + 1, "the switch, five, and the row that shows the rest");
+        assert!(says(page(&m, false), "Show 2 more") && says(page(&m, false), "Show 3 more"));
+        let nearby = m.nearby_rows(FontScale::default(), false).len();
+        assert_eq!(nearby, 3 + 1 + 1, "three, the row that shows the rest, and looking");
+        let _ = m.update(Message::ShowMorePaired);
+        assert!(!says(page(&m, false), "Show 2 more") && says(page(&m, false), "Show 3 more"));
+        let _ = m.update(Message::ShowMoreNearby);
+        assert!(!says(page(&m, false), "more"));
+        // Folded again when the page is left.
+        let _ = m.update(Message::Viewing(true));
+        let _ = m.update(Message::Viewing(false));
+        assert!(says(page(&m, false), "Show 2 more") && says(page(&m, false), "Show 3 more"));
+    }
+
+    // --- looking for devices, while the page is open ------------------------------
+
+    #[test]
+    fn opening_the_page_with_bluetooth_on_starts_looking_and_leaving_stops_only_what_it_started() {
+        let (mut m, backend) = answered(vec![]);
+        let sent = outputs(m.update(Message::Viewing(true)));
+        assert_eq!(*backend.discovery_calls.lock().unwrap(), [true], "asked once, on opening");
+        for message in sent {
+            let _ = outputs(m.update(message));
+        }
+        assert_eq!(m.discovery_state(), "on");
+        // Polled, refreshed, told again: still the one.
+        let _ = outputs(m.update(Message::Refresh));
+        let _ = outputs(m.update(poll(&m, loaded(status(AdapterState::On, true), vec![]))));
+        assert_eq!(m.update(Message::Viewing(true)).units(), 0);
+        assert_eq!(*backend.discovery_calls.lock().unwrap(), [true], "not started twice");
+        // Leaving stops it.
+        let sent = outputs(m.update(Message::Viewing(false)));
+        assert_eq!(*backend.discovery_calls.lock().unwrap(), [true, false]);
+        for message in sent {
+            let _ = outputs(m.update(message));
+        }
+        assert_eq!(m.discovery_state(), "off");
+        // Leaving again stops nothing: it has nothing of its own running.
+        assert_eq!(m.update(Message::Viewing(false)).units(), 0);
+        assert_eq!(*backend.discovery_calls.lock().unwrap(), [true, false]);
+    }
+
+    #[test]
+    fn with_the_adapter_off_nothing_is_started_and_nothing_is_stopped_that_was_never_started() {
+        let (mut m, backend) = answered(vec![]);
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Off, false), vec![])));
+        let _ = outputs(m.update(Message::Viewing(true)));
+        assert!(backend.discovery_calls.lock().unwrap().is_empty(), "the adapter is off: nothing is asked");
+        let _ = outputs(m.update(Message::Viewing(false)));
+        assert!(backend.discovery_calls.lock().unwrap().is_empty(), "and nothing is stopped that was never started");
+    }
+
+    /// Somebody else is already looking (another program asked): this page's own
+    /// start is refused, so the session is not ours — and leaving must not end
+    /// theirs.
+    #[test]
+    fn a_discovery_somebody_else_started_is_not_stopped_by_leaving() {
+        let (mut m, backend) = module();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, true), vec![])));
+        *backend.refuse.lock().unwrap() = Some("Operation already in progress".to_string());
+        let sent = outputs(m.update(Message::Viewing(true)));
+        assert!(sent.iter().any(|m| matches!(m, Message::DiscoverySet(true, Err(_)))), "the start was asked, and refused");
+        for message in sent {
+            let _ = outputs(m.update(message));
+        }
+        assert_eq!(m.discovery_state(), "off", "it is not ours");
+        *backend.refuse.lock().unwrap() = None;
+        let left = outputs(m.update(Message::Viewing(false)));
+        assert!(left.is_empty(), "leaving sends no stop");
+        let closed = outputs(m.update(Message::Viewing(false)));
+        assert!(closed.is_empty(), "nor does the window closing");
+        assert!(backend.discovery_calls.lock().unwrap().is_empty(), "the adapter was never asked to stop");
+    }
+
+    #[test]
+    fn a_stop_that_fails_leaves_the_session_ours_so_the_next_leave_or_the_window_closing_asks_again() {
+        let (mut m, backend) = answered(vec![]);
+        for message in outputs(m.update(Message::Viewing(true))) {
+            let _ = outputs(m.update(message));
+        }
+        assert_eq!(m.discovery_state(), "on");
+        // Leave; the stop does not land (a timeout).
+        let _ = outputs(m.update(Message::Viewing(false)));
+        assert_eq!(m.discovery_state(), "stopping");
+        let task = m.update(Message::DiscoverySet(false, Err(timed_out())));
+        assert_eq!(task.units(), 0, "not retried on a timer");
+        assert_eq!(m.discovery_state(), "on", "BlueZ may still be looking, so it is still ours");
+        // The window closing asks again.
+        let sent = outputs(m.update(Message::Viewing(false)));
+        assert_eq!(*backend.discovery_calls.lock().unwrap(), [true, false, false], "a second stop was asked for");
+        assert!(matches!(sent[..], [Message::DiscoverySet(false, Ok(()))]));
+        for message in sent {
+            let _ = outputs(m.update(message));
+        }
+        assert_eq!(m.discovery_state(), "off");
+        // An answer that says nothing was running is the end of it.
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::Viewing(true));
+        let _ = m.update(Message::DiscoverySet(true, Ok(())));
+        let _ = m.update(Message::Viewing(false));
+        let _ = m.update(Message::DiscoverySet(false, Err(refused("org.bluez.Error.Failed: No discovery started"))));
+        assert_eq!(m.discovery_state(), "off");
+        // And the next visit does not start on top of a session that is still ours.
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::Viewing(true));
+        let _ = m.update(Message::DiscoverySet(true, Ok(())));
+        let _ = m.update(Message::Viewing(false));
+        let _ = m.update(Message::DiscoverySet(false, Err(timed_out())));
+        let _ = m.update(Message::Viewing(true));
+        assert_eq!(m.discovery_state(), "on", "looking carries on; nothing is started twice");
+    }
+
+    #[test]
+    fn leaving_while_the_start_is_still_in_flight_stops_it_when_it_lands() {
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::Viewing(true));
+        assert_eq!(m.discovery_state(), "starting");
+        assert_eq!(m.update(Message::Viewing(false)).units(), 0, "nothing to stop yet");
+        let stop = m.update(Message::DiscoverySet(true, Ok(())));
+        assert!(stop.units() > 0, "it is stopped the moment it lands");
+        assert_eq!(m.discovery_state(), "stopping");
+    }
+
+    #[test]
+    fn coming_back_before_a_stop_lands_looks_again() {
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::Viewing(true));
+        let _ = m.update(Message::DiscoverySet(true, Ok(())));
+        let _ = m.update(Message::Viewing(false));
+        assert_eq!(m.discovery_state(), "stopping");
+        assert!(m.update(Message::Viewing(true)).units() > 0, "a refresh");
+        assert_eq!(m.discovery_state(), "stopping", "not started on top of a stop");
+        let again = m.update(Message::DiscoverySet(false, Ok(())));
+        assert!(again.units() > 0, "and started once the stop has landed, because this visit looks");
+        assert_eq!(m.discovery_state(), "starting");
+    }
+
+    #[test]
+    fn a_failed_start_is_not_tried_again_that_visit_and_shows_nothing() {
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::Viewing(true));
+        let _ = m.update(Message::DiscoverySet(true, Err(refused("busy"))));
+        assert_eq!(m.discovery_state(), "off");
+        assert_eq!(m.update(poll(&m, loaded(status(AdapterState::On, false), vec![]))).units(), 0, "a poll does not retry");
+        assert!(!says(page(&m, true), "busy"));
+        // The next visit tries again.
+        let _ = m.update(Message::Viewing(false));
+        assert!(m.update(Message::Viewing(true)).units() > 0);
+        assert_eq!(m.discovery_state(), "starting");
+    }
+
+    #[test]
+    fn looking_never_starts_from_a_refresh_from_home_or_from_the_device_page() {
+        let (mut m, backend) = answered(vec![device("Headset", 2, true, false)]);
+        for message in [Message::Refresh, poll(&m, loaded(status(AdapterState::On, false), vec![])), Message::OpenDevice(address(2))] {
+            let _ = outputs(m.update(message));
+        }
+        assert!(backend.discovery_calls.lock().unwrap().is_empty(), "the page is not open");
+        assert_eq!(m.discovery_state(), "off");
+        // Powering the adapter on while the page is not open starts nothing either.
+        let _ = m.update(Message::AdapterToggled(false));
+        let _ = outputs(m.update(Message::AdapterSet(Ok(()))));
+        assert!(backend.discovery_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bluetooth_coming_on_while_the_page_is_open_starts_looking() {
+        let (mut m, backend) = module();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Off, false), vec![])));
+        let _ = outputs(m.update(Message::Viewing(true)));
+        assert!(backend.discovery_calls.lock().unwrap().is_empty());
+        let _ = m.update(Message::AdapterToggled(true));
+        let _ = outputs(m.update(Message::AdapterSet(Ok(()))));
+        assert_eq!(*backend.discovery_calls.lock().unwrap(), [true]);
+        // Or it came on behind the page's back: the next poll that says so.
+        let (mut m, backend) = module();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Off, false), vec![])));
+        let _ = outputs(m.update(Message::Viewing(true)));
+        let _ = outputs(m.update(poll(&m, loaded(status(AdapterState::On, false), vec![]))));
+        assert_eq!(*backend.discovery_calls.lock().unwrap(), [true]);
+    }
+
+    #[test]
+    fn switching_bluetooth_off_ends_looking_and_switching_it_on_again_looks_again() {
+        let (mut m, _backend) = answered(vec![]);
+        let _ = m.update(Message::Viewing(true));
+        let _ = m.update(Message::DiscoverySet(true, Ok(())));
+        let _ = m.update(Message::AdapterToggled(false));
+        let _ = m.update(Message::AdapterSet(Ok(())));
+        assert_eq!(m.discovery_state(), "off", "BlueZ ends discovery when the adapter goes off");
+        let _ = m.update(Message::AdapterToggled(true));
+        let task = m.update(Message::AdapterSet(Ok(())));
+        assert!(task.units() > 0);
+        assert_eq!(m.discovery_state(), "starting");
+    }
+
+    #[test]
+    fn looking_for_devices_is_the_last_dim_row_of_nearby_while_discovering() {
+        let m = fixture(BluetoothFixture::Connected);
+        let at = |text: &str| y_of(page(&m, false), text);
+        assert!(at("Pixel 9") < at("Looking for devices\u{2026}"));
+        // Nothing near: the run is that row alone.
+        let (mut m, _backend) = module();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, true), vec![device("Headset", 2, true, false)])));
+        assert_eq!(m.nearby_rows(FontScale::default(), false).len(), 1);
+        assert!(says(page(&m, false), "Looking for devices\u{2026}"));
+        // Not discovering: no row, and no empty run.
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![device("Headset", 2, true, false)])));
+        assert!(m.nearby_rows(FontScale::default(), false).is_empty());
+        assert!(!says(page(&m, false), "Looking for devices\u{2026}"));
+        // Switched off: nothing looking, nothing nearby.
+        let m = fixture(BluetoothFixture::Off);
+        assert!(m.nearby_rows(FontScale::default(), false).is_empty());
+        assert_eq!(rows(&m), 1, "the switch alone");
+    }
+
+    // --- a read that failed -----------------------------------------------------------
+
+    #[test]
+    fn a_failed_read_keeps_device_names_and_claims_no_connection_and_offers_no_verb() {
+        let mut m = fixture(BluetoothFixture::NotAnswering);
+        assert!(m.silent);
+        for kept in ["Keychron K3", "WH-1000XM5"] {
+            assert!(says(page(&m, false), kept), "{kept:?} stays");
+        }
+        for claimed in ["Connected", "Not connected", "Disconnect", "Connect", "Pair", "Looking for devices\u{2026}", "Pixel 9"] {
+            assert!(!says(page(&m, false), claimed), "{claimed:?} is a claim");
+        }
+        assert!(m.search_entries().is_empty(), "the switch is not drawn, so it is not offered");
+        assert_eq!(m.reading(), crate::states::Reading::Silent);
+        // A stray press reaches nothing.
+        assert_eq!(m.update(Message::ConnectPressed(address(2))).units(), 0);
+        assert_eq!(m.update(Message::AdapterToggled(false)).units(), 0);
+        // Looking is not started by an answer that failed.
+        let _ = m.update(Message::Viewing(false));
+        assert!(m.update(Message::Viewing(true)).units() > 0, "the read is repeated");
+        assert_eq!(m.discovery_state(), "off");
+    }
+
+    // --- the device's page -----------------------------------------------------------
+
+    fn on_device(n: u8) -> BluetoothModule<MockBackend> {
+        let mut m = fixture(BluetoothFixture::Connected);
+        let _ = m.update(Message::OpenDevice(address(n)));
+        m
+    }
+
+    fn device_says(m: &BluetoothModule<MockBackend>, text: &str) -> bool {
+        says(m.device_page(FontScale::default(), false), text)
+    }
+
+    #[test]
+    fn the_device_page_says_whether_it_is_connected_and_offers_that_verb_trust_and_forget() {
+        let m = on_device(2);
+        assert!(device_says(&m, "Not connected") && device_says(&m, "Connect"));
+        assert!(device_says(&m, "Let it connect without asking"));
+        assert!(device_says(&m, "Forget this device") && device_says(&m, "Forget"));
+        let m = on_device(1);
+        assert!(device_says(&m, "Connected") && device_says(&m, "Disconnect"));
+        // Nothing explained, and no address.
+        assert!(!device_says(&m, "Trusted"));
+    }
+
+    #[test]
+    fn letting_a_device_connect_without_asking_acts_at_once() {
+        let (mut m, backend) = answered(vec![device("Headset", 2, true, false)]);
+        let _ = m.update(Message::OpenDevice(address(2)));
+        let sent = outputs(m.update(Message::TrustToggled(address(2), true)));
+        assert!(matches!(sent[..], [Message::Trusted(_, true, Ok(()))]));
+        assert_eq!(*backend.trusted.lock().unwrap(), [(address(2), true)]);
+        assert!(m.pending().is_none(), "and never waits for Apply");
+        // A second press while one runs does nothing.
+        let (mut m, _backend) = answered(vec![device("Headset", 2, true, false)]);
+        assert!(m.update(Message::TrustToggled(address(2), true)).units() > 0);
+        assert_eq!(m.update(Message::TrustToggled(address(2), false)).units(), 0);
+        // A refusal puts the switch back and says so on its row.
+        let _ = m.update(Message::OpenDevice(address(2)));
+        let _ = m.update(Message::Trusted(address(2), true, Err(refused("no"))));
+        assert!(!m.devices[0].trusted, "back where it was");
+        assert!(device_says(&m, "Couldn't change this") && !device_says(&m, "no"));
+    }
+
+    #[test]
+    fn forgetting_a_device_acts_at_once_and_its_page_has_nothing_left_to_be_about() {
+        let (mut m, backend) = answered(vec![device("Headset", 2, true, false)]);
+        let _ = m.update(Message::OpenDevice(address(2)));
+        assert!(!m.subject_gone());
+        let sent = outputs(m.update(Message::ForgetPressed(address(2))));
+        assert!(matches!(sent[..], [Message::Forgotten(_, Ok(()))]));
+        assert_eq!(*backend.forgotten.lock().unwrap(), [address(2)]);
+        let _ = m.update(Message::Forgotten(address(2), Ok(())));
+        assert!(m.subject_gone(), "the shell takes the page back");
+        // A refusal is said on the row.
+        let (mut m, _backend) = answered(vec![device("Headset", 2, true, false)]);
+        let _ = m.update(Message::OpenDevice(address(2)));
+        let _ = m.update(Message::ForgetPressed(address(2)));
+        assert_eq!(m.update(Message::ForgetPressed(address(2))).units(), 0, "a second press waits");
+        let _ = m.update(Message::Forgotten(address(2), Err(refused("busy"))));
+        assert!(device_says(&m, "Couldn't forget") && !m.subject_gone());
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_device_page_with_forget_and_no_claims() {
+        let mut m = on_device(2);
+        let _ = m.update(poll(&m, Loaded { status: Err(timed_out()), devices: Err(timed_out()) }));
+        assert!(!m.subject_gone(), "a read that failed is not a device that went");
+        assert!(device_says(&m, "Forget this device"), "Forget is about the device held");
+        for claim in ["Connected", "Not connected", "Connect", "Let it connect without asking"] {
+            assert!(!device_says(&m, claim), "{claim:?}");
+        }
+        // BlueZ going away is not the device going either, and the page says so.
+        let _ = m.update(poll(&m, Loaded { status: Err(LoadError::from(BluetoothError::Unavailable)), devices: Err(LoadError::from(BluetoothError::Unavailable)) }));
+        assert!(!m.subject_gone());
+        assert!(device_says(&m, NOT_RUNNING), "never blank");
+    }
+
+    #[test]
+    fn a_device_that_is_no_longer_listed_as_paired_by_an_answer_is_gone() {
+        let mut m = on_device(2);
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![device("Headset", 2, false, false)])));
+        assert!(m.subject_gone());
+        let mut m = on_device(2);
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![])));
+        assert!(m.subject_gone());
+        let mut m = on_device(2);
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![device("WH-1000XM5", 2, true, true)])));
+        assert!(!m.subject_gone());
+    }
+
+    #[test]
+    fn the_bluetooth_list_has_no_scan_refresh_trust_switch_or_show_in_tray() {
+        let m = fixture(BluetoothFixture::Connected);
+        for gone in ["Scan", "Scan for devices", "Scanning for devices\u{2026}", "Refresh", "Trust", "Forget", "Show in tray", "Tray"] {
+            assert!(!says(page(&m, true), gone), "{gone:?}");
+        }
+        assert!(m.header_actions(FontScale::default()).is_none(), "no page actions");
+    }
+
+    #[test]
+    fn the_bluetooth_switch_is_found_by_search_and_outlined_when_opened() {
+        let mut m = fixture(BluetoothFixture::Connected);
+        let entries = m.search_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "Bluetooth");
+        assert_eq!(entries[0].shown.as_deref(), Some("On"));
+        assert!(!m.is_bluetooth_outlined());
+        for message in entries[0].reveal.clone() {
+            let _ = m.update(message);
+        }
+        assert!(m.is_bluetooth_outlined());
+        assert_eq!(fixture(BluetoothFixture::Off).search_entries()[0].shown.as_deref(), Some("Off"));
+        assert!(fixture(BluetoothFixture::NotRunning).search_entries().is_empty());
+        assert!(fixture(BluetoothFixture::NoAdapter).search_entries().is_empty());
+    }
+
+    #[test]
+    fn bluetooth_never_raises_the_apply_bar() {
+        let (mut m, _backend) = answered(vec![device("Headset", 2, true, false)]);
+        assert!(m.pending().is_none());
+        let _ = m.update(Message::TrustToggled(address(2), true));
+        let _ = m.update(Message::ConnectPressed(address(2)));
+        assert!(m.pending().is_none());
+    }
+
+    // --- pairing: the verb on a nearby row (its dialog is the next pass) -----------
+
+    #[test]
+    fn pair_on_a_nearby_row_reaches_the_backend_and_says_pairing_until_it_answers() {
+        let (mut m, backend) = answered(vec![device("Pixel 9", 3, false, false)]);
+        let sent = pressing(page(&m, false), "Pair");
+        assert!(matches!(&sent[..], [Message::PairPressed(a)] if *a == address(3)));
+        let answers = outputs(m.update(Message::PairPressed(address(3))));
+        assert_eq!(*backend.paired.lock().unwrap(), [address(3)]);
+        assert!(says(page(&m, false), "Pairing\u{2026}"));
+        assert_eq!(m.update(Message::PairPressed(address(3))).units(), 0, "a second press waits");
+        assert!(matches!(answers[..], [Message::Paired(_, Ok(()))]));
+    }
+
+    #[test]
+    fn a_stray_pair_for_a_device_that_is_paired_or_unnamed_reaches_nothing() {
+        let (mut m, _backend) = answered(vec![device("Headset", 2, true, false), unnamed(9, false)]);
+        assert_eq!(m.update(Message::PairPressed(address(2))).units(), 0);
+        assert_eq!(m.update(Message::PairPressed(address(9))).units(), 0);
+    }
+
+    #[test]
+    fn a_failed_pairing_says_couldnt_pair_on_the_row_and_a_cancel_by_the_person_says_nothing() {
+        let (mut m, _backend) = answered(vec![device("Pixel 9", 3, false, false)]);
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::Paired(address(3), Err(refused("authentication failed"))));
+        assert!(says(page(&m, false), "Couldn't pair") && !says(page(&m, false), "authentication failed"));
+        assert!(!m.devices[0].paired);
+        // The person cancelled the question: nothing is said.
+        let (mut m, _backend) = answered(vec![device("Pixel 9", 3, false, false)]);
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
+            device: address(3),
+            name: "Pixel 9".to_string(),
+            passkey: Passkey::new(42913),
         }));
-        let _ = m.view(scale); // unavailable
-
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::HardwareBlocked, false), Vec::new())));
-        let _ = m.view(scale); // hardware-blocked adapter
-
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::Off, false), Vec::new())));
-        let _ = m.view(scale); // powered off
-
-        let (mut m, _backend) = module();
-        let mut unnamed = device("Unnamed", "AA:BB:CC:DD:EE:05", true, false);
-        unnamed.name = None;
-        let devices = vec![
-            device("Connected headset", "AA:BB:CC:DD:EE:06", true, true),
-            device("Paired mouse", "AA:BB:CC:DD:EE:07", true, false),
-            device("Stranger", "AA:BB:CC:DD:EE:08", false, false),
-            unnamed,
-        ];
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, true), devices)));
-        let _ = m.view(scale); // populated: connected, paired, unpaired, unnamed
-
-        m.error = Some("a connect failed".to_string());
-        let _ = m.view(scale); // error banner over a populated list
+        let _ = m.update(Message::PairingCancelled);
+        let _ = m.update(Message::Paired(address(3), Err(refused("canceled"))));
+        assert!(!says(page(&m, false), "Couldn't pair"));
     }
 
-    // --- Pairing ------------------------------------------------------
-
-    /// The property `device_row` is now built around, in place of the
-    /// "use bluetoothctl" text it replaced: an unpaired device offers a way to
-    /// pair it, and pressing that button actually reaches the backend
-    /// rather than being a no-op the way `ConnectPressed` still is for
-    /// the same row.
     #[test]
-    fn an_unpaired_device_offers_a_pair_action_that_reaches_the_backend() {
-        let (mut m, _backend) = module();
-        let stranger = device("Stranger", "AA:BB:CC:DD:EE:09", false, false);
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![stranger.clone()])));
-        let _ = m.view(FontScale::default());
-
-        let task = m.update(Message::PairPressed(stranger.address.clone()));
-        assert_ne!(task.units(), 0, "pairing an unpaired device must reach the backend");
+    fn a_successful_pairing_updates_the_row_and_closes_its_dialog() {
+        let (mut m, _backend) = answered(vec![device("Pixel 9", 3, false, false)]);
+        let _ = m.update(Message::PairPressed(address(3)));
+        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
+            device: address(3),
+            name: "Pixel 9".to_string(),
+            passkey: Passkey::new(555555),
+        }));
+        assert!(m.pairing.is_some());
+        let _ = m.update(Message::Paired(address(3), Ok(())));
+        assert!(m.devices[0].paired, "the row reads paired without waiting for the poll");
+        assert!(m.pairing.is_none(), "a resolved pairing leaves no stale dialog");
     }
 
-    /// A stray `PairPressed` for a device that's already paired (or that
-    /// doesn't exist) must be a no-op, the same guard every other action
-    /// message on this screen keeps against a message that outlives the
-    /// state it was built from.
     #[test]
-    fn pairing_an_already_paired_device_is_a_no_op() {
+    fn dismissing_a_pairing_dialog_cancels_it_rather_than_abandoning_it() {
         let (mut m, _backend) = module();
-        let paired = device("Headset", "AA:BB:CC:DD:EE:16", true, false);
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![paired.clone()])));
-
-        let task = m.update(Message::PairPressed(paired.address.clone()));
-        assert_eq!(task.units(), 0, "an already-paired device must never be re-paired");
+        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
+            device: address(3),
+            name: "Phone".to_string(),
+            passkey: Passkey::new(4321),
+        }));
+        let task = m.update(Message::PairingCancelled);
+        assert!(m.pairing.is_none(), "the dialog closes at once");
+        assert_ne!(task.units(), 0, "and BlueZ is told");
+        assert_eq!(m.update(Message::PairingCancelled).units(), 0, "with nothing open it is a no-op");
     }
 
-    /// The spec's own zero-pad rule, pinned at this screen's boundary:
-    /// `passkey_digits` — the only place this module is allowed to turn
-    /// a `Passkey` into text — must go through `Passkey::to_string`, not
-    /// a shortcut like `passkey.as_u32()` that would drop the padding a
-    /// device showing "001234" depends on to be comparable at all.
+    #[test]
+    fn accepting_a_pairing_prompt_clears_it_without_cancelling() {
+        let (mut m, _backend) = module();
+        let _ = m.update(Message::PairingPrompted(PairingPrompt::Authorize { device: address(3), name: "Speaker".to_string() }));
+        assert_eq!(m.update(Message::PairingAccepted).units(), 0);
+        assert!(m.pairing.is_none());
+    }
+
     #[test]
     fn a_confirm_prompts_passkey_is_shown_zero_padded_to_six_digits() {
         assert_eq!(passkey_digits(&Passkey::new(1234)), "001234");
         assert_eq!(passkey_digits(&Passkey::new(0)), "000000");
-
-        let (mut m, _backend) = module();
-        let addr = Address::new("AA:BB:CC:DD:EE:17");
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
-            device: addr,
-            name: "Phone".to_string(),
-            passkey: Passkey::new(1234),
-        }));
-        assert!(m.pairing.is_some());
-        let _ = m.view(FontScale::default());
     }
 
-    /// `Authorize` carries no `Passkey` field at all — structurally, not
-    /// just by choice, there's nothing for this screen to show digits
-    /// for. Pairing.rs pins the same split from the type's own side; this
-    /// pins that the screen renders such a prompt without trying to
-    /// invent a code that doesn't exist.
-    #[test]
-    fn an_authorize_prompt_has_no_digits_to_show() {
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Authorize {
-            device: Address::new("AA:BB:CC:DD:EE:18"),
-            name: "Speaker".to_string(),
-        }));
-        assert!(m.pairing.is_some());
-        let _ = m.view(FontScale::default());
-    }
-
-    /// The property `pairing_dialog` is built around for `Display`: no
-    /// button answers it from this end, because
-    /// `PairingPrompt::needs_an_answer` is false and the far end answers
-    /// by typing. Asserted directly via `pairing_offers_accept` rather
-    /// than only implied by the view building without panicking.
     #[test]
     fn a_display_prompt_offers_no_accept_action() {
-        let display = PairingPrompt::Display {
-            device: Address::new("AA:BB:CC:DD:EE:19"),
-            name: "Keyboard".to_string(),
-            passkey: Passkey::new(42),
-            entered: 0,
-        };
+        let display = PairingPrompt::Display { device: address(3), name: "Keyboard".to_string(), passkey: Passkey::new(42), entered: 0 };
         assert!(!pairing_offers_accept(&display));
-        assert!(pairing_offers_accept(&PairingPrompt::Confirm {
-            device: Address::new("AA:BB:CC:DD:EE:20"),
-            name: "Phone".to_string(),
-            passkey: Passkey::new(1),
-        }));
-        assert!(pairing_offers_accept(&PairingPrompt::Authorize {
-            device: Address::new("AA:BB:CC:DD:EE:21"),
-            name: "Speaker".to_string(),
-        }));
+        assert!(pairing_offers_accept(&PairingPrompt::Authorize { device: address(3), name: "Speaker".to_string() }));
+    }
 
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::PairingPrompted(display));
+    #[test]
+    fn the_page_builds_in_every_state_and_with_each_pairing_prompt_kind() {
+        for which in [
+            BluetoothFixture::Connected,
+            BluetoothFixture::Off,
+            BluetoothFixture::HardOff,
+            BluetoothFixture::NotRunning,
+            BluetoothFixture::NoAdapter,
+            BluetoothFixture::NotAnswering,
+            BluetoothFixture::Many,
+        ] {
+            let mut m = fixture(which);
+            for names in [false, true] {
+                let _ = m.bluetooth_page(FontScale::default(), names, Instant::now());
+                let _ = m.device_page(FontScale::default(), names);
+            }
+            let _ = m.update(Message::PairingPrompted(PairingPrompt::Display {
+                device: address(3),
+                name: "Keyboard".to_string(),
+                passkey: Passkey::new(7),
+                entered: 3,
+            }));
+            let _ = m.view(FontScale::default());
+        }
+        let (m, _backend) = module();
         let _ = m.view(FontScale::default());
     }
 
-    /// The rule item 2 of the task exists to keep: a dismissed dialog
-    /// must not leave BlueZ waiting on an answer that will never come.
-    /// `PairingCancelled` has to both close the dialog immediately and
-    /// dispatch `cancel_pairing` — closing it without the call would be
-    /// exactly the silent abandonment this is testing against.
-    #[test]
-    fn dismissing_a_pairing_dialog_cancels_it_rather_than_abandoning_it() {
-        let (mut m, _backend) = module();
-        let addr = Address::new("AA:BB:CC:DD:EE:22");
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
-            device: addr,
-            name: "Phone".to_string(),
-            passkey: Passkey::new(4321),
-        }));
-        assert!(m.pairing.is_some());
+    // --- BlueZ going and coming, and a device's page through it ----------------------
 
-        let task = m.update(Message::PairingCancelled);
-        assert!(m.pairing.is_none(), "the dialog must close immediately");
-        assert_ne!(task.units(), 0, "cancelling must reach the backend, not just clear local state");
+    #[test]
+    fn no_adapter_clears_a_stale_status_and_a_failed_load_leaves_home_silent() {
+        use crate::states::Reading;
+        let (mut m, _backend) = module();
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![device("K3", 1, true, true)])));
+        assert!(matches!(m.reading(), Reading::Ready(Some(_))));
+
+        let _ = m.update(poll(&m, Loaded { status: Err(timed_out()), devices: Ok(vec![]) }));
+        assert_eq!(m.reading(), Reading::Silent, "no stale name, and the row stays");
+
+        let none = || LoadError::from(BluetoothError::NoAdapter);
+        let _ = m.update(poll(&m, Loaded { status: Err(none()), devices: Err(none()) }));
+        assert_eq!(m.reading(), Reading::Ready(None), "BlueZ said there is no adapter");
+        assert!(m.status.is_none() && m.devices.is_empty(), "nothing held from the adapter that went");
     }
 
-    /// A stray `PairingCancelled` with no dialog open must not dispatch
-    /// a `cancel_pairing` call for a pairing that isn't happening.
     #[test]
-    fn cancelling_with_no_pairing_open_is_a_no_op() {
+    fn the_pairing_agent_is_not_subscribed_while_bluez_is_known_to_be_absent_and_is_again_when_it_is_back() {
         let (mut m, _backend) = module();
-        let task = m.update(Message::PairingCancelled);
-        assert_eq!(task.units(), 0);
+        assert_eq!(m.subscription().units(), 2, "the poll and the agent");
+        let gone = || LoadError::from(BluetoothError::Unavailable);
+        let _ = m.update(poll(&m, Loaded { status: Err(gone()), devices: Err(gone()) }));
+        assert_eq!(m.subscription().units(), 1, "only the poll, which is what finds BlueZ again");
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![])));
+        assert_eq!(m.subscription().units(), 2, "and the agent with it");
     }
 
-    /// Accepting is answering, not dismissing — it must clear the dialog
-    /// without calling `cancel_pairing`, the opposite of the property
-    /// above. There is no "confirm" call to make yet (see the doc
-    /// comment on `Message::PairingAccepted`), so this is local state
-    /// only.
     #[test]
-    fn accepting_a_pairing_prompt_clears_it_without_cancelling() {
-        let (mut m, _backend) = module();
-        let addr = Address::new("AA:BB:CC:DD:EE:23");
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Authorize {
-            device: addr,
-            name: "Speaker".to_string(),
-        }));
-
-        let task = m.update(Message::PairingAccepted);
-        assert!(m.pairing.is_none(), "accepting closes the dialog");
-        assert_eq!(task.units(), 0, "accepting must not itself call cancel_pairing");
+    fn a_dongle_pulled_while_a_devices_page_is_open_takes_the_page_back() {
+        let mut m = on_device(2);
+        assert!(!m.subject_gone());
+        let none = || LoadError::from(BluetoothError::NoAdapter);
+        let _ = m.update(poll(&m, Loaded { status: Err(none()), devices: Err(none()) }));
+        assert!(m.subject_gone(), "an answer that there is no adapter: its devices went with it");
+        // A read that merely failed is still not that.
+        let mut m = on_device(2);
+        let _ = m.update(poll(&m, Loaded { status: Err(timed_out()), devices: Err(timed_out()) }));
+        assert!(!m.subject_gone());
     }
 
-    /// Item 3 of the task: a pairing that succeeds updates the row so it
-    /// can be connected to, and clears whatever dialog was open for it.
     #[test]
-    fn a_successful_pairing_updates_the_row_and_closes_its_dialog() {
-        let (mut m, _backend) = module();
-        let stranger = device("Stranger", "AA:BB:CC:DD:EE:24", false, false);
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![stranger.clone()])));
-        let _ = m.update(Message::PairPressed(stranger.address.clone()));
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
-            device: stranger.address.clone(),
-            name: "Stranger".to_string(),
-            passkey: Passkey::new(555555),
-        }));
-        assert!(m.pairing.is_some());
-
-        let _ = m.update(Message::Paired(stranger.address.clone(), Ok(())));
-        assert!(m.devices[0].paired, "the row must show paired without waiting on the next poll");
-        assert!(m.pairing.is_none(), "a resolved pairing must not leave a stale dialog open");
+    fn forgetting_while_a_read_has_failed_still_takes_the_page_back() {
+        let mut m = on_device(2);
+        let _ = m.update(poll(&m, Loaded { status: Err(timed_out()), devices: Err(timed_out()) }));
+        assert!(m.silent && !m.subject_gone());
+        let _ = m.update(Message::ForgetPressed(address(2)));
+        let _ = m.update(Message::Forgotten(address(2), Ok(())));
+        assert!(m.subject_gone(), "BlueZ answered the forget, whatever the reads since say");
+        // Opening a device again (even this one, paired anew) is a fresh page.
+        let _ = m.update(Message::OpenDevice(address(1)));
+        assert!(!m.subject_gone());
     }
 
-    /// Item 3 of the task: a pairing that fails reports the backend's
-    /// own text in the existing error banner and must never invent
-    /// "check the logs" in its place — and the device it was tried
-    /// against stays unpaired, not left in some in-between state.
     #[test]
-    fn a_failed_pairing_reports_in_the_banner_and_leaves_the_device_unpaired() {
-        let (mut m, _backend) = module();
-        let stranger = device("Stranger", "AA:BB:CC:DD:EE:25", false, false);
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), vec![stranger.clone()])));
-        let _ = m.update(Message::PairPressed(stranger.address.clone()));
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
-            device: stranger.address.clone(),
-            name: "Stranger".to_string(),
-            passkey: Passkey::new(1),
-        }));
-
-        let _ = m.update(Message::Paired(
-            stranger.address.clone(),
-            Err(LoadError::from(BluetoothError::Refused("authentication failed".to_string()))),
-        ));
-
-        assert!(
-            m.error.as_ref().is_some_and(|e| e.contains("authentication failed")),
-            "the backend's own text must reach the banner, got {:?}",
-            m.error
-        );
-        assert!(!m.devices[0].paired, "a failed pairing must not be shown as paired");
-        assert!(m.pairing.is_none(), "a dialog for a pairing that's already failed must not linger");
+    fn with_the_adapter_off_or_blocked_the_device_page_offers_no_connect() {
+        for state in [AdapterState::Off, AdapterState::HardwareBlocked] {
+            let mut m = on_device(2);
+            let _ = m.update(poll(&m, loaded(status(state, false), vec![device("WH-1000XM5", 2, true, false)])));
+            assert!(device_says(&m, "Not connected"), "{state:?}");
+            assert!(!device_says(&m, "Connect") && !device_says(&m, "Disconnect"), "{state:?}: it could only fail");
+            assert!(device_says(&m, "Forget this device"), "{state:?}");
+        }
+        let mut m = on_device(1);
+        assert!(device_says(&m, "Disconnect"), "with the adapter on it does");
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Off, false), vec![device("Keychron K3", 1, true, false)])));
+        assert!(!device_says(&m, "Connect"));
     }
 
-    /// Every state `pairing_dialog` can be asked to build has to build
-    /// without panicking — the three prompt kinds this task lists
-    /// explicitly, on top of everything `the_screen_builds_in_every_state`
-    /// already covers.
     #[test]
-    fn the_screen_builds_with_each_pairing_prompt_kind() {
-        let scale = FontScale::default();
+    fn an_address_in_either_form_is_never_a_name() {
+        let mut colon = unnamed(7, true);
+        colon.alias = "00:00:00:00:00:07".to_string();
+        assert_eq!(shown_name(&colon), "Unnamed device", "the colon form BlueZ falls back to");
+        assert_eq!(shown_name(&unnamed(7, true)), "Unnamed device", "and the dashed one");
+        let (m, _backend) = answered(vec![colon]);
+        assert!(!says(page(&m, false), "00:00:00:00:00:07"));
+        assert!(says(page(&m, false), "Unnamed device"));
+    }
+
+    #[test]
+    fn a_poll_still_saying_changing_after_the_call_returned_keeps_turning_on() {
         let (mut m, _backend) = module();
-        let _ = m.update(Message::Loaded(loaded(status(AdapterState::On, false), Vec::new())));
-        let addr = Address::new("AA:BB:CC:DD:EE:26");
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Off, false), vec![])));
+        let _ = m.update(Message::AdapterToggled(true));
+        let _ = m.update(Message::AdapterSet(Ok(())));
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Changing, false), vec![])));
+        assert!(says(page(&m, false), "Turning on\u{2026}"), "BlueZ lags the call");
+        assert!(!says(page(&m, false), "Changing\u{2026}"));
+        // Once it has arrived, nothing is said.
+        let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), vec![])));
+        assert!(!says(page(&m, false), "Turning on\u{2026}"));
+        // A change nobody here asked for is still "Changing…".
+        let _ = m.update(poll(&m, loaded(status(AdapterState::Changing, false), vec![])));
+        assert!(says(page(&m, false), "Changing\u{2026}"));
+    }
 
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Confirm {
-            device: addr.clone(),
-            name: "Phone".to_string(),
-            passkey: Passkey::new(56),
-        }));
-        let _ = m.view(scale); // Confirm
+    // --- the real backend's wrapper ---------------------------------------------------
 
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Authorize {
-            device: addr.clone(),
-            name: "Speaker".to_string(),
-        }));
-        let _ = m.view(scale); // Authorize
+    /// The lazy wrapper is what the app runs on, and a trait method it does not
+    /// forward falls through to the trait's default — a refusal — which for a real
+    /// machine is the only answer it would ever give.
+    #[tokio::test]
+    async fn the_lazy_bluez_backend_forwards_every_method_the_page_uses() {
+        let behind = Arc::new(MockBackend::new());
+        *behind.devices.lock().unwrap() = vec![device("Headset", 2, true, false), device("Pixel 9", 3, false, false)];
+        behind.batteries.lock().unwrap().insert(address(2), 80);
+        let lazy = LazyBlueZBackend::connected_to(behind.clone());
 
-        let _ = m.update(Message::PairingPrompted(PairingPrompt::Display {
-            device: addr,
-            name: "Keyboard".to_string(),
-            passkey: Passkey::new(7),
-            entered: 3,
-        }));
-        let _ = m.view(scale); // Display
+        assert_eq!(lazy.status().await.unwrap().state, AdapterState::On);
+        assert_eq!(lazy.devices().await.unwrap().len(), 2);
+        lazy.set_discovery(true).await.unwrap();
+        assert_eq!(*behind.discovery_calls.lock().unwrap(), [true], "the default would have refused");
+        lazy.set_powered(false).await.unwrap();
+        assert_eq!(behind.status.lock().unwrap().as_ref().unwrap().state, AdapterState::Off);
+        lazy.connect(&address(2)).await.unwrap();
+        assert_eq!(*behind.connected.lock().unwrap(), [address(2)]);
+        lazy.disconnect(&address(2)).await.unwrap();
+        assert!(!behind.devices.lock().unwrap()[0].connected);
+        lazy.set_trusted(&address(2), true).await.unwrap();
+        assert_eq!(*behind.trusted.lock().unwrap(), [(address(2), true)]);
+        lazy.pair(&address(3)).await.unwrap();
+        assert_eq!(*behind.paired.lock().unwrap(), [address(3)]);
+        lazy.cancel_pairing(&address(3)).await.unwrap();
+        assert_eq!(*behind.cancelled.lock().unwrap(), [address(3)]);
+        assert_eq!(lazy.battery(&address(2)).await.unwrap(), Some(80), "the default would have refused");
+        lazy.forget(&address(2)).await.unwrap();
+        assert_eq!(*behind.forgotten.lock().unwrap(), [address(2)]);
     }
 
     // --- the pairing relay ------------------------------------------------

@@ -51,6 +51,18 @@ pub trait SettingsModule {
         None
     }
 
+    /// What the bar says after an Apply, while it is still on offer: what
+    /// was saved, and Undo.
+    ///
+    /// The shell asks only when [`SettingsModule::pending`] says nothing is
+    /// waiting — changes waiting are the bar, and an Undo beside them would
+    /// be about something older (see [`bar_for`]). A page answers for the
+    /// page on screen, as `pending` does. `None` is the default: no page
+    /// stages yet but those whose pass says so.
+    fn applied(&self) -> Option<Applied<Self::Message>> {
+        None
+    }
+
     /// Everything on this page the search palette can find, and how to
     /// bring each one into view.
     ///
@@ -86,6 +98,50 @@ impl<M> Pending<M> {
             apply: f(self.apply),
             discard: self.discard.map(f),
         }
+    }
+}
+
+/// What a page has just saved, for the bar that follows an Apply.
+///
+/// Built by a page from its [`crate::staged::Staged`]: `undo` is `Some` while
+/// Undo is on offer; when the page cannot honestly take the change back,
+/// `undo` is `None` and `why_not` says why in words, so the bar never shows a
+/// button that would leave things half-undone.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // built by the pages as each is staged (`settings-staged.md` step 4 on)
+pub struct Applied<M> {
+    /// What was saved — "Saved", with the page's own words after it.
+    pub summary: String,
+    pub undo: Option<M>,
+    pub why_not: Option<String>,
+}
+
+impl<M> Applied<M> {
+    /// Maps the messages into the shell's own, as `Element::map` does.
+    pub fn map<N>(self, f: impl Fn(M) -> N) -> Applied<N> {
+        Applied { summary: self.summary, undo: self.undo.map(f), why_not: self.why_not }
+    }
+}
+
+/// Which bar the foot of a page draws.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Bar<P, A> {
+    /// Changes waiting: Apply, and Discard where the page offers it.
+    Pending(P),
+    /// What was just saved, and Undo.
+    Undo(A),
+    Nothing,
+}
+
+/// The one choice the shell makes about the foot bar: changes waiting win
+/// over an Undo offer. A page edited after an Apply is about the edit, and
+/// the offer for the Apply before it must not sit beside it — pressing it
+/// would put back something older than what is on screen.
+pub fn bar_for<P, A>(pending: Option<P>, applied: Option<A>) -> Bar<P, A> {
+    match (pending, applied) {
+        (Some(pending), _) => Bar::Pending(pending),
+        (None, Some(applied)) => Bar::Undo(applied),
+        (None, None) => Bar::Nothing,
     }
 }
 

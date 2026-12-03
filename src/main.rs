@@ -8,15 +8,16 @@ mod prefs;
 mod search;
 mod setup_cli;
 mod singleton;
+mod staged;
 mod states;
 
 use hyprforge_ui::density;
 use hyprforge_ui::theme::{app_theme, spacing, surface, text, text_dim, FontScale};
 use hyprforge_ui::widgets::{
-    config_line, countdown_ring, hint_text, page_heading, pending_bar, primary_button, scaled_text, search_field, secondary_button,
+    config_line, countdown_ring, hint_text, page_heading, pending_bar, primary_button, undo_bar, scaled_text, search_field, secondary_button,
     breadcrumb_trail, section_label, setting_list, setting_row, status_dot, toggle, Crumb, LinkRow, SettingRow, Tint,
 };
-use crate::module::{Pending, SearchEntry, SettingsModule};
+use crate::module::{bar_for, Applied, Bar, Pending, SearchEntry, SettingsModule};
 use crate::states::{Facts, Row, Tone};
 use crate::places::{
     groups_among, place_from_cli, Group, Page, Place, SidebarRow, Sign,
@@ -534,6 +535,11 @@ fn main_window_settings() -> window::Settings {
         size: Size::new(1000.0, 700.0),
         min_size: Some(Size::new(760.0, 520.0)),
         position: window::Position::Centered,
+        // A close request is asked about, not obeyed: with changes waiting it
+        // opens a question (`App::close_requested`), and the window goes only
+        // when the answer is to close it. The revert prompt keeps the default,
+        // so it still closes as it always has.
+        exit_on_close_request: false,
         // See `APP_ID`'s doc: without this, Hyprland has nothing to
         // select this window by, and `focus_self` (used when a second
         // invocation hands its `--screen` off instead of opening its
@@ -968,6 +974,14 @@ enum Message {
     System(modules::catalog_screen::Message),
     Setup(modules::setup::Message),
     WindowOpened(window::Id),
+    /// The window manager (or the window's own button) asked for this window
+    /// to close. See [`App::close_requested`].
+    CloseRequested(window::Id),
+    /// "Keep editing" on the question closing asks, and Escape and the dim
+    /// layer with it.
+    CloseKeep,
+    /// "Discard and close": the changes waiting go with the window.
+    CloseDiscard,
     WindowClosed(window::Id),
     RevertPopupOpened(window::Id),
     /// Something arrived on the control socket — see `ipc.rs`. A second
@@ -1031,10 +1045,19 @@ struct App {
     sidebar_overlay: bool,
     /// The pinned countdown prompt, while a display change is provisional.
     revert_popup: Option<window::Id>,
+    /// The window was asked to close while pages had changes waiting, and
+    /// the person has not answered yet. A dialog over everything, whatever
+    /// page is open.
+    close_asked: bool,
     /// A page with a dialog of its own, for the tests of what the shell does
     /// around one: no module has a real dialog yet.
     #[cfg(test)]
     stub_dialog: dialog::stub::StubDialog,
+    /// What a page that has just applied would say, for the tests and the
+    /// pictures of the bar after an Apply: no module stages yet, so none
+    /// can answer `applied()` for real.
+    #[cfg(test)]
+    stub_applied: Option<(Page, Applied<Message>)>,
 }
 
 /// What each module that does something only while its page is open is told
@@ -1162,8 +1185,11 @@ impl App {
                 window_width: main_window_settings().size.width,
                 sidebar_overlay: false,
                 revert_popup: None,
+                close_asked: false,
                 #[cfg(test)]
                 stub_dialog: dialog::stub::StubDialog::default(),
+                #[cfg(test)]
+                stub_applied: None,
             },
             Task::batch([
                 window::open(main_window_settings()).1.map(Message::WindowOpened),
@@ -1488,6 +1514,12 @@ impl App {
                 // Ask Hyprland to float + pin it; see `pin_revert_popup`.
                 Task::perform(pin_revert_popup(), |()| Message::Noop)
             }
+            Message::CloseRequested(id) => self.close_requested(id),
+            Message::CloseKeep => {
+                self.close_asked = false;
+                Task::none()
+            }
+            Message::CloseDiscard => self.close_discarding(),
             Message::WindowClosed(id) => {
                 if Some(id) == self.revert_popup {
                     self.revert_popup = None;
@@ -1722,6 +1754,39 @@ impl App {
     /// The active page's unapplied changes, mapped into the app's messages.
     fn pending(&self) -> Option<Pending<Message>> {
         self.pending_of(self.host()?)
+    }
+
+    /// What the active page has just saved, mapped into the app's messages.
+    fn applied(&self) -> Option<Applied<Message>> {
+        #[cfg(test)]
+        if let (Some((page, applied)), Place::Page(here)) = (&self.stub_applied, self.place) {
+            if *page == here {
+                return Some(applied.clone());
+            }
+        }
+        self.applied_of(self.host()?)
+    }
+
+    /// Only the pages that stage say anything: every other module answers
+    /// the trait's default, `None`.
+    fn applied_of(&self, host: Host) -> Option<Applied<Message>> {
+        match host {
+            Host::Displays => self.displays.applied().map(|a| a.map(Message::Displays)),
+            Host::WindowRules => self.window_rules.applied().map(|a| a.map(Message::WindowRules)),
+            Host::Shortcuts => self.shortcuts.applied().map(|a| a.map(Message::Shortcuts)),
+            Host::Input => self.input.applied().map(|a| a.map(Message::Input)),
+            Host::Network => self.network.applied().map(|a| a.map(Message::Network)),
+            Host::Bluetooth => self.bluetooth.applied().map(|a| a.map(Message::Bluetooth)),
+            Host::Power => self.power.applied().map(|a| a.map(Message::Power)),
+            Host::Tray => self.tray.applied().map(|a| a.map(Message::Tray)),
+            Host::AppKeys => self.app_keys.applied().map(|a| a.map(Message::AppKeys)),
+            Host::DefaultApps => self.default_apps.applied().map(|a| a.map(Message::DefaultApps)),
+            Host::Appearance => self.appearance.applied().map(|a| a.map(Message::Appearance)),
+            Host::Desktop => self.desktop.applied().map(|a| a.map(Message::Desktop)),
+            Host::Session => self.session.applied().map(|a| a.map(Message::Session)),
+            Host::System => self.system.applied().map(|a| a.map(Message::System)),
+            Host::Setup => self.setup.applied().map(|a| a.map(Message::Setup)),
+        }
     }
 
     fn pending_of(&self, host: Host) -> Option<Pending<Message>> {
@@ -2012,6 +2077,11 @@ impl App {
     /// Only the module whose page is on screen is asked: a dialog belongs to
     /// the page it opened on, and a page the person has left has none.
     fn dialog_open(&self) -> bool {
+        // The question about closing is over every page, and over a page's own
+        // dialog if one is open.
+        if self.close_asked {
+            return true;
+        }
         let Place::Page(page) = self.place else { return false };
         #[cfg(test)]
         if self.stub_dialog.open && self.stub_dialog.page == Some(page) {
@@ -2034,9 +2104,12 @@ impl App {
     /// own `dialog` — a module with no dialog has no method, and the match
     /// names every body so a page added later cannot forget the question.
     fn open_dialog(&self) -> Option<dialog::Opened<'_>> {
-        let Place::Page(page) = self.place else { return None };
         let scale = self.font_scale;
         let pane = (self.window_width - self.pane_left()).max(0.0);
+        if self.close_asked {
+            return Some(self.close_dialog(pane, scale));
+        }
+        let Place::Page(page) = self.place else { return None };
         let from_module: Option<dialog::Opened<'_>> = match body(page) {
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => None,
             Body::Composed(Composed::NetworkDetails | Composed::SavedNetworks) => None,
@@ -2074,6 +2147,67 @@ impl App {
             return self.stub_dialog.dialog(scale).map(|open| open.into_shell(pane, scale, Message::Stub));
         }
         from_module
+    }
+
+    /// Every page with changes waiting, in the order the sidebar lists them.
+    fn waiting_pages(&self) -> Vec<Page> {
+        Page::ALL.iter().copied().filter(|p| self.has_pending(*p)).collect()
+    }
+
+    /// The main window was asked to close. With nothing waiting it closes, as
+    /// it always did. With changes waiting it asks first — and there is no
+    /// "Apply all and close": an Apply can be refused, and the refusal is read
+    /// on its page, which closing at once would take away.
+    fn close_requested(&mut self, id: window::Id) -> Task<Message> {
+        // Only the main window asks. (The revert prompt keeps the default and
+        // closes without a request.)
+        if self.main_window.is_some() && Some(id) != self.main_window {
+            return Task::none();
+        }
+        if self.close_asked {
+            // Asked a second time with the question still up: the compositor
+            // repeating itself, the title-bar button pressed again, a session
+            // ending. The person has asked twice, and a window that refuses to
+            // close for as long as drafts exist is worse than losing them.
+            self.close_discarding()
+        } else if close_needs_asking(&self.waiting_pages()) {
+            self.close_asked = true;
+            Task::none()
+        } else {
+            window::close(id)
+        }
+    }
+
+    /// The window closes and what was waiting goes with it.
+    fn close_discarding(&mut self) -> Task<Message> {
+        self.close_asked = false;
+        match self.main_window {
+            // The window's own close event ends the process, after the
+            // clean-up in `WindowClosed`.
+            Some(id) => window::close(id),
+            None => iced::exit(),
+        }
+    }
+
+    /// The question closing asks while pages have changes waiting.
+    ///
+    /// The safe answer is the prominent one: "Keep editing" is the dialog's
+    /// own Cancel, and Enter, Escape and the dim layer all keep. "Discard and
+    /// close" is the foot's left-hand Remove, where it is never where a
+    /// habitual Enter or the verb's usual place leads.
+    fn close_dialog(&self, pane: f32, scale: FontScale) -> dialog::Opened<'_> {
+        let titles: Vec<&str> = self.waiting_pages().into_iter().map(Page::title).collect();
+        let card = hyprforge_ui::widgets::FormDialog::new("Close without applying?", Message::CloseKeep)
+            .body(scaled_text(close_sentence(&titles), density::ROW_TEXT_BASE, scale).color(text()))
+            .without_verb()
+            .remove("Discard and close", Message::CloseDiscard)
+            .cancel_label("Keep editing");
+        dialog::Opened {
+            card: card.view(pane, scale),
+            dismiss: Message::CloseKeep,
+            escape: Message::CloseKeep,
+            confirm: Some(Message::CloseKeep),
+        }
     }
 
     /// Brings the sidebar, which has the search field, into reach: beside
@@ -2137,7 +2271,7 @@ impl App {
     fn settings_view(&self) -> Element<'_, Message> {
         let scale = self.font_scale;
 
-        let pending = self.pending();
+        let bar = bar_for(self.pending(), self.applied());
         let shape = self.shape();
 
         // Results replace the place while the search field has text: the
@@ -2211,8 +2345,16 @@ impl App {
         if let Some(sentence) = self.bluetooth.held_question() {
             page = page.push(foot_band(sentence, "Show", Message::Bluetooth(modules::bluetooth::Message::ShowPairing), scale));
         }
-        if let Some(p) = pending {
-            page = page.push(inset_bar(pending_bar(p.summary, p.preview, p.discard, p.apply, scale), scale));
+        match bar {
+            Bar::Pending(p) => {
+                page = page.push(inset_bar(pending_bar(p.summary, p.preview, p.discard, p.apply, scale), scale));
+            }
+            // After an Apply, while Undo is on offer: the same frame, so the
+            // two read as one bar changing state.
+            Bar::Undo(a) => {
+                page = page.push(inset_bar(undo_bar(a.summary, a.undo, a.why_not, scale), scale));
+            }
+            Bar::Nothing => {}
         }
 
         // The sidebar's shape is the window's: beside the page as the full
@@ -2686,6 +2828,7 @@ impl App {
             self.bluetooth.subscription().map(Message::Bluetooth),
             self.power.subscription().map(Message::Power),
             window::close_events().map(Message::WindowClosed),
+            window::close_requests().map(Message::CloseRequested),
             window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             Subscription::run(ipc_stream),
         ];
@@ -2731,6 +2874,26 @@ impl App {
         let events = iced::event::listen_with(|event, status, window| window_event(event, status, window, false));
         Some(Subscription::batch([shortcuts, events]))
     }
+}
+
+/// Whether closing the window must ask first: any page has changes waiting.
+/// Pure over the pages `App::has_pending` reports, so the rule is a table in
+/// a test — a page that only raises the bar without a dot (Set up's suggested
+/// steps) is not in the list and so does not stop anyone leaving.
+fn close_needs_asking(waiting: &[Page]) -> bool {
+    !waiting.is_empty()
+}
+
+/// What the closing question says: which pages have changes that are not
+/// applied, in the person's words.
+fn close_sentence(titles: &[&str]) -> String {
+    let names = match titles {
+        [] => String::from("This window"),
+        [one] => (*one).to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    };
+    let verb = if titles.len() > 1 { "have" } else { "has" };
+    format!("{names} {verb} changes that aren't applied.")
 }
 
 /// What a key press nobody else took means to the shell. A pure function
@@ -5706,6 +5869,243 @@ mod sharing_page_tests {
 }
 
 #[cfg(test)]
+mod staged_shell_tests {
+    //! What the shell does around a page that stages: which bar the foot
+    //! draws, that a draft survives leaving its page, who asks before the
+    //! window closes. No module is on `Staged` yet, so the "after an Apply"
+    //! half is driven through `App::stub_applied`, and the drafts are the
+    //! ones the pages already hold.
+    use super::*;
+    use crate::module::{bar_for, Bar};
+    use crate::modules::desktop::{Field as DesktopField, Message as DesktopMessage};
+    use crate::modules::session::{Field, Message as SessionMessage, Tab};
+    use iced_test::Simulator;
+
+    fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            app.main_window = Some(window::Id::unique());
+            f(&mut app)
+        })
+    }
+
+    /// A draft on Startup, the way the page's own field makes one.
+    fn draft_on_startup(app: &mut App) {
+        let _ = app.update(Message::Session(SessionMessage::Added(Tab::Autostart)));
+        let _ = app.update(Message::Session(SessionMessage::Changed(0, Field::Command, "waybar".into())));
+    }
+
+    fn saved(undo: bool) -> Applied<Message> {
+        Applied {
+            summary: "Saved".into(),
+            undo: undo.then_some(Message::Noop),
+            why_not: (!undo).then(|| "Undo would leave the picture on DP-2 until you log in again".into()),
+        }
+    }
+
+    fn says(app: &App, text: &str) -> bool {
+        let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(1100.0, 760.0), app.settings_view());
+        sim.find(text).is_ok()
+    }
+
+    #[test]
+    fn changes_waiting_show_the_pending_bar_and_an_offered_undo_shows_the_undo_bar() {
+        // The choice, as a pure table: waiting changes win, because an Undo
+        // beside them would be about something older.
+        assert_eq!(bar_for(Some("p"), Some("a")), Bar::Pending("p"));
+        assert_eq!(bar_for(None::<&str>, Some("a")), Bar::Undo("a"));
+        assert_eq!(bar_for::<&str, &str>(None, None), Bar::Nothing);
+
+        // And the window draws what the table says.
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            // Where Undo is refused, the reason is the bar: a sentence, no button.
+            app.stub_applied = Some((Page::Startup, saved(false)));
+            assert!(says(app, "Saved") && !says(app, "Undo"));
+            assert!(says(app, "Undo would leave the picture on DP-2 until you log in again"));
+
+            app.stub_applied = Some((Page::Startup, saved(true)));
+            assert!(app.pending().is_none());
+            assert!(says(app, "Saved") && says(app, "Undo"), "an offered Undo shows the Undo bar");
+            assert!(!says(app, "Apply"));
+
+            draft_on_startup(app);
+            assert!(says(app, "Apply"), "a draft shows the pending bar");
+            assert!(!says(app, "Undo") && !says(app, "Saved"), "and the offer for the earlier Apply steps aside");
+        });
+    }
+
+    #[test]
+    fn navigating_away_keeps_a_pages_draft() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            draft_on_startup(app);
+            for place in [Place::Home, Place::Page(Page::Network), Place::Group(Group::Apps), Place::Page(Page::Displays)] {
+                let _ = app.update(Message::Go(place));
+                assert!(app.has_pending(Page::Startup), "{place:?}: the draft is still waiting");
+            }
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            assert!(app.pending().is_some(), "and its bar is there when the person comes back");
+            // The page is not asked to do anything by leaving it.
+            let _ = app.update(Message::Back);
+            assert!(app.has_pending(Page::Startup));
+        });
+    }
+
+    #[test]
+    fn a_page_with_changes_waiting_is_marked_in_the_sidebar_wherever_you_are() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            draft_on_startup(app);
+            assert_eq!(app.waiting_groups(), vec![Group::Apps]);
+            for place in [Place::Home, Place::Page(Page::Displays), Place::Group(Group::Connections)] {
+                let _ = app.update(Message::Go(place));
+                assert_eq!(app.waiting_groups(), vec![Group::Apps], "{place:?}: the group still carries the dot");
+                assert!(app.facts().waiting.contains(&Page::Startup), "{place:?}: and its page row");
+                let _ = app.settings_view();
+            }
+        });
+    }
+
+    /// The header's "pending" chip is gone from the new design: what says
+    /// "something is waiting" from a page that is not the one is the sidebar's
+    /// dot, which asks every page. Pinned for two pages at once, in two
+    /// modules, neither of them on screen.
+    #[test]
+    fn the_dot_says_waiting_when_any_page_has_changes_not_only_this_one() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            draft_on_startup(app);
+            let _ = app.update(Message::Desktop(DesktopMessage::WallpaperChanged(0, DesktopField::Timeout, "7".into())));
+            let _ = app.update(Message::Go(Place::Page(Page::Displays)));
+            assert!(app.pending().is_none(), "nothing on the page on screen");
+            assert!(app.has_pending(Page::Startup) && app.has_pending(Page::Wallpaper));
+            let waiting = app.waiting_pages();
+            assert!(waiting.contains(&Page::Startup) && waiting.contains(&Page::Wallpaper));
+            assert_eq!(waiting.len(), 2, "exactly the two pages with drafts");
+        });
+    }
+
+    #[test]
+    fn closing_with_changes_waiting_asks_and_closing_without_them_does_not() {
+        assert!(!close_needs_asking(&[]));
+        assert!(close_needs_asking(&[Page::Startup]));
+
+        app_in(|app| {
+            let main = app.main_window.unwrap();
+            let _ = app.update(Message::CloseRequested(main));
+            assert!(!app.close_asked, "nothing waiting: the window just closes");
+            assert!(!app.dialog_open());
+
+            let _ = app.update(Message::Go(Place::Page(Page::Displays)));
+            draft_on_startup(app);
+            let _ = app.update(Message::CloseRequested(main));
+            assert!(app.close_asked && app.dialog_open(), "changes waiting on another page: asked");
+            assert!(says(app, "Discard and close") && says(app, "Keep editing"));
+            assert!(says(app, "Startup has changes that aren't applied."), "and it names the page");
+
+            // A close request that is not the main window's asks nothing.
+            let mut other = window::Id::unique();
+            while Some(other) == app.main_window {
+                other = window::Id::unique();
+            }
+            app.close_asked = false;
+            let _ = app.update(Message::CloseRequested(other));
+            assert!(!app.close_asked);
+        });
+    }
+
+    #[test]
+    fn keep_editing_leaves_every_draft_and_discard_and_close_is_the_only_way_out() {
+        use iced::event::Status::Ignored;
+        app_in(|app| {
+            let main = app.main_window.unwrap();
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            draft_on_startup(app);
+            let _ = app.update(Message::CloseRequested(main));
+            assert!(app.dialog_open());
+
+            // Enter keeps editing: it must not throw work away on a press made
+            // out of habit.
+            let enter = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: Key::Named(key::Named::Enter),
+                key: Key::Named(key::Named::Enter),
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            let message = window_event(enter, Ignored, main, true).expect("Enter is a dialog key");
+            let answer = app.update(message);
+            assert_eq!(answer.units(), 0, "Enter does not close the window");
+            assert!(!app.close_asked, "Enter answered: keep editing");
+            assert!(app.has_pending(Page::Startup), "and nothing was discarded");
+            let _ = app.update(Message::CloseRequested(main));
+            assert!(app.close_asked);
+
+            // Nothing underneath answers while it is up.
+            let _ = app.update(Message::Go(Place::Page(Page::Displays)));
+            assert_eq!(app.place, Place::Page(Page::Startup));
+
+            // Escape is Keep editing.
+            let _ = app.update(Message::DialogKey(hyprforge_ui::widgets::DialogKey::Cancel));
+            assert!(!app.close_asked);
+            assert!(app.has_pending(Page::Startup), "the draft is as it was");
+            assert!(app.pending().is_some());
+        });
+    }
+
+    #[test]
+    fn a_second_close_request_while_the_question_is_open_closes_the_window() {
+        app_in(|app| {
+            let main = app.main_window.unwrap();
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            draft_on_startup(app);
+            let _ = app.update(Message::CloseRequested(main));
+            assert!(app.close_asked);
+            let closing = app.update(Message::CloseRequested(main));
+            assert!(!app.close_asked, "asked twice is answered");
+            assert!(closing.units() > 0, "and the window is told to close");
+        });
+    }
+
+    #[test]
+    fn a_palette_jump_leaves_every_draft_alone() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            draft_on_startup(app);
+            let waiting = app.pending().map(|p| p.summary);
+            let _ = app.update(Message::SearchChanged("network".into()));
+            let pick = app.results().first().expect("a result for network");
+            let _ = app.update(pick);
+            assert_ne!(app.place, Place::Page(Page::Startup), "the jump went somewhere");
+            let _ = app.update(Message::Reveal(Page::Displays, Vec::new()));
+            let _ = app.update(Message::Go(Place::Page(Page::Startup)));
+            assert_eq!(app.pending().map(|p| p.summary), waiting, "the draft is exactly as it was");
+        });
+    }
+
+    /// A window that exits on its close request never gets to ask. Only the
+    /// main window: the revert prompt must still go when it is closed.
+    #[test]
+    fn the_main_window_asks_before_it_closes_and_the_revert_prompt_does_not() {
+        assert!(!main_window_settings().exit_on_close_request);
+        assert!(revert_popup_settings().exit_on_close_request);
+    }
+
+    #[test]
+    fn the_closing_question_names_the_pages_in_words() {
+        assert_eq!(close_sentence(&["Tray"]), "Tray has changes that aren't applied.");
+        assert_eq!(close_sentence(&["Keybinds", "Tray"]), "Keybinds and Tray have changes that aren't applied.");
+        assert_eq!(
+            close_sentence(&["Keybinds", "Window rules", "Tray"]),
+            "Keybinds, Window rules and Tray have changes that aren't applied."
+        );
+    }
+}
+
+#[cfg(test)]
 mod revert_tests {
     use super::*;
 
@@ -5838,6 +6238,62 @@ mod render {
             .chain(Group::ALL.into_iter().map(Place::Group))
             .chain(Page::ALL.iter().map(|p| Place::Page(*p)))
             .collect()
+    }
+
+    /// The foot bar in each state the staged-changes design has: waiting
+    /// changes, after an Apply with Undo, with Undo refused, after an Undo
+    /// (nothing left to say), and a save that failed — on Sharing, the one page
+    /// that stages today, and narrow. `App::stub_applied` stands in for the
+    /// "Saved" answer no page gives yet.
+    ///
+    /// Drawn at the end of `render_every_screen`, which is the one manual-tier
+    /// test of this crate's pictures.
+    fn draw_the_foot_bar_states(shots: &str) {
+        {
+            use crate::modules::desktop::SharingFixture;
+            hyprforge_ui::theme::init(fixture_theme());
+            let (mut app, _) = App::new();
+            app.place = Place::Page(Page::Sharing);
+            app.open_tabs();
+            let saved = |undo: Option<Message>, why: Option<&str>| Applied {
+                summary: "Saved".into(),
+                undo,
+                why_not: why.map(str::to_string),
+            };
+            let states: [(&str, SharingFixture, Option<Applied<Message>>); 5] = [
+                ("draft", SharingFixture::Draft, None),
+                ("saved-undo", SharingFixture::Plain, Some(saved(Some(Message::Noop), None))),
+                (
+                    "saved-no-undo",
+                    SharingFixture::Plain,
+                    Some(saved(None, Some("Undo would leave the new picture on DP-2 until you log in again"))),
+                ),
+                // After an Undo is applied there is no further offer: the page, bar-less.
+                ("after-undo", SharingFixture::Plain, None),
+                ("save-failed", SharingFixture::SaveFailed, None),
+            ];
+            for (name, fixture, applied) in states {
+                app.desktop.render_fixture_sharing(fixture);
+                app.stub_applied = applied.map(|a| (Page::Sharing, a));
+                draw(&app, shots, &format!("x0-{name}"), 1100.0, 760.0, 1.0);
+                draw(&app, shots, &format!("x0-{name}-narrow"), 640.0, 700.0, 1.0);
+                draw(&app, shots, &format!("x0-{name}-wide-scaled"), 1280.0, 800.0, 1.6);
+            }
+            // And the question closing asks, over a page with a draft.
+            app.stub_applied = None;
+            app.desktop.render_fixture_sharing(SharingFixture::Draft);
+            app.main_window = Some(window::Id::unique());
+            let main = app.main_window.unwrap();
+            let _ = app.update(Message::CloseRequested(main));
+            draw(&app, shots, "x0-close-question", 1100.0, 760.0, 1.0);
+            draw(&app, shots, "x0-close-question-narrow", 640.0, 700.0, 1.0);
+            // Three bands over a short page: the sidebar notice, a device
+            // asking to pair, and the Apply bar.
+            let _ = app.update(Message::CloseKeep);
+            app.sidebar_notice = Notice::Shown;
+            app.bluetooth.render_fixture_pairing(crate::modules::bluetooth::PairingFixture::Held);
+            draw(&app, shots, "x0-three-bands", 1100.0, 600.0, 1.0);
+        }
     }
 
     #[test]
@@ -6365,6 +6821,7 @@ mod render {
                     editor(page, &format!("session-{label}"), normal, &|a| a.session.render_fixture(tab, fields));
                 }
             }
+            draw_the_foot_bar_states(&shots);
         });
     }
 }

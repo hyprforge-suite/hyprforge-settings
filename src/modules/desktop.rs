@@ -252,7 +252,7 @@ pub enum Message {
     AdoptConfirm,
     AdoptCancel,
     /// Whether `hyprforge-trayd` should show the night light icon. Same
-    /// shape as `network::Message::TrayToggled` — only reachable from a
+    /// shape as Bluetooth's `TrayToggled` — only reachable from a
     /// loaded [`TrayPrefs`] (see `night_light_tray_row`), guarded again in
     /// `update`. A separate variant from `KeepAwakeTrayToggled` because
     /// this screen owns two of the four tray fields, not one.
@@ -311,8 +311,7 @@ pub struct DesktopModule {
     /// out hypridle listeners that had no replacement anywhere. A failed
     /// save or a failed apply of the same tab drops it.
     pending_retire: Option<PendingRetire>,
-    /// The on-disk `tray.toml`, loaded once at construction. Same shape
-    /// and same reasoning as `network::NetworkModule::tray_prefs`: kept as
+    /// The on-disk `tray.toml`, loaded once at construction. Kept as
     /// the whole [`TrayPrefs`] (not just `night_light`/`keep_awake`) so a
     /// toggle here can write back `network` and `bluetooth` unchanged, and
     /// `Err` (a file that exists and would not parse) renders no checkbox
@@ -1133,7 +1132,7 @@ impl SettingsModule for DesktopModule {
                     return Task::none();
                 }
                 // Read-modify-write, never a save of `tray_prefs`: that copy is
-                // from when this page was built, and the Network, Bluetooth
+                // from when this page was built, and the Bluetooth
                 // and Tray pages write this file too. Saving it put their
                 // changes back — `prefs::update` reloads first and touches
                 // only this one field.
@@ -1615,7 +1614,7 @@ impl DesktopModule {
     /// The "show in tray" row for the night light icon, on the Night
     /// light page — this is literally that feature's own page, so the
     /// toggle for its tray icon belongs here rather than anywhere else.
-    /// Same shape and reasoning as `network::NetworkModule::tray_row`.
+    /// Same shape and reasoning as the keep-awake row.
     fn night_light_tray_row(&self, scale: FontScale) -> Element<'_, Message> {
         match &self.tray_prefs {
             Ok(prefs) => setting_row(
@@ -2261,7 +2260,7 @@ listener {
             let _ = m.update(Message::KeepAwakeTrayToggled(true));
 
             let on_disk = hyprforge_tray::prefs::load().unwrap();
-            assert!(!on_disk.network, "the Network page's write must survive");
+            assert!(!on_disk.network, "the Tray page's write must survive");
             assert!(on_disk.night_light && on_disk.keep_awake, "this page's writes land");
         });
     }

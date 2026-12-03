@@ -108,6 +108,10 @@ pub enum Sign {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
     Network,
+    /// The network in use: its addresses, Disconnect, Forget. About one
+    /// thing, so reached from that network's row only ([`Page::has_subject`]).
+    NetworkDetails,
+    SavedNetworks,
     Bluetooth,
     Sharing,
     Displays,
@@ -144,6 +148,8 @@ impl Page {
     /// In the order a group page lists them.
     pub const ALL: &'static [Page] = &[
         Page::Network,
+        Page::NetworkDetails,
+        Page::SavedNetworks,
         Page::Bluetooth,
         Page::Sharing,
         Page::Displays,
@@ -173,6 +179,8 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Network => "Network",
+            Page::NetworkDetails => "Network details",
+            Page::SavedNetworks => "Saved networks",
             Page::Bluetooth => "Bluetooth",
             Page::Sharing => "Sharing",
             Page::Displays => "Displays",
@@ -203,6 +211,7 @@ impl Page {
         match self {
             Page::Network | Page::Bluetooth | Page::Sharing => Parent::Group(Group::Connections),
             Page::Displays | Page::KeyboardAndMouse => Parent::Group(Group::Devices),
+            Page::NetworkDetails | Page::SavedNetworks => Parent::Page(Page::Network),
             Page::NightLight => Parent::Page(Page::Displays),
             Page::MoreSleepSettings => Parent::Page(Page::SleepAndHibernate),
             Page::TouchpadGestures => Parent::Page(Page::KeyboardAndMouse),
@@ -233,12 +242,9 @@ impl Page {
     /// Whether this page is about one thing that is chosen elsewhere — a
     /// network, a device — so it is reached from the row that names it and
     /// from nowhere else: not a link at its parent's foot, not a search
-    /// result, not a `--screen` name. None is yet; the Network and
-    /// Bluetooth passes add the first two.
+    /// result, not a `--screen` name.
     pub fn has_subject(self) -> bool {
-        // `self` is unused until the first page about a subject exists.
-        let _ = self;
-        false
+        matches!(self, Page::NetworkDetails)
     }
 
     /// The sub-pages linked from the foot of this page, in order.
@@ -259,6 +265,9 @@ impl Page {
     pub fn words(self) -> &'static [&'static str] {
         match self {
             Page::Network => &["wifi", "wi-fi", "wireless", "internet", "ethernet"],
+            // Never found: it has no name until a network is chosen.
+            Page::NetworkDetails => &[],
+            Page::SavedNetworks => &["saved networks", "saved-networks", "forget network", "known networks"],
             Page::Bluetooth => &["bt"],
             Page::Sharing => &["screen-sharing", "screensharing", "screen sharing", "screencast"],
             Page::Displays => &["monitors", "monitor", "screens", "resolution", "scaling", "refresh rate"],
@@ -298,7 +307,7 @@ impl Page {
     /// The mark beside this page on a group page and in Home.
     pub fn sign(self) -> Sign {
         match self {
-            Page::Network => Sign::Page(PageMark::Network),
+            Page::Network | Page::NetworkDetails | Page::SavedNetworks => Sign::Page(PageMark::Network),
             Page::Bluetooth => Sign::Page(PageMark::Bluetooth),
             Page::Sharing => Sign::Page(PageMark::ScreenSharing),
             Page::Displays => Sign::Page(PageMark::Display),
@@ -419,6 +428,7 @@ pub fn place_from_cli(name: &str) -> Option<Place> {
     let page = match name.as_str() {
         "home" => return Some(Place::Home),
         "network" | "wifi" | "wi-fi" => Page::Network,
+        "saved-networks" => Page::SavedNetworks,
         "bluetooth" | "bt" => Page::Bluetooth,
         "screen-sharing" | "screensharing" | "sharing" => Page::Sharing,
         "displays" | "monitors" => Page::Displays,
@@ -488,8 +498,8 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_four_pages_and_each_is_listed_once() {
-        assert_eq!(Page::ALL.len(), 24);
+    fn there_are_twenty_six_pages_and_each_is_listed_once() {
+        assert_eq!(Page::ALL.len(), 26);
         for (i, page) in Page::ALL.iter().enumerate() {
             assert!(!Page::ALL[i + 1..].contains(page), "{page:?} is listed twice");
         }
@@ -594,6 +604,7 @@ mod tests {
     fn every_old_screen_name_still_opens_the_page_its_setting_moved_to() {
         let table: &[(&[&str], Page)] = &[
             (&["network", "wifi", "wi-fi"], Page::Network),
+            (&["saved-networks"], Page::SavedNetworks),
             (&["bluetooth", "bt"], Page::Bluetooth),
             (&["screen-sharing", "screensharing", "sharing"], Page::Sharing),
             (&["displays", "monitors"], Page::Displays),
@@ -626,9 +637,14 @@ mod tests {
         }
         // Case, spaces and underscores never mattered.
         assert_eq!(place_from_cli(" Night_Light "), Some(Place::Page(Page::NightLight)));
-        // Every page can be named by something.
-        for page in Page::ALL {
+        // Every page can be named by something — except one about a single
+        // thing (a network, a device): there is nothing to open it on by
+        // name, so it is reached from its row.
+        for page in Page::ALL.iter().filter(|p| !p.has_subject()) {
             assert!(table.iter().any(|(_, p)| p == page), "{page:?} has no --screen name");
+        }
+        for page in Page::ALL.iter().filter(|p| p.has_subject()) {
+            assert!(!table.iter().any(|(_, p)| p == page), "{page:?} must not have a --screen name");
         }
     }
 
@@ -638,7 +654,7 @@ mod tests {
     #[test]
     fn every_alias_a_page_can_be_launched_by_also_finds_it_in_search() {
         let mut names: Vec<&str> = vec![
-            "network", "wifi", "wi-fi", "bluetooth", "bt", "screen-sharing", "screensharing", "sharing",
+            "network", "wifi", "wi-fi", "saved-networks", "bluetooth", "bt", "screen-sharing", "screensharing", "sharing",
             "displays", "monitors", "night-light", "nightlight", "keyboard-mouse", "input", "keyboard",
             "mouse", "gestures", "power", "battery", "idle", "keep-awake", "idle-lock", "sleep",
             "appearance", "theme", "animations", "wallpaper", "desktop", "windows", "workspaces",
@@ -680,6 +696,18 @@ mod tests {
     fn an_unknown_name_is_refused_rather_than_falling_back() {
         assert_eq!(place_from_cli("bogus"), None);
         assert_eq!(place_from_cli(""), None);
+    }
+
+    /// A page about one network is reached from that network's row. It has
+    /// no words of its own to be found by, and nothing to be named by.
+    #[test]
+    fn a_page_about_one_thing_has_no_words_and_no_screen_name() {
+        assert!(Page::NetworkDetails.has_subject());
+        assert!(Page::NetworkDetails.words().is_empty());
+        assert!(!Page::SavedNetworks.has_subject(), "the list of them is an ordinary sub-page");
+        for page in Page::ALL.iter().filter(|p| p.has_subject()) {
+            assert!(place_from_cli(page.title()).is_none(), "{page:?} opens by its title");
+        }
     }
 
 }

@@ -8,10 +8,11 @@
 //! also what makes it the smallest module here — no trait to be generic
 //! over, no mock, no `Arc<dyn Backend>`.
 //!
-//! # Two other screens already write this file
+//! # Other screens write this file too
 //!
-//! `network.rs` and `bluetooth.rs` each carry their own "Show in tray"
-//! checkbox for the one icon they own, and both save through
+//! `desktop.rs` carries a "Show in tray" switch for each of the two icons
+//! its pages own (Night light, Keep awake), and `bluetooth.rs` still
+//! carries one for its own icon; every one saves through
 //! `hyprforge_tray::prefs::update` for the reason documented on that
 //! function: this file has more than one writer inside a single
 //! `hyprforge-settings` process, and a save built from a copy loaded at
@@ -48,7 +49,7 @@ const OFFSET_RANGE: std::ops::RangeInclusive<i32> = 0..=120;
 
 pub struct TrayModule {
     /// The on-disk preferences, loaded once at construction — same rule
-    /// as `network::NetworkModule::tray_prefs` and for the same reason.
+    /// as `desktop::DesktopModule::tray_prefs` and for the same reason.
     /// Every write below reloads through `prefs::update` rather than
     /// saving this copy back, so this field exists only to answer "what
     /// is on disk as of the last load or the last write this screen made",
@@ -529,25 +530,23 @@ mod tests {
         });
     }
 
-    /// The same property, against `network.rs`'s own writer rather than a
-    /// second `TrayModule` — the pairing the brief this screen was built
-    /// from called out by name.
+    /// The same property, against the other writer of `tray.toml` that is
+    /// left: Night light's own "Show in tray". Both are built before either
+    /// writes, so each holds a copy that is stale by the time it saves.
     #[test]
-    fn a_tray_screen_and_a_network_screen_writing_different_fields_both_survive() {
-        use crate::modules::network::{LazyNetworkManagerBackend, NetworkModule};
+    fn a_tray_icon_switched_on_the_tray_page_leaves_night_lights_switch_alone() {
+        use crate::modules::desktop::{DesktopModule, Message as DesktopMessage};
 
         with_temp_config(|_dir| {
             let (mut tray, _task) = TrayModule::new();
-            let (mut net, _net_task) =
-                NetworkModule::new(std::sync::Arc::new(LazyNetworkManagerBackend::new()));
+            let (mut desktop, _desktop_task) = DesktopModule::new();
 
-            let _ = tray.update(Message::OffsetChanged(48));
-            let _ = tray.update(Message::OffsetReleased);
-            let _ = net.update(crate::modules::network::Message::TrayToggled(false));
+            let _ = desktop.update(DesktopMessage::NightLightTrayToggled(true));
+            let _ = tray.update(Message::NetworkToggled(false));
 
             let on_disk = hyprforge_tray::prefs::load().unwrap();
-            assert_eq!(on_disk.menu_y_offset, 48, "the tray screen's own write must survive");
-            assert!(!on_disk.network, "network's write must also land");
+            assert!(!on_disk.network, "the Tray page's own write must land");
+            assert!(on_disk.night_light, "and Night light's switch must survive it");
         });
     }
 

@@ -115,9 +115,8 @@ pub enum Message {
     /// asked for in order to show the outcome without waiting on the next
     /// poll to re-read it.
     Trusted(Address, bool, Result<(), LoadError>),
-    /// Whether `hyprforge-trayd` should show the Bluetooth icon. Same
-    /// shape as `network::Message::TrayToggled` — only reachable from a
-    /// loaded [`TrayPrefs`], guarded again in `update`.
+    /// Whether `hyprforge-trayd` should show the Bluetooth icon. Only
+    /// reachable from a loaded [`TrayPrefs`], guarded again in `update`.
     TrayToggled(bool),
 
     // --- Pairing ------------------------------------------------------
@@ -181,8 +180,7 @@ pub struct BluetoothModule<B: BluetoothBackend + 'static> {
     /// Already grouped and sorted by [`for_display`] — this module does
     /// not re-implement that.
     devices: Vec<Device>,
-    /// The on-disk `tray.toml`, loaded once at construction. Same shape
-    /// and same reasoning as `network::NetworkModule::tray_prefs`: kept
+    /// The on-disk `tray.toml`, loaded once at construction. Kept
     /// as the whole [`TrayPrefs`] so a toggle here can write back
     /// `network` unchanged, and `Err` (a file that exists and would not
     /// parse) renders no checkbox at all rather than guessing a value.
@@ -491,8 +489,7 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 Task::none()
             }
             Message::TrayToggled(shown) => {
-                // Read-modify-write — see `network::Message::TrayToggled`'s
-                // arm and `hyprforge_tray::prefs::update`'s own doc
+                // Read-modify-write — see `hyprforge_tray::prefs::update`'s own doc
                 // comment for why a save built from this screen's own
                 // (possibly stale) `tray_prefs` copy is not safe here.
                 match hyprforge_tray::prefs::update(|p| p.bluetooth = shown) {

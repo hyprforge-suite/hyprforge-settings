@@ -1,14 +1,21 @@
-//! The Network screen: wired interfaces, and Wi-Fi — the radio, the
-//! network list, joining, and saved networks.
+//! The Network pages: wired ports and Wi-Fi — the radio, the networks in
+//! range, the network in use and its own page, and the saved networks.
 //!
 //! Everything that talks to NetworkManager lives in `hyprforge-network`
-//! already — this module is the screen on top of it, and nothing more.
+//! already — this module is the pages on top of it, and nothing more.
 //! It is generic over [`NetworkBackend`] for the same reason
 //! `hyprforge-network` itself is split into a trait and a real
 //! implementation: the tests below drive a `MockBackend` (behind the `mock` feature), and
-//! `main.rs` drives [`NetworkManagerBackend`](hyprforge_network::NetworkManagerBackend), and the screen's logic —
-//! which row is clickable, what a wrong password does to the state — is
+//! `main.rs` drives [`NetworkManagerBackend`](hyprforge_network::NetworkManagerBackend), and the pages' logic —
+//! which row is pressable, what a wrong password does to the state — is
 //! identical either way.
+//!
+//! The shell draws the pages from this module's rows (`network_page`,
+//! `details_page`, `saved_page`) and goes where [`opens`] says after a
+//! message. What a verb does, it does at once: a busy guard keeps a second
+//! press from racing the first, a generation counter keeps a poll asked
+//! before the verb finished from putting the old state back, and a
+//! refusal is said on the row that was refused — never in a banner.
 //!
 //! # The one rule this module exists to keep
 //!
@@ -17,36 +24,55 @@
 //! `Debug` renders a count, from the moment a keystroke lands to the
 //! moment it crosses into `hyprforge_network::NetworkBackend::connect`.
 
+use crate::module::{SearchEntry, SettingsModule};
+use crate::modules::reveal;
+use crate::places::Page;
 use hyprforge_network::backend::{for_display, ConnectionDetails, NetworkBackend, SavedNetwork, Status};
 use hyprforge_network::{
-    AccessPoint, NetworkError, Psk, RadioState, Security, WiredState, WiredStatus,
+    AccessPoint, NetworkError, Psk, RadioState, Security, Ssid, WiredState, WiredStatus,
 };
-use hyprforge_tray::Prefs as TrayPrefs;
 use hyprforge_ui::density::ControlWidth;
-use hyprforge_ui::theme::{self, spacing, FontScale, BASE_TEXT_SIZE};
+use hyprforge_ui::glyph::Mark;
+use hyprforge_ui::theme::{self, spacing, FontScale};
 use hyprforge_ui::widgets::{
-    chip, config_line, fact, hero_card, hint_text, meta_text, primary_button,
-    scaled_text, secondary_button, section_label, setting_list, setting_row, text_field, toggle, Tint,
+    chevron_space, config_line, hero_card, hint_text, primary_button, scaled_text, secondary_button,
+    setting_list, text_field, toggle, LinkRow, SettingRow, Tint,
 };
-use iced::widget::{column, row};
+use iced::widget::{button, column, container, row};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::module::SettingsModule;
-
-/// How often the screen re-polls status and access points while it's open,
-/// so a network that appeared or a signal that changed shows up without
-/// the user having to hit Refresh. Independent of [`ScanPressed`], which
-/// asks the radio to actively scan — this just re-reads what it already
-/// knows.
-///
-/// [`ScanPressed`]: Message::ScanPressed
+/// How often the pages re-poll status and access points while they are
+/// open, so a network that appeared or a signal that changed shows up
+/// without anyone asking.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// A load-time failure, reduced to what the screen needs: text to show,
-/// and whether it's the one kind of failure ([`NetworkError::Unavailable`])
-/// that must never be confused with an empty list.
+/// The one row when NetworkManager is not running. Settings' own words:
+/// no program, no command — the library's text names both.
+const NOT_RUNNING: &str = "Networks aren't available because the network service isn't running";
+/// Saved networks on a machine with no Wi-Fi adapter: true whether or not it
+/// has a cable port.
+const NO_WIFI: &str = "This computer has no Wi-Fi";
+/// The one row when there is nothing to connect with.
+const NO_ADAPTER: &str = "This computer has no network adapter";
+
+/// Why a call failed, reduced to what the pages decide on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// NetworkManager is not running: never an empty list.
+    Unavailable,
+    /// A machine with no Wi-Fi adapter, which is a kind of machine and
+    /// not a failure — a desktop on a cable.
+    NoWifiDevice,
+    TimedOut,
+    Refused,
+    BadPassword,
+}
+
+/// A failure, reduced to what the pages need: which kind, and the
+/// library's own words — which only ever reach the dim config line, and
+/// the join form that already showed them.
 ///
 /// `NetworkError` itself isn't `Clone` (nor should `Message` need it to
 /// be, since it carries nothing sensitive) — this is the boundary where a
@@ -54,26 +80,35 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct LoadError {
     message: String,
-    unavailable: bool,
-    /// [`NetworkError::NoWifiDevice`]: a machine with no Wi-Fi adapter,
-    /// which is a kind of machine and not a failure — a desktop on a
-    /// cable. It used to reach the warning banner on every refresh.
-    no_wifi_device: bool,
+    kind: Failure,
+}
+
+impl LoadError {
+    fn unavailable(&self) -> bool {
+        self.kind == Failure::Unavailable
+    }
+
+    fn no_wifi_device(&self) -> bool {
+        self.kind == Failure::NoWifiDevice
+    }
 }
 
 impl From<NetworkError> for LoadError {
     fn from(e: NetworkError) -> Self {
-        LoadError {
-            unavailable: matches!(e, NetworkError::Unavailable),
-            no_wifi_device: matches!(e, NetworkError::NoWifiDevice),
-            message: e.to_string(),
-        }
+        let kind = match &e {
+            NetworkError::Unavailable => Failure::Unavailable,
+            NetworkError::NoWifiDevice => Failure::NoWifiDevice,
+            NetworkError::TimedOut(_) => Failure::TimedOut,
+            NetworkError::BadPassphrase => Failure::BadPassword,
+            NetworkError::Refused(_) => Failure::Refused,
+        };
+        LoadError { kind, message: e.to_string() }
     }
 }
 
 /// The result of one refresh: independent calls, independent outcomes.
 /// A failure in `access_points` must not discard a successful `status`,
-/// and vice versa — the screen shows as much true information as it has,
+/// and vice versa — the pages show as much true information as they have,
 /// not the least common denominator of the calls.
 #[derive(Debug, Clone)]
 pub struct Loaded {
@@ -94,7 +129,7 @@ async fn load<B: NetworkBackend + ?Sized>(backend: Arc<B>) -> Loaded {
     }
 }
 
-/// The connection's facts, as the Wi-Fi card lists them: plain labels,
+/// The connection's facts, as the network's page lists them: plain labels,
 /// one value per line, and no row at all for a family or a router that
 /// is not there.
 fn detail_facts(details: &ConnectionDetails) -> Vec<(&'static str, String)> {
@@ -146,39 +181,58 @@ fn wired_action(state: WiredState) -> Option<WiredAction> {
     }
 }
 
-/// A wired port's second line: its state, then whatever NetworkManager
-/// adds to it.
-fn wired_detail(port: &WiredStatus) -> String {
-    let mut parts = vec![port.interface.clone()];
-    parts.push(
-        match port.state {
-            WiredState::Connected => "Connected",
-            WiredState::Connecting => "Connecting…",
-            WiredState::CableUnplugged => "Cable unplugged",
-            WiredState::Disconnected => "Cable plugged in, not connected",
-        }
-        .to_string(),
-    );
-    if let Some(name) = &port.connection {
-        parts.push(name.clone());
+/// A link speed in the units a person says it in: "1 Gb/s", "2.5 Gb/s",
+/// "100 Mb/s".
+fn speed_label(mbps: u32) -> String {
+    if mbps >= 1000 {
+        format!("{} Gb/s", f64::from(mbps) / 1000.0)
+    } else {
+        format!("{mbps} Mb/s")
     }
-    if let Some(speed) = port.speed_mbps {
-        parts.push(format!("{speed} Mb/s"));
+}
+
+/// A wired port's state, in plain words — the hint under its name.
+fn wired_hint(port: &WiredStatus) -> String {
+    match port.state {
+        WiredState::Connected => match port.speed_mbps {
+            Some(speed) => format!("Connected, {}", speed_label(speed)),
+            None => "Connected".to_string(),
+        },
+        WiredState::Connecting => "Connecting…".to_string(),
+        WiredState::CableUnplugged => "Cable unplugged".to_string(),
+        WiredState::Disconnected => "Plugged in, not connected".to_string(),
     }
-    parts.join(" \u{b7} ")
+}
+
+/// What a port is called: "Ethernet", then "Ethernet 2" and so on in
+/// NetworkManager's order.
+fn wired_name(index: usize) -> String {
+    if index == 0 { "Ethernet".to_string() } else { format!("Ethernet {}", index + 1) }
 }
 
 /// Whether the radio row gets a control that can actually do something.
 ///
 /// `RadioState::HardwareOff` means a rocker switch or an Fn key is what
 /// has to move — no D-Bus call changes that — so this is `false` there and
-/// nowhere else. Pulled out as its own function, rather than left as an
-/// inline match arm in `radio_row`, so the property "hardware-off gets no
-/// toggle" is something a test can assert directly instead of only being
-/// implied by which arm of a view function happens to construct a
-/// `checkbox`.
+/// nowhere else.
 fn radio_offers_toggle(radio: Option<RadioState>) -> bool {
     matches!(radio, Some(RadioState::On) | Some(RadioState::Off))
+}
+
+/// Whether a network is secured at all: a lock is drawn for it. Open and
+/// enhanced-open (OWE) networks ask for no password and have none.
+fn is_locked(security: Security) -> bool {
+    !matches!(security, Security::Open | Security::Owe)
+}
+
+/// Why a network cannot be joined from here, in Settings' own words — the
+/// library's say how to do it with a program.
+fn cannot_join(security: Security) -> Option<&'static str> {
+    match security {
+        Security::Enterprise => Some("Work or school sign-in isn't supported yet"),
+        Security::Wep => Some("Its old kind of security isn't supported"),
+        _ => None,
+    }
 }
 
 /// A network being joined: the row that was clicked, plus whatever has
@@ -198,19 +252,32 @@ struct JoinDraft {
     error: Option<String>,
 }
 
+/// A row of the Network page that something can bring into view: a search
+/// result, in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Row {
+    Wifi,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Refresh,
     // Boxed: `Loaded` carries five results, and every other variant is a
     // button press — the enum would be as large as the biggest refresh.
-    Loaded(Box<Loaded>),
-    ScanPressed,
-    ScanRequested(Result<(), LoadError>),
+    /// An answer, with the generation it was asked under: one asked before
+    /// a verb finished is not believed after it.
+    Polled(u64, Box<Loaded>),
+    /// The Network page is (not) the one on screen.
+    Viewing(bool),
     RadioToggled(bool),
     RadioSet(Result<(), LoadError>),
-    /// Index into the currently-shown, already-deduplicated access point
-    /// list — never a raw D-Bus path, which the screen never sees.
-    RowClicked(usize),
+    /// A network in range, by name — never a row number, which a refresh
+    /// can move under the pointer.
+    RowClicked(Ssid),
+    /// The connected network's row: its own page.
+    OpenDetails,
+    /// The "Saved networks" row.
+    OpenSaved,
     /// Carries a [`Psk`] rather than the `String` the text field hands
     /// over, because `Message` derives `Debug` and this variant is
     /// produced on every keystroke. As a `String` it rendered as
@@ -231,37 +298,40 @@ pub enum Message {
     WiredConnect(String),
     WiredDisconnect(String),
     WiredChanged(Result<(), LoadError>),
-    /// The connected Wi-Fi card's Disconnect button.
+    /// The network's page: Disconnect.
     WifiDisconnect,
     WifiDisconnected(Result<(), LoadError>),
-    /// Whether `hyprforge-trayd` should show the network icon.
-    ///
-    /// Only reachable from a loaded [`TrayPrefs`] — see `tray_row` — so
-    /// this never has to guess a value for the field it does not own
-    /// (`bluetooth`). Guarded again in `update` anyway, same pattern as
-    /// [`Message::RadioToggled`] against a hardware-off radio.
-    TrayToggled(bool),
+    /// Outline a row for a moment: what `Reveal(Page::Network,
+    /// [Highlight(row)])` sends, from a search result for it.
+    Highlight(Row),
+    /// The outline's time is up; carries when it was drawn.
+    OutlineEnded(Instant),
+}
+
+/// Where the shell goes after the module has taken `message`: the pages
+/// that are about a network are opened from its row.
+pub(crate) fn opens(message: &Message) -> Option<Page> {
+    match message {
+        Message::OpenDetails => Some(Page::NetworkDetails),
+        Message::OpenSaved => Some(Page::SavedNetworks),
+        _ => None,
+    }
 }
 
 pub struct NetworkModule<B: NetworkBackend + 'static> {
     backend: Arc<B>,
-    /// `true` until the first [`Message::Loaded`] lands, so the screen can
-    /// say "loading" instead of "no networks" while the first round trip
-    /// is still in flight.
+    /// `true` until the first answer lands, so the page draws nothing but
+    /// its title rather than "no networks" while the first round trip is
+    /// still in flight.
     loading: bool,
-    /// Set only from [`NetworkError::Unavailable`], and rendered as its
-    /// own state rather than folded into `access_points` being empty —
-    /// the whole distinction `hyprforge-network` was written to keep.
-    unavailable: Option<String>,
-    /// Anything else that went wrong: a scan that failed, a forget that
-    /// didn't take. Cleared on the next successful action of the same
-    /// kind, not on every refresh, so it doesn't flash away before it's
-    /// been read.
-    error: Option<String>,
+    /// Set only from [`NetworkError::Unavailable`], and drawn as its own
+    /// state rather than folded into `access_points` being empty — the
+    /// whole distinction `hyprforge-network` was written to keep.
+    unavailable: bool,
     status: Option<Status>,
     /// The last load's status call failed for a reason other than
     /// NetworkManager being absent or there being no Wi-Fi adapter. `status`
-    /// then still holds the load before, which Home must not repeat.
+    /// then still holds the load before, which nothing may repeat.
     status_silent: bool,
     /// Already deduplicated and sorted by [`for_display`] — this module
     /// does not re-implement that.
@@ -269,35 +339,55 @@ pub struct NetworkModule<B: NetworkBackend + 'static> {
     saved: Vec<SavedNetwork>,
     /// Every Ethernet port NetworkManager manages; empty on most laptops.
     wired: Vec<WiredStatus>,
-    /// The port a Connect or Disconnect is in flight for, so its button
-    /// can say so and not be pressed twice.
+    /// The wired read has answered at least once since NetworkManager was
+    /// last there. An empty `wired` means "no ports" only when it has: before
+    /// that it means "not asked yet", or "asked and not answered".
+    wired_answered: bool,
+    /// The same for the saved networks: a list that never answered is not
+    /// a list with nothing in it, and does not send Saved networks away.
+    saved_answered: bool,
+    /// The port a Connect or Disconnect is in flight for, and which.
     wired_busy: Option<String>,
-    /// A Wi-Fi Disconnect is in flight, so its button can say so and not
-    /// be pressed twice.
+    wired_asked: Option<WiredAction>,
+    /// The last wired verb that was refused: the port, the verb and the
+    /// library's words (for the config line).
+    wired_failed: Option<(String, WiredAction, String)>,
+    /// A Disconnect is in flight, so its button can say so and not be
+    /// pressed twice; and the last one that was refused.
     wifi_busy: bool,
+    disconnect_failed: Option<String>,
+    /// A Forget is in flight for this saved connection; and the last one
+    /// that was refused.
+    forgetting: Option<String>,
+    forget_failed: Option<(String, String)>,
+    /// The Wi-Fi switch has a change in flight, which way, and whether the
+    /// last one was refused (and which way it was asked).
+    radio_busy: bool,
+    radio_asked: Option<bool>,
+    radio_refused: Option<bool>,
     /// The connected network's addresses, router and DNS. `None` while
-    /// not connected *and* when the last read failed — the failure is in
-    /// `error`, so the card still shows the network without the facts.
+    /// not connected *and* when the last read failed.
     details: Option<ConnectionDetails>,
-    /// `false` on a machine with no Wi-Fi adapter — see
-    /// [`LoadError::no_wifi_device`]. Starts `true`: a Wi-Fi section that
-    /// disappears once the first load says so is better than one that
-    /// appears late on nearly every machine.
+    /// The last read of the addresses failed: the network's page says so
+    /// in place of its facts.
+    details_failed: bool,
+    /// `false` on a machine with no Wi-Fi adapter. Starts `true`: a Wi-Fi
+    /// section that disappears once the first load says so is better than
+    /// one that appears late on nearly every machine.
     wifi_present: bool,
-    scanning: bool,
     joining: Option<JoinDraft>,
-    /// The on-disk `tray.toml`, loaded once at construction.
-    ///
-    /// `Err` means the file exists and would not parse — the rule in
-    /// CLAUDE.md about never collapsing "could not read" into "nothing
-    /// configured". Kept as the *whole* [`TrayPrefs`], not just this
-    /// screen's `network` bit, so toggling here can write back
-    /// `bluetooth` unchanged instead of a default that would silently
-    /// switch the other icon off. While this is `Err`, `tray_row` shows
-    /// no checkbox at all, and [`Message::TrayToggled`] has nothing to
-    /// flip — there is no last-known-good value to start from, and
-    /// guessing one is exactly the write this field exists to prevent.
-    tray_prefs: Result<TrayPrefs, String>,
+    /// A connect is in flight to this network: a second press while it runs
+    /// does nothing.
+    connecting: Option<Ssid>,
+    /// The last connect that failed, to which network, and the library's
+    /// words (for the config line). Cleared by the next attempt.
+    couldnt: Option<(Ssid, String)>,
+    /// Bumped by every verb that worked. A poll carries the number it was
+    /// asked under, so one asked earlier cannot put the old state back.
+    generation: u64,
+    /// Whether the Network page is the one on screen.
+    viewing: bool,
+    highlight: Option<reveal::Highlighted<Row>>,
 }
 
 impl<B: NetworkBackend + 'static> NetworkModule<B> {
@@ -305,42 +395,48 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
     /// the first load.
     ///
     /// A `NetworkManagerBackend` connects asynchronously and can fail
-    /// (no bus, no NetworkManager) — `main.rs` resolves that before
-    /// calling here, or hands over a backend that resolves it lazily on
-    /// first call, so this constructor never has to be fallible itself.
+    /// (no bus, no NetworkManager) — `main.rs` hands over a backend that
+    /// resolves that lazily on first call, so this constructor never has
+    /// to be fallible itself.
     pub fn new(backend: Arc<B>) -> (Self, Task<Message>) {
-        // A missing file is first run and loads as defaults; a file that
-        // exists and will not parse is reported here, in the same banner
-        // every other load failure on this screen uses, rather than
-        // silently treated as "both icons shown".
-        let (tray_prefs, tray_error) = match hyprforge_tray::prefs::load() {
-            Ok(prefs) => (Ok(prefs), None),
-            Err(e) => (Err(e.to_string()), Some(e.to_string())),
-        };
         let module = NetworkModule {
             backend,
             loading: true,
-            unavailable: None,
-            error: tray_error,
+            unavailable: false,
             status: None,
             status_silent: false,
             access_points: Vec::new(),
             saved: Vec::new(),
             wired: Vec::new(),
+            wired_answered: false,
+            saved_answered: false,
             wired_busy: None,
+            wired_asked: None,
+            wired_failed: None,
             wifi_busy: false,
+            disconnect_failed: None,
+            forgetting: None,
+            forget_failed: None,
+            radio_busy: false,
+            radio_asked: None,
+            radio_refused: None,
             details: None,
+            details_failed: false,
             wifi_present: true,
-            scanning: false,
             joining: None,
-            tray_prefs,
+            connecting: None,
+            couldnt: None,
+            generation: 0,
+            viewing: false,
+            highlight: None,
         };
-        let task = Task::perform(load(Arc::clone(&module.backend)), |loaded| Message::Loaded(Box::new(loaded)));
+        let task = module.refresh_task();
         (module, task)
     }
 
     fn refresh_task(&self) -> Task<Message> {
-        Task::perform(load(Arc::clone(&self.backend)), |loaded| Message::Loaded(Box::new(loaded)))
+        let generation = self.generation;
+        Task::perform(load(Arc::clone(&self.backend)), move |loaded| Message::Polled(generation, Box::new(loaded)))
     }
 
     /// What Home and the group pages say about the network, from what this
@@ -350,12 +446,17 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
     /// on); `NotRunning` for the one failure that means exactly that.
     pub(crate) fn reading(&self) -> crate::states::Reading<crate::states::NetworkFacts> {
         use crate::states::{NetworkFacts, Reading, WifiFacts};
-        if self.unavailable.is_some() {
+        if self.unavailable {
             return Reading::NotRunning;
         }
         let wired = self.wired.iter().map(|w| w.state).collect();
         if !self.wifi_present {
-            // NetworkManager answered that there is no Wi-Fi adapter.
+            // NetworkManager answered that there is no Wi-Fi adapter. Whether
+            // it has a cable is not known until the wired read has answered:
+            // "no adapter at all" is not what a read that timed out means.
+            if !self.wired_answered {
+                return Reading::Silent;
+            }
             return Reading::Ready(NetworkFacts { wifi: None, wired });
         }
         // The last answer failed: what is held is the one before, and a
@@ -367,12 +468,59 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             None => Reading::Pending,
             Some(status) => Reading::Ready(NetworkFacts {
                 wifi: Some(WifiFacts {
-                    radio_on: status.radio == hyprforge_network::RadioState::On,
+                    radio_on: status.radio == RadioState::On,
                     connected_to: status.connected_to.as_ref().map(|name| name.to_string()),
                 }),
                 wired,
             }),
         }
+    }
+
+    /// The name of the network in use, for the title of its page. `None`
+    /// while it is not known — or not connected.
+    pub(crate) fn connected_name(&self) -> Option<String> {
+        if self.status_silent {
+            return None;
+        }
+        self.status.as_ref()?.connected_to.as_ref().map(|ssid| ssid.to_display_string())
+    }
+
+    /// Whether the network's page has lost its subject: an answer came
+    /// back and said there is no connection. A failed read is not that —
+    /// it leaves the page where it is.
+    pub(crate) fn subject_gone(&self) -> bool {
+        !self.loading
+            && !self.unavailable
+            && !self.status_silent
+            && self.status.as_ref().is_some_and(|s| s.connected_to.is_none())
+    }
+
+    /// Whether Saved networks has nothing left to list, by an answer — not
+    /// by a failed read.
+    pub(crate) fn saved_gone(&self) -> bool {
+        !self.loading && !self.unavailable && self.wifi_present && self.saved_answered && self.saved.is_empty()
+    }
+
+    fn outlined(&self, row: Row, now: Instant) -> bool {
+        reveal::is_outlined(&self.highlight, row, now)
+    }
+
+    /// The saved profile of the network in use, if there is one: what
+    /// "Forget this network" forgets. Two profiles of one name cannot be
+    /// told apart from what the library reports (`backend.rs:28-32`), so
+    /// with more than one there is no answer: `None`, and no row — Saved
+    /// networks still offers a Forget for each.
+    fn connected_profile(&self) -> Option<&SavedNetwork> {
+        let ssid = self.status.as_ref()?.connected_to.as_ref()?;
+        let mut named = self.saved.iter().filter(|s| &s.ssid == ssid);
+        let first = named.next()?;
+        named.next().is_none().then_some(first)
+    }
+
+    /// Whether exactly one saved profile has this name: only then can it be
+    /// said that this is the one in use.
+    fn is_the_one_in_use(&self, saved: &SavedNetwork) -> bool {
+        self.saved.iter().filter(|s| s.ssid == saved.ssid).count() == 1
     }
 }
 
@@ -383,25 +531,40 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
         Some("NetworkManager".into())
     }
 
-    fn header_actions(&self, _scale: FontScale) -> Option<Element<'_, Message>> {
-        Some(
-            row![
-                secondary_button(if self.scanning { "Scanning…" } else { "Scan" })
-                    .on_press_maybe((!self.scanning).then_some(Message::ScanPressed)),
-                secondary_button("Refresh").on_press(Message::Refresh),
-            ]
-            .spacing(spacing::SM)
-            .into(),
-        )
+    /// The Wi-Fi switch, while it is drawn. No config key: it matches by
+    /// its label alone.
+    fn search_entries(&self) -> Vec<SearchEntry<Message>> {
+        if self.loading || self.unavailable || !self.wifi_present || self.status_silent {
+            return Vec::new();
+        }
+        let Some(status) = &self.status else { return Vec::new() };
+        vec![SearchEntry {
+            label: "Wi-Fi",
+            key: "",
+            value: None,
+            shown: Some((if status.radio == RadioState::On { "On" } else { "Off" }).to_string()),
+            reveal: vec![Message::Highlight(Row::Wifi)],
+        }]
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Refresh => {
-                self.loading = self.status.is_none() && self.unavailable.is_none();
-                self.refresh_task()
+            Message::Refresh => self.refresh_task(),
+            Message::Viewing(on) => {
+                let was = self.viewing;
+                self.viewing = on;
+                if !on {
+                    // Leaving the page (its sub-pages included) drops what
+                    // was typed toward a password.
+                    self.joining = None;
+                }
+                if on && !was { self.refresh_task() } else { Task::none() }
             }
-            Message::Loaded(result) => {
+            Message::Polled(asked, _) if asked != self.generation => {
+                tracing::debug!("a network poll asked before a change finished was dropped");
+                Task::none()
+            }
+            Message::Polled(_, result) => {
                 let result = *result;
                 self.loading = false;
                 // Any of the calls can be the one that notices
@@ -409,7 +572,7 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 // once, but the real backend fails whichever call it was
                 // mid-way through. Whichever it is, it wins: an empty
                 // network list must never stand in for this.
-                let unavailable_msg = [
+                let unavailable = [
                     result.status.as_ref().err(),
                     result.access_points.as_ref().err(),
                     result.saved.as_ref().err(),
@@ -418,27 +581,34 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 ]
                 .into_iter()
                 .flatten()
-                .find(|e| e.unavailable)
-                .map(|e| e.message.clone());
+                .any(|e| e.unavailable());
 
-                if let Some(msg) = unavailable_msg {
-                    self.unavailable = Some(msg);
+                if unavailable {
+                    self.unavailable = true;
                     self.status = None;
                     self.access_points.clear();
                     self.saved.clear();
                     self.wired.clear();
+                    self.wired_answered = false;
+                    self.saved_answered = false;
                     self.details = None;
+                    self.joining = None;
                     return Task::none();
                 }
-                self.unavailable = None;
+                self.unavailable = false;
                 match result.status {
                     Ok(status) => {
                         self.status_silent = false;
+                        // Turned off by a poll: what was typed toward a
+                        // password goes with it.
+                        if status.radio != RadioState::On {
+                            self.joining = None;
+                        }
                         self.status = Some(status);
                     }
                     Err(e) => {
-                        self.status_silent = !e.no_wifi_device;
-                        self.error = Some(e.message);
+                        self.status_silent = !e.no_wifi_device();
+                        tracing::debug!(kind = ?e.kind, "the network status could not be read");
                     }
                 }
                 match result.access_points {
@@ -446,49 +616,41 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                         self.wifi_present = true;
                         self.access_points = for_display(points);
                     }
-                    // A state, not an error: the Wi-Fi section says it
-                    // quietly instead of the banner saying it every ten
-                    // seconds.
-                    Err(e) if e.no_wifi_device => {
+                    // A state, not a failure: the page just has no Wi-Fi.
+                    Err(e) if e.no_wifi_device() => {
                         self.wifi_present = false;
                         self.access_points.clear();
                     }
-                    Err(e) => self.error = Some(e.message),
+                    // The rows from the last answer stay.
+                    Err(e) => tracing::debug!(kind = ?e.kind, "the networks in range could not be read"),
                 }
                 match result.wired {
-                    Ok(wired) => self.wired = wired,
-                    Err(e) => self.error = Some(e.message),
+                    Ok(wired) => {
+                        self.wired_answered = true;
+                        self.wired = wired;
+                    }
+                    Err(e) => tracing::debug!(kind = ?e.kind, "the wired ports could not be read"),
                 }
                 match result.saved {
-                    Ok(saved) => self.saved = saved,
-                    Err(e) => self.error = Some(e.message),
+                    Ok(saved) => {
+                        self.saved_answered = true;
+                        self.saved = saved;
+                    }
+                    Err(e) => tracing::debug!(kind = ?e.kind, "the saved networks could not be read"),
                 }
-                // A failed read clears the facts rather than keeping
-                // stale ones, and says so; the card stays.
+                // A failed read of the addresses is said on the network's
+                // page, in place of its facts — never kept stale.
                 match result.details {
-                    Ok(details) => self.details = details,
+                    Ok(details) => {
+                        self.details_failed = false;
+                        self.details = details;
+                    }
                     Err(e) => {
+                        tracing::debug!(kind = ?e.kind, "the connection's addresses could not be read");
+                        self.details_failed = true;
                         self.details = None;
-                        self.error = Some(e.message);
                     }
                 }
-                Task::none()
-            }
-            Message::ScanPressed => {
-                self.scanning = true;
-                let backend = Arc::clone(&self.backend);
-                Task::perform(
-                    async move { backend.request_scan().await.map_err(LoadError::from) },
-                    Message::ScanRequested,
-                )
-            }
-            Message::ScanRequested(Ok(())) => {
-                self.scanning = false;
-                self.refresh_task()
-            }
-            Message::ScanRequested(Err(e)) => {
-                self.scanning = false;
-                self.error = Some(e.message);
                 Task::none()
             }
             Message::RadioToggled(on) => {
@@ -496,32 +658,55 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 // view renders no toggle for that state — see `radio_row`
                 // — but the check stays here too, so a stray message can
                 // never turn a dead control into a dispatched D-Bus call.
-                if matches!(self.status.as_ref().map(|s| s.radio), Some(RadioState::HardwareOff)) {
+                if matches!(self.status.as_ref().map(|s| s.radio), Some(RadioState::HardwareOff) | None)
+                    || self.radio_busy
+                {
                     return Task::none();
                 }
+                self.radio_busy = true;
+                self.radio_asked = Some(on);
+                self.radio_refused = None;
                 let backend = Arc::clone(&self.backend);
                 Task::perform(
                     async move { backend.set_radio(on).await.map_err(LoadError::from) },
                     Message::RadioSet,
                 )
             }
-            Message::RadioSet(Ok(())) => self.refresh_task(),
+            Message::RadioSet(Ok(())) => {
+                self.radio_busy = false;
+                self.generation += 1;
+                if let (Some(on), Some(status)) = (self.radio_asked.take(), &mut self.status) {
+                    status.radio = if on { RadioState::On } else { RadioState::Off };
+                    if !on {
+                        self.joining = None;
+                    }
+                }
+                self.refresh_task()
+            }
             Message::RadioSet(Err(e)) => {
-                self.error = Some(e.message);
+                tracing::warn!(kind = ?e.kind, "turning Wi-Fi on or off was refused");
+                self.radio_busy = false;
+                self.radio_refused = self.radio_asked.take();
                 Task::none()
             }
-            Message::RowClicked(index) => {
-                let Some(ap) = self.access_points.get(index).cloned() else {
+            Message::RowClicked(ssid) => {
+                // One at a time, and not the network already in use.
+                if self.connecting.is_some()
+                    || self.status.as_ref().and_then(|s| s.connected_to.as_ref()) == Some(&ssid)
+                {
+                    return Task::none();
+                }
+                let Some(ap) = self.access_points.iter().find(|ap| ap.ssid == ssid).cloned() else {
                     return Task::none();
                 };
-                // Enterprise networks are listed, not joinable — the row
-                // that would send this has no click handler wired to it
-                // in `view`, but a stray message still must not start a
-                // connection attempt that can only fail.
+                // Enterprise and WEP networks are listed, not joinable — the
+                // row has no press wired to it in `view`, but a stray
+                // message still must not start a connection attempt that
+                // can only fail.
                 if ap.security.unsupported_reason().is_some() {
                     return Task::none();
                 }
-                self.error = None;
+                self.couldnt = None;
 
                 // A network NetworkManager has already saved rejoins with
                 // the secret it already holds. Asking for the password
@@ -529,12 +714,8 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 // commonest thing this screen does, and typing it every
                 // time is not a small annoyance — it is the difference
                 // between the screen being usable and being a form.
-                if let Some(saved) = self
-                    .saved
-                    .iter()
-                    .find(|s| s.ssid == ap.ssid)
-                    .map(|s| s.id.clone())
-                {
+                if let Some(saved) = self.saved.iter().find(|s| s.ssid == ap.ssid).map(|s| s.id.clone()) {
+                    self.connecting = Some(ap.ssid.clone());
                     let backend = self.backend.clone();
                     return Task::perform(
                         async move { backend.connect_saved(&saved).await.map_err(LoadError::from) },
@@ -555,6 +736,7 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                     // point of not needing a passphrase — so this connects
                     // immediately rather than opening a dialog with
                     // nothing in it.
+                    self.connecting = Some(ap.ssid.clone());
                     let backend = Arc::clone(&self.backend);
                     Task::perform(
                         async move { backend.connect(&ap, None).await.map_err(LoadError::from) },
@@ -562,6 +744,8 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                     )
                 }
             }
+            // The shell goes there once the module has taken the message.
+            Message::OpenDetails | Message::OpenSaved => Task::none(),
             Message::PassphraseChanged(passphrase) => {
                 if let Some(join) = &mut self.joining {
                     join.passphrase = passphrase;
@@ -570,6 +754,9 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 Task::none()
             }
             Message::JoinConfirm => {
+                if self.connecting.is_some() {
+                    return Task::none();
+                }
                 let Some(join) = &mut self.joining else {
                     return Task::none();
                 };
@@ -588,6 +775,8 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 }
                 join.connecting = true;
                 join.error = None;
+                self.connecting = Some(join.ap.ssid.clone());
+                self.couldnt = None;
                 let backend = Arc::clone(&self.backend);
                 let ap = join.ap.clone();
                 let psk = join.ap.security.needs_passphrase().then(|| join.passphrase.clone());
@@ -602,24 +791,32 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
             }
             Message::Connected(Ok(())) => {
                 self.joining = None;
-                self.error = None;
+                self.connecting = None;
+                self.couldnt = None;
+                self.generation += 1;
                 self.refresh_task()
             }
             Message::Connected(Err(e)) => {
-                // The join dialog, if one is open, keeps its own error —
+                // Said by kind, never by text: a failed join is not
+                // something to put the library's sentence in a log for.
+                tracing::warn!(kind = ?e.kind, "connecting to a network failed");
+                let to = self.connecting.take();
+                // The join form, if one is open, keeps its own error —
                 // that is what tells the user their password (not the
-                // whole screen) is what's wrong, and leaves the dialog
-                // open on the network they were trying to join rather
-                // than bouncing them back to the list.
+                // whole page) is what's wrong, and leaves the form open on
+                // the network they were trying to join.
                 if let Some(join) = &mut self.joining {
                     join.connecting = false;
                     join.error = Some(e.message);
-                } else {
-                    self.error = Some(e.message);
+                } else if let Some(ssid) = to {
+                    self.couldnt = Some((ssid, e.message));
                 }
                 Task::none()
             }
+            Message::ForgetPressed(_) if self.forgetting.is_some() => Task::none(),
             Message::ForgetPressed(id) => {
+                self.forgetting = Some(id.clone());
+                self.forget_failed = None;
                 let backend = Arc::clone(&self.backend);
                 let for_result = id.clone();
                 Task::perform(
@@ -628,11 +825,26 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 )
             }
             Message::Forgotten(id, Ok(())) => {
-                self.saved.retain(|s| s.id != id);
-                Task::none()
+                self.forgetting = None;
+                self.generation += 1;
+                // Forgetting a profile takes the connection it made down
+                // with it, so the page that was about it has nothing left.
+                if let Some(gone) = self.saved.iter().find(|s| s.id == id).map(|s| s.ssid.clone()) {
+                    self.saved.retain(|s| s.id != id);
+                    let still_saved = self.saved.iter().any(|s| s.ssid == gone);
+                    if let Some(status) = &mut self.status {
+                        if status.connected_to.as_ref() == Some(&gone) && !still_saved {
+                            status.connected_to = None;
+                            self.details = None;
+                        }
+                    }
+                }
+                self.refresh_task()
             }
-            Message::Forgotten(_, Err(e)) => {
-                self.error = Some(e.message);
+            Message::Forgotten(id, Err(e)) => {
+                tracing::warn!(kind = ?e.kind, "forgetting a network was refused");
+                self.forgetting = None;
+                self.forget_failed = Some((id, e.message));
                 Task::none()
             }
             // One at a time: a second click while the first is in flight
@@ -641,8 +853,9 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 Task::none()
             }
             Message::WiredConnect(interface) => {
-                self.error = None;
+                self.wired_failed = None;
                 self.wired_busy = Some(interface.clone());
+                self.wired_asked = Some(WiredAction::Connect);
                 let backend = Arc::clone(&self.backend);
                 Task::perform(
                     async move { backend.wired_connect(&interface).await.map_err(LoadError::from) },
@@ -650,8 +863,9 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 )
             }
             Message::WiredDisconnect(interface) => {
-                self.error = None;
+                self.wired_failed = None;
                 self.wired_busy = Some(interface.clone());
+                self.wired_asked = Some(WiredAction::Disconnect);
                 let backend = Arc::clone(&self.backend);
                 Task::perform(
                     async move { backend.wired_disconnect(&interface).await.map_err(LoadError::from) },
@@ -659,16 +873,23 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
                 )
             }
             Message::WiredChanged(result) => {
-                self.wired_busy = None;
-                if let Err(e) = result {
-                    self.error = Some(e.message);
+                let port = self.wired_busy.take();
+                let asked = self.wired_asked.take();
+                match result {
+                    Ok(()) => self.generation += 1,
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind, "a wired change was refused");
+                        if let (Some(port), Some(asked)) = (port, asked) {
+                            self.wired_failed = Some((port, asked, e.message));
+                        }
+                    }
                 }
                 self.refresh_task()
             }
             // One at a time, as for a wired port.
             Message::WifiDisconnect if self.wifi_busy => Task::none(),
             Message::WifiDisconnect => {
-                self.error = None;
+                self.disconnect_failed = None;
                 self.wifi_busy = true;
                 let backend = Arc::clone(&self.backend);
                 Task::perform(
@@ -678,350 +899,446 @@ impl<B: NetworkBackend + 'static> SettingsModule for NetworkModule<B> {
             }
             Message::WifiDisconnected(result) => {
                 self.wifi_busy = false;
-                if let Err(e) = result {
-                    self.error = Some(e.message);
+                match result {
+                    Ok(()) => {
+                        self.generation += 1;
+                        // Said by the answer, not waited for: the network's
+                        // page has nothing left to be about.
+                        if let Some(status) = &mut self.status {
+                            status.connected_to = None;
+                        }
+                        self.details = None;
+                    }
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind, "disconnecting from Wi-Fi was refused");
+                        self.disconnect_failed = Some(e.message);
+                    }
                 }
                 self.refresh_task()
             }
-            Message::TrayToggled(shown) => {
-                // Read-modify-write, not save-what-`new`-loaded: the Tray
-                // screen (or Bluetooth, or a hand edit) may have changed
-                // `tray.toml` since this screen's own `tray_prefs` was
-                // last read, and a save built from this screen's stale
-                // copy would silently undo that write. `prefs::update`
-                // reloads immediately before applying just this one
-                // field, which is correct regardless of who wrote last —
-                // see its own doc comment. It also refuses and reports
-                // rather than overwriting if the file has gone unreadable
-                // since, the same rule `tray_prefs` already applies to a
-                // plain load.
-                match hyprforge_tray::prefs::update(|p| p.network = shown) {
-                    Ok(updated) => self.tray_prefs = Ok(updated),
-                    Err(e) => self.error = Some(e.to_string()),
-                }
+            Message::Highlight(row) => reveal::start(&mut self.highlight, row, Message::OutlineEnded),
+            Message::OutlineEnded(at) => {
+                reveal::end(&mut self.highlight, at);
                 Task::none()
             }
         }
     }
 
     fn view(&self, scale: FontScale) -> Element<'_, Message> {
-        let mut content = column![].spacing(spacing::LG);
-
-        if let Some(msg) = &self.error {
-            content = content.push(scaled_text(msg.clone(), 13.0, scale).color(theme::warning()));
-        }
-
-        // Unavailable is a dead end, not a section among sections: there is
-        // nothing else useful to show underneath "NetworkManager isn't
-        // running", so the rest of the screen doesn't render at all.
-        if let Some(msg) = &self.unavailable {
-            // The tray toggle stays reachable here. It is the one control
-            // on this screen that does not depend on the daemon being up
-            // — and it is wanted most when the daemon is down, because
-            // that is exactly when the tray icon is sitting there showing
-            // an error nobody can currently do anything about. Hiding the
-            // switch that turns it off is its own small dead end.
-            content = content.push(scaled_text(msg.clone(), BASE_TEXT_SIZE, scale));
-            content = content.push(group("Tray", vec![self.tray_row(0, scale)], scale));
-            return padded(content);
-        }
-
-        if self.loading {
-            content = content.push(meta_text("Loading…", BASE_TEXT_SIZE, scale));
-            return padded(content);
-        }
-
-        if let Some(hero) = self.connected_card(scale) {
-            content = content.push(hero);
-        }
-
-        if !self.wired.is_empty() {
-            content = content.push(self.wired_section(scale));
-        }
-
-        if !self.wifi_present {
-            content = content.push(meta_text("This machine has no Wi-Fi adapter.", BASE_TEXT_SIZE, scale));
-            content = content.push(group("Tray", vec![self.tray_row(0, scale)], scale));
-            return padded(content);
-        }
-
-        content = content.push(group("Wi-Fi", vec![self.radio_row(scale)], scale));
-
-        let radio_on = matches!(self.status.as_ref().map(|s| s.radio), Some(RadioState::On));
-        if radio_on {
-            content = content.push(self.networks_section(scale));
-            if !self.saved.is_empty() {
-                content = content.push(self.saved_section(scale));
-            }
-        }
-
-        if let Some(join) = &self.joining {
-            content = content.push(self.join_dialog(join, scale));
-        }
-
-        // Its own group rather than a row under Wi-Fi: the tray icon
-        // covers the cable too, and a switch inside the Wi-Fi group read
-        // as switching a Wi-Fi-only icon.
-        content = content.push(group("Tray", vec![self.tray_row(0, scale)], scale));
-
-        padded(content)
+        self.network_page(scale, false, Instant::now())
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        if self.unavailable.is_some() {
-            return Subscription::none();
-        }
+        // Always: with NetworkManager gone there is no button to try again
+        // (Refresh went by design), so the poll is what brings the page back
+        // when it returns — one bounded connect attempt per tick.
         iced::time::every(POLL_INTERVAL).map(|_| Message::Refresh)
     }
 }
 
+// --- the pages ---------------------------------------------------------------
+
+/// A dim line under a row's label, in the warning colour.
+fn warning_hint<'a>(text: &str, scale: FontScale) -> Element<'a, Message> {
+    hint_text(text.to_string(), scale).color(theme::warning()).into()
+}
+
+/// A row's hint: whatever lines it has, one above the other.
+fn stacked<'a>(lines: Vec<Element<'a, Message>>) -> Option<Element<'a, Message>> {
+    match lines.len() {
+        0 => None,
+        1 => lines.into_iter().next(),
+        _ => Some(column(lines).spacing(2.0).into()),
+    }
+}
+
+/// A row that only says something: a label, nothing else.
+fn plain_row<'a>(label: &str, scale: FontScale) -> Element<'a, Message> {
+    SettingRow::new(label.to_string(), scale).into()
+}
+
+/// A whole row that presses, with the row's own hover surface — a network
+/// in range, which is a verb and not a page.
+fn pressable<'a>(row: Element<'a, Message>, on_press: Message) -> Element<'a, Message> {
+    button(row)
+        .width(Length::Fill)
+        .padding(0)
+        .on_press(on_press)
+        .style(|_t: &iced::Theme, status| button::Style {
+            background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                .then(|| iced::Background::Color(theme::row_tint())),
+            text_color: theme::text(),
+            ..button::Style::default()
+        })
+        .into()
+}
+
+fn lock_glyph<'a>(scale: FontScale) -> Element<'a, Message> {
+    hyprforge_ui::glyph::mark(Mark::Lock, scale.apply(16.0), theme::text_dim())
+}
+
+fn bars_glyph<'a>(strength: u8, scale: FontScale) -> Element<'a, Message> {
+    hyprforge_ui::glyph::signal(strength, scale.apply(16.0), theme::text(), theme::surface::card_border())
+}
+
+/// An empty box as wide as the lock, so an open network's bars stand where
+/// a secured one's do.
+fn lock_slot<'a>(scale: FontScale) -> Element<'a, Message> {
+    iced::widget::Space::new().width(Length::Fixed(scale.apply(16.0))).height(Length::Fixed(scale.apply(16.0))).into()
+}
+
 impl<B: NetworkBackend + 'static> NetworkModule<B> {
-    /// The network you are on, leading the page — the mockup's hero card.
-    ///
-    /// Only for Wi-Fi: a cable is its own row under Wired, where its
-    /// Connect and Disconnect already live. Absent when not connected.
-    fn connected_card(&self, scale: FontScale) -> Option<Element<'_, Message>> {
-        let ssid = self.status.as_ref()?.connected_to.as_ref()?;
-        let ap = self.access_points.iter().find(|ap| &ap.ssid == ssid);
-        let detail = match ap {
-            Some(ap) => format!(
-                "Connected \u{b7} {} \u{b7} {} \u{b7} {}%",
-                security_label(ap.security),
-                ap.band(),
-                ap.strength
-            ),
-            None => "Connected".to_string(),
-        };
-        let mark = hyprforge_ui::glyph::page(
-            hyprforge_ui::glyph::Page::Network,
-            scale.apply(22.0),
-            Tint::Accent.iced(),
-        );
-        Some(
-            hero_card(
-                Tint::Accent,
-                row![
-                    mark,
-                    {
-                        let mut name = column![
-                            scaled_text(ssid.to_display_string(), 15.0, scale).font(iced::Font {
-                                weight: iced::font::Weight::Semibold,
-                                ..iced::Font::DEFAULT
-                            }),
-                            config_line(detail, scale),
-                        ]
-                        .spacing(2.0)
-                        .width(Length::Fill);
-                        if let Some(details) = &self.details {
-                            for (label, value) in detail_facts(details) {
-                                name = name.push(fact(label, value, scale));
-                            }
-                        }
-                        name
-                    },
-                    secondary_button(if self.wifi_busy { "Disconnecting…" } else { "Disconnect" })
-                        .on_press_maybe((!self.wifi_busy).then_some(Message::WifiDisconnect)),
-                ]
-                .spacing(spacing::MD)
-                .align_y(Alignment::Center),
-            )
-            .into(),
-        )
+    /// The Network page: the rows, a gap, "Saved networks", and — until
+    /// joining moves under its row — the password form.
+    pub(crate) fn network_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
+        let mut page = column![].width(Length::Fill);
+        let rows = self.network_rows(scale, names, now);
+        if !rows.is_empty() {
+            page = page.push(setting_list(rows));
+        }
+        if let Some(link) = self.saved_link(scale) {
+            page = page.push(
+                container(setting_list(vec![link]))
+                    .padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO }),
+            );
+        }
+        if let Some(join) = &self.joining {
+            page = page.push(
+                container(self.join_dialog(join, scale)).padding(iced::Padding { top: spacing::LG, ..iced::Padding::ZERO }),
+            );
+        }
+        page.into()
     }
 
-    /// The Wi-Fi on/off row.
+    /// The rows of the Network page, top to bottom: the ports, the Wi-Fi
+    /// switch, the network in use, then what is in range.
     ///
-    /// `RadioState::HardwareOff` gets no toggle at all: a rocker switch or
+    /// Nothing at all until NetworkManager has answered — a row that
+    /// arrived late would push every row below it down under the pointer.
+    pub(crate) fn network_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
+        if self.loading {
+            return Vec::new();
+        }
+        if self.unavailable {
+            return vec![plain_row(NOT_RUNNING, scale)];
+        }
+        if !self.wifi_present && !self.wired_answered {
+            // No Wi-Fi, and the ports not heard from: nothing is claimed.
+            return Vec::new();
+        }
+        if !self.wifi_present && self.wired.is_empty() {
+            return vec![plain_row(NO_ADAPTER, scale)];
+        }
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for (i, port) in self.wired.iter().enumerate() {
+            rows.push(self.wired_row(i, port, scale, names));
+        }
+        if !self.wifi_present {
+            return rows;
+        }
+        rows.push(self.radio_row(scale, now));
+        if self.status.as_ref().map(|s| s.radio) == Some(RadioState::On) {
+            let connected = self.status.as_ref().and_then(|s| s.connected_to.as_ref());
+            if let Some(ssid) = connected {
+                rows.push(self.connected_row(ssid, scale, names));
+            }
+            for ap in self.access_points.iter().filter(|ap| connected != Some(&ap.ssid)) {
+                rows.push(self.network_row(ap, scale, names));
+            }
+        }
+        rows
+    }
+
+    /// "Saved networks": a row that opens the list, while any network is
+    /// saved — with Wi-Fi off too, which is when Forget is most wanted.
+    fn saved_link(&self, scale: FontScale) -> Option<Element<'_, Message>> {
+        if self.loading || self.unavailable || !self.wifi_present || self.saved.is_empty() {
+            return None;
+        }
+        Some(LinkRow::new("Saved networks", Message::OpenSaved, scale).into())
+    }
+
+    /// The Wi-Fi switch.
+    ///
+    /// `RadioState::HardwareOff` gets no switch at all: a rocker switch or
     /// an Fn key is what has to move, and a control that dispatches a
     /// D-Bus call which can't possibly change anything is worse than no
-    /// control — it invites clicking it and getting no explanation why
-    /// nothing happened.
-    fn radio_row(&self, scale: FontScale) -> Element<'_, Message> {
+    /// control. It says so instead, and reads "Off".
+    fn radio_row(&self, scale: FontScale, now: Instant) -> Element<'_, Message> {
         let radio = self.status.as_ref().map(|s| s.radio);
-        debug_assert_eq!(
-            matches!(radio, Some(RadioState::HardwareOff)),
-            !radio_offers_toggle(radio),
-            "the toggle arm and the no-toggle arm below must stay in sync with this helper",
-        );
+        let mut row = SettingRow::new("Wi-Fi", scale);
         match radio {
-            Some(RadioState::HardwareOff) => setting_row(
-                0,
-                "Wi-Fi is off",
-                Some(
-                    hint_text(
-                        "A physical switch or Fn key is turning the radio off. \
-                         Hyprforge can't turn it back on from here.",
+            // A read that failed claims no state: no switch, and not "Off"
+            // either — that is a state too, and the last answer is not this one.
+            Some(_) if self.status_silent => {}
+            Some(RadioState::HardwareOff) => {
+                row = row
+                    .hint(hint_text("Turned off by a switch or key on this computer", scale))
+                    .control(scaled_text("Off", hyprforge_ui::density::VALUE_TEXT_BASE, scale).color(theme::text_dim()));
+            }
+            Some(state) => {
+                debug_assert!(radio_offers_toggle(radio));
+                if let Some(asked) = self.radio_refused {
+                    row = row.hint(warning_hint(
+                        if asked { "Couldn't turn Wi-Fi on" } else { "Couldn't turn Wi-Fi off" },
                         scale,
-                    )
-                    .into(),
-                ),
-                iced::widget::Space::new(),
-                scale,
-            ),
-            Some(state) => setting_row(
-                0,
-                "Wi-Fi",
-                None,
-                toggle(state == RadioState::On, scale).on_toggle(Message::RadioToggled),
-                scale,
-            ),
-            None => setting_row(0, "Wi-Fi", Some(hint_text("Status unknown.", scale).into()), iced::widget::Space::new(), scale),
-        }
-    }
-
-    /// One row per Ethernet port: its name and state, and the one button
-    /// [`wired_action`] allows it.
-    fn wired_section(&self, scale: FontScale) -> Element<'_, Message> {
-        let mut rows = Vec::new();
-        for (i, port) in self.wired.iter().enumerate() {
-            let busy = self.wired_busy.as_deref() == Some(port.interface.as_str());
-            let action: Element<'_, Message> = match wired_action(port.state) {
-                Some(WiredAction::Connect) => secondary_button(if busy { "Connecting…" } else { "Connect" })
-                    .on_press_maybe(
-                        self.wired_busy
-                            .is_none()
-                            .then(|| Message::WiredConnect(port.interface.clone())),
-                    )
-                    .into(),
-                Some(WiredAction::Disconnect) => {
-                    secondary_button(if busy { "Disconnecting…" } else { "Disconnect" })
-                        .on_press_maybe(
-                            self.wired_busy
-                                .is_none()
-                                .then(|| Message::WiredDisconnect(port.interface.clone())),
-                        )
-                        .into()
+                    ));
                 }
-                None => row![].into(),
-            };
-            rows.push(setting_row(
-                i,
-                "Ethernet",
-                Some(config_line(wired_detail(port), scale).into()),
-                action,
-                scale,
-            ));
+                // While a change runs the switch is drawn where it is going,
+                // and cannot be pressed.
+                let shown = if self.radio_busy {
+                    self.radio_asked.unwrap_or(state == RadioState::On)
+                } else {
+                    state == RadioState::On
+                };
+                row = row.control(
+                    toggle(shown, scale).on_toggle_maybe((!self.radio_busy).then_some(Message::RadioToggled)),
+                );
+            }
+            None => {}
         }
-        group("Wired", rows, scale)
+        reveal::outline(row.into(), self.outlined(Row::Wifi, now))
     }
 
-    /// The "show in tray" row.
-    ///
-    /// Unlike `radio_row`, this doesn't depend on live NetworkManager
-    /// status — the preference lives entirely in `tray_prefs`, loaded
-    /// once in `new`. While that load failed, there is no known value to
-    /// show a switch for, so this says so instead of guessing a state.
-    fn tray_row(&self, index: usize, scale: FontScale) -> Element<'_, Message> {
-        match &self.tray_prefs {
-            Ok(prefs) => setting_row(
-                index,
-                "Show in tray",
-                None,
-                toggle(prefs.network, scale).on_toggle(Message::TrayToggled),
-                scale,
-            ),
-            Err(_) => setting_row(
-                index,
-                "Show in tray",
-                Some(hint_text("Unavailable — see the error above.", scale).into()),
-                iced::widget::Space::new(),
-                scale,
-            ),
-        }
-    }
-
-    /// Every network in range but the one you are on — that one leads the
-    /// page in its own card.
-    fn networks_section(&self, scale: FontScale) -> Element<'_, Message> {
-        let connected_ssid = self.status.as_ref().and_then(|s| s.connected_to.as_ref());
-        let rows: Vec<Element<'_, Message>> = self
-            .access_points
-            .iter()
-            .enumerate()
-            .filter(|(_, ap)| connected_ssid != Some(&ap.ssid))
-            .enumerate()
-            .map(|(stripe, (i, ap))| self.network_row(stripe, i, ap, scale))
-            .collect();
-        if rows.is_empty() {
-            return column![
-                section_label("Available", scale),
-                meta_text("No other networks found nearby yet.", BASE_TEXT_SIZE, scale),
-            ]
-            .spacing(spacing::SM)
-            .into();
-        }
-        group("Available", rows, scale)
-    }
-
-    fn network_row<'a>(
-        &'a self,
-        stripe: usize,
-        index: usize,
-        ap: &'a AccessPoint,
-        scale: FontScale,
-    ) -> Element<'a, Message> {
-        let saved = self.saved.iter().any(|s| s.ssid == ap.ssid);
-        // Facts as chips: band and security, and "saved" when a profile
-        // exists. An open network's chip is the warning colour — the
-        // mockup's orange "open", and a fair thing to be told before
-        // joining one.
-        let security_tint = match ap.security {
-            Security::Open => Tint::Warning,
-            _ => Tint::Dim,
-        };
-        let mut facts = row![
-            chip(ap.band(), Tint::Dim, scale),
-            chip(security_label(ap.security), security_tint, scale),
-        ]
-        .spacing(spacing::XS);
-        if saved {
-            facts = facts.push(chip("saved", Tint::Dim, scale));
-        }
-
-        // Enterprise is listed but never gets a Join button — the reason
-        // it can't be joined from here is the row's hint instead, so a
-        // user scanning the list sees why without having to click first
-        // and be told.
-        let (hint, action): (Element<'a, Message>, Element<'a, Message>) =
-            match ap.security.unsupported_reason() {
-                Some(reason) => (hint_text(reason, scale).into(), iced::widget::Space::new().into()),
-                None => (
-                    facts.into(),
-                    secondary_button("Join").on_press(Message::RowClicked(index)).into(),
-                ),
-            };
-
-        let bars = hyprforge_ui::glyph::signal(
-            ap.strength,
-            scale.apply(16.0),
-            hyprforge_ui::theme::text(),
-            hyprforge_ui::theme::surface::card_border(),
-        );
-        setting_row(
-            stripe,
-            ap.ssid.to_display_string(),
-            Some(row![bars, hint].spacing(spacing::SM).align_y(Alignment::Center).into()),
-            action,
-            scale,
-        )
-    }
-
-    fn saved_section(&self, scale: FontScale) -> Element<'_, Message> {
-        let rows = self
-            .saved
-            .iter()
-            .enumerate()
-            .map(|(i, saved)| {
-                setting_row(
-                    i,
-                    saved.ssid.to_display_string(),
-                    None,
-                    secondary_button("Forget").on_press(Message::ForgetPressed(saved.id.clone())),
-                    scale,
+    /// One Ethernet port: its name, its state in plain words, and the one
+    /// verb [`wired_action`] allows it.
+    fn wired_row(&self, index: usize, port: &WiredStatus, scale: FontScale, names: bool) -> Element<'_, Message> {
+        let busy = self.wired_busy.as_deref() == Some(port.interface.as_str());
+        let action: Element<'_, Message> = match wired_action(port.state) {
+            Some(WiredAction::Connect) => secondary_button(if busy { "Connecting…" } else { "Connect" })
+                .on_press_maybe(
+                    self.wired_busy.is_none().then(|| Message::WiredConnect(port.interface.clone())),
                 )
+                .into(),
+            Some(WiredAction::Disconnect) => secondary_button(if busy { "Disconnecting…" } else { "Disconnect" })
+                .on_press_maybe(
+                    self.wired_busy.is_none().then(|| Message::WiredDisconnect(port.interface.clone())),
+                )
+                .into(),
+            None => row![].into(),
+        };
+        let failed = self.wired_failed.as_ref().filter(|(interface, _, _)| *interface == port.interface);
+        let mut lines: Vec<Element<'_, Message>> = vec![match failed {
+            Some((_, WiredAction::Connect, _)) => warning_hint("Couldn't connect", scale),
+            Some((_, WiredAction::Disconnect, _)) => warning_hint("Couldn't disconnect", scale),
+            None => hint_text(wired_hint(port), scale).into(),
+        }];
+        if names {
+            let mut config = vec![port.interface.clone()];
+            config.extend(port.connection.clone());
+            config.extend(failed.map(|(_, _, why)| why.clone()));
+            lines.push(config_line(config.join(" \u{b7} "), scale).into());
+        }
+        let mut row = SettingRow::new(wired_name(index), scale).control(action);
+        if let Some(hint) = stacked(lines) {
+            row = row.hint(hint);
+        }
+        row.into()
+    }
+
+    /// The network in use: a link to its own page, with its lock and
+    /// signal. Says "Connected" only while the last read answered.
+    fn connected_row(&self, ssid: &Ssid, scale: FontScale, names: bool) -> Element<'_, Message> {
+        let ap = self.access_points.iter().find(|ap| &ap.ssid == ssid);
+        let mut link = LinkRow::new(ssid.to_display_string(), Message::OpenDetails, scale);
+        let mut lines: Vec<Element<'_, Message>> = Vec::new();
+        if !self.status_silent {
+            lines.push(hint_text("Connected", scale).into());
+        }
+        if names {
+            if let Some(ap) = ap {
+                lines.push(config_line(format!("{}, {}, {}%", security_label(ap.security), ap.band(), ap.strength), scale).into());
+            }
+        }
+        if let Some(hint) = stacked(lines) {
+            link = link.hint(hint);
+        }
+        if let Some(ap) = ap {
+            link = link.trailing(if is_locked(ap.security) { lock_glyph(scale) } else { lock_slot(scale) });
+            link = link.trailing(bars_glyph(ap.strength, scale));
+        }
+        link.into()
+    }
+
+    /// A network in range: its name, a lock when it asks for a password,
+    /// its signal. The whole row presses — the verb is the press.
+    fn network_row<'a>(&'a self, ap: &'a AccessPoint, scale: FontScale, names: bool) -> Element<'a, Message> {
+        let joinable = cannot_join(ap.security).is_none();
+        let failed = self.couldnt.as_ref().filter(|(ssid, _)| *ssid == ap.ssid);
+        let mut lines: Vec<Element<'a, Message>> = Vec::new();
+        if let Some(why) = cannot_join(ap.security) {
+            lines.push(hint_text(why, scale).into());
+        } else if failed.is_some() {
+            lines.push(warning_hint("Couldn't connect", scale));
+        }
+        if names {
+            let mut config = config_of(ap);
+            if let Some((_, why)) = failed {
+                config = format!("{config} \u{b7} {why}");
+            }
+            lines.push(config_line(config, scale).into());
+        }
+        // Lock, then bars 16 apart, then a box as wide as the chevron a
+        // linked row ends in: the columns stand where the connected
+        // network's do.
+        let marks = row![
+            row![if is_locked(ap.security) { lock_glyph(scale) } else { lock_slot(scale) }, bars_glyph(ap.strength, scale)]
+                .spacing(scale.apply(16.0))
+                .align_y(Alignment::Center),
+            chevron_space(scale),
+        ]
+        .align_y(Alignment::Center);
+        let mut line = SettingRow::new(ap.ssid.to_display_string(), scale).control(marks);
+        if let Some(hint) = stacked(lines) {
+            line = line.hint(hint);
+        }
+        let line: Element<'a, Message> = line.into();
+        if joinable { pressable(line, Message::RowClicked(ap.ssid.clone())) } else { line }
+    }
+
+    /// The network in use, on its own page: Disconnect, its addresses,
+    /// Forget. Two lists a gap apart.
+    pub(crate) fn details_page(&self, scale: FontScale, names: bool) -> Element<'_, Message> {
+        let [first, second] = self.details_rows(scale, names);
+        let mut page = column![].width(Length::Fill);
+        if !first.is_empty() {
+            page = page.push(setting_list(first));
+        }
+        if !second.is_empty() {
+            page = page.push(
+                container(setting_list(second)).padding(iced::Padding { top: scale.apply(24.0), ..iced::Padding::ZERO }),
+            );
+        }
+        page.into()
+    }
+
+    /// The network's page as two lists of rows. NetworkManager not running
+    /// is one row, as on the Network page. A status read that failed says no
+    /// "Connected" and no Disconnect — they would claim a state — and keeps
+    /// the addresses and Forget, which are about the network held from the
+    /// answer before.
+    pub(crate) fn details_rows(&self, scale: FontScale, names: bool) -> [Vec<Element<'_, Message>>; 2] {
+        let mut first: Vec<Element<'_, Message>> = Vec::new();
+        let mut second: Vec<Element<'_, Message>> = Vec::new();
+        if self.loading {
+            return [first, second];
+        }
+        if self.unavailable {
+            first.push(plain_row(NOT_RUNNING, scale));
+            return [first, second];
+        }
+        if self.status.as_ref().and_then(|s| s.connected_to.as_ref()).is_none() {
+            return [first, second];
+        }
+        if !self.status_silent {
+            let mut connected = SettingRow::new("Connected", scale).control(
+                secondary_button(if self.wifi_busy { "Disconnecting…" } else { "Disconnect" })
+                    .on_press_maybe((!self.wifi_busy).then_some(Message::WifiDisconnect)),
+            );
+            if let Some(why) = &self.disconnect_failed {
+                let mut lines = vec![warning_hint("Couldn't disconnect", scale)];
+                if names {
+                    lines.push(config_line(why.clone(), scale).into());
+                }
+                if let Some(hint) = stacked(lines) {
+                    connected = connected.hint(hint);
+                }
+            }
+            first.push(connected.into());
+        }
+
+        if self.details_failed {
+            second.push(plain_row("Couldn't read this network's addresses", scale));
+        } else if let Some(details) = &self.details {
+            for (label, value) in detail_facts(details) {
+                second.push(
+                    SettingRow::new(label, scale)
+                        .control(scaled_text(value, hyprforge_ui::density::VALUE_TEXT_BASE, scale).color(theme::text_dim()))
+                        .into(),
+                );
+            }
+        }
+        if let Some(profile) = self.connected_profile() {
+            second.push(self.forget_row("Forget this network", profile, scale, names));
+        }
+        [first, second]
+    }
+
+    /// Forget, on a row: at once, and a refusal said on that row.
+    fn forget_row<'a>(&'a self, label: &str, saved: &'a SavedNetwork, scale: FontScale, names: bool) -> Element<'a, Message> {
+        let failed = self.forget_failed.as_ref().filter(|(id, _)| *id == saved.id);
+        let mut row = SettingRow::new(label.to_string(), scale).control(
+            secondary_button("Forget")
+                .on_press_maybe(self.forgetting.is_none().then(|| Message::ForgetPressed(saved.id.clone()))),
+        );
+        if let Some((_, why)) = failed {
+            let mut lines = vec![warning_hint("Couldn't forget", scale)];
+            if names {
+                lines.push(config_line(why.clone(), scale).into());
+            }
+            if let Some(hint) = stacked(lines) {
+                row = row.hint(hint);
+            }
+        }
+        row.into()
+    }
+
+    /// Saved networks, on their own page: the one in use first, then by
+    /// name. A row opens nothing; its Forget acts at once.
+    pub(crate) fn saved_page(&self, scale: FontScale, names: bool) -> Element<'_, Message> {
+        let rows = self.saved_rows(scale, names);
+        if rows.is_empty() { column![].into() } else { setting_list(rows).into() }
+    }
+
+    /// The saved networks as Saved networks lists them: the one in use
+    /// first, then by name without regard to case.
+    fn saved_in_order(&self) -> Vec<&SavedNetwork> {
+        let connected = if self.status_silent { None } else { self.status.as_ref().and_then(|s| s.connected_to.as_ref()) };
+        let mut saved: Vec<&SavedNetwork> = self.saved.iter().collect();
+        saved.sort_by_key(|s| (Some(&s.ssid) != connected, s.ssid.to_display_string().to_lowercase()));
+        saved
+    }
+
+    pub(crate) fn saved_rows(&self, scale: FontScale, names: bool) -> Vec<Element<'_, Message>> {
+        if self.loading {
+            return Vec::new();
+        }
+        // An empty list under the title would read as "nothing saved".
+        if self.unavailable {
+            return vec![plain_row(NOT_RUNNING, scale)];
+        }
+        if !self.wifi_present {
+            return vec![plain_row(NO_WIFI, scale)];
+        }
+        let connected = if self.status_silent { None } else { self.status.as_ref().and_then(|s| s.connected_to.as_ref()) };
+        self.saved_in_order()
+            .into_iter()
+            .map(|network| {
+                let failed = self.forget_failed.as_ref().filter(|(id, _)| *id == network.id);
+                let mut lines: Vec<Element<'_, Message>> = Vec::new();
+                if failed.is_some() {
+                    lines.push(warning_hint("Couldn't forget", scale));
+                // Only when exactly one profile has the name: with two, which
+                // of them is in use cannot be told, and neither says so.
+                } else if Some(&network.ssid) == connected && self.is_the_one_in_use(network) {
+                    lines.push(hint_text("Connected", scale).into());
+                } else if !network.autoconnect {
+                    lines.push(hint_text("Doesn't connect on its own", scale).into());
+                }
+                if names {
+                    let why = failed.map(|(_, why)| format!(" \u{b7} {why}")).unwrap_or_default();
+                    lines.push(config_line(format!("{}{why}", network.id), scale).into());
+                }
+                let mut row = SettingRow::new(network.ssid.to_display_string(), scale).control(
+                    secondary_button("Forget")
+                        .on_press_maybe(self.forgetting.is_none().then(|| Message::ForgetPressed(network.id.clone()))),
+                );
+                if let Some(hint) = stacked(lines) {
+                    row = row.hint(hint);
+                }
+                row.into()
             })
-            .collect();
-        group("Saved networks", rows, scale)
+            .collect()
     }
 
     fn join_dialog<'a>(&'a self, join: &'a JoinDraft, scale: FontScale) -> Element<'a, Message> {
@@ -1062,18 +1379,13 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
     }
 }
 
-/// A section label over a stack of striped rows — this page's groups.
-fn group<'a>(label: &str, rows: Vec<Element<'a, Message>>, scale: FontScale) -> Element<'a, Message> {
-    column![section_label(label, scale), setting_list(rows)].spacing(spacing::SM).into()
+/// A network's band and security, as the dim config line says them:
+/// "5 GHz, WPA2".
+fn config_of(ap: &AccessPoint) -> String {
+    format!("{}, {}", ap.band(), security_label(ap.security))
 }
 
-/// The page's content, padded like every other page so its first group
-/// sits a gap below the title the shell draws.
-fn padded(content: iced::widget::Column<'_, Message>) -> Element<'_, Message> {
-    iced::widget::container(content).padding(spacing::LG).width(Length::Fill).into()
-}
-
-/// A network's security, as its chip says it.
+/// A network's security, as its config line says it.
 fn security_label(security: Security) -> &'static str {
     match security {
         Security::Open => "open",
@@ -1110,7 +1422,7 @@ pub struct LazyNetworkManagerBackend {
     ///
     /// A dead end whose exit is printed on it is worse than one without,
     /// which is what pillar 3 is about.
-    inner: tokio::sync::Mutex<Option<Arc<hyprforge_network::NetworkManagerBackend>>>,
+    inner: tokio::sync::Mutex<Option<Arc<dyn NetworkBackend>>>,
 }
 
 impl LazyNetworkManagerBackend {
@@ -1120,15 +1432,22 @@ impl LazyNetworkManagerBackend {
         }
     }
 
+    /// Already connected to `backend`: for the test that asks what this
+    /// forwards, which cannot connect to the real NetworkManager.
+    #[cfg(test)]
+    fn connected_to(backend: Arc<dyn NetworkBackend>) -> Self {
+        LazyNetworkManagerBackend { inner: tokio::sync::Mutex::new(Some(backend)) }
+    }
+
     /// The lock is held across the connect so that a burst of calls —
     /// the refresh tick fires status, access points and saved networks
     /// together — opens one bus connection rather than three.
-    async fn get(&self) -> Result<Arc<hyprforge_network::NetworkManagerBackend>, NetworkError> {
+    async fn get(&self) -> Result<Arc<dyn NetworkBackend>, NetworkError> {
         let mut slot = self.inner.lock().await;
         if let Some(backend) = slot.as_ref() {
             return Ok(backend.clone());
         }
-        let backend = Arc::new(hyprforge_network::NetworkManagerBackend::connect().await?);
+        let backend: Arc<dyn NetworkBackend> = Arc::new(hyprforge_network::NetworkManagerBackend::connect().await?);
         *slot = Some(backend.clone());
         Ok(backend)
     }
@@ -1195,56 +1514,166 @@ impl NetworkBackend for LazyNetworkManagerBackend {
     }
 }
 
+/// The states the render draws the pages in.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NetworkFixture {
+    /// Connected to Home-5G, two others in range, two saved.
+    Connected,
+    /// The radio is off; a network is saved.
+    Off,
+    /// A switch or key on the computer turned the radio off.
+    HardOff,
+    /// NetworkManager is not running.
+    NotRunning,
+    /// A desktop on a cable: one wired port and no Wi-Fi adapter.
+    WiredOnly,
+    /// As `Connected`, with the addresses read (for the network's page).
+    Details,
+    /// As `Connected`, with all three networks saved.
+    Saved,
+    /// As `Details`, but the profile is saved twice under one name.
+    TwoProfiles,
+    /// As `Details`, but the status read did not answer: what was held stays.
+    StatusFailed,
+    /// NetworkManager answered, and nothing is connected (any more).
+    Disconnected,
+    /// Every read failed to answer: the last rows would stay, saying nothing.
+    NotAnswering,
+}
+
 #[cfg(test)]
 impl<B: NetworkBackend + 'static> NetworkModule<B> {
-    /// What the offscreen render shows: a connected network, two others
-    /// in range, and the join form open on one that needs a password.
-    /// Invented; nothing here comes from this machine or reaches a
-    /// service — the messages are fed straight to `update`, and the task
-    /// it returns is dropped.
-    pub(crate) fn render_fixture(&mut self) {
-        let ap = |ssid: &str, security: Security, strength: u8| AccessPoint {
-            ssid: hyprforge_network::Ssid::new(ssid),
-            bssid: "aa:bb:cc:dd:ee:ff".to_string(),
+    /// What the offscreen render shows. Invented; nothing here comes from
+    /// this machine or reaches a service — the messages are fed straight to
+    /// `update`, and the task it returns is dropped.
+    pub(crate) fn render_fixture_state(&mut self, fixture: NetworkFixture) {
+        let ap = |ssid: &str, bssid: u8, security: Security, strength: u8, frequency_mhz: u32| AccessPoint {
+            ssid: Ssid::new(ssid),
+            bssid: format!("02:00:00:00:00:{bssid:02x}"),
             strength,
-            frequency_mhz: 5180,
+            frequency_mhz,
             security,
         };
-        let _ = self.update(Message::Loaded(Box::new(Loaded {
-            status: Ok(Status { radio: RadioState::On, connected_to: Some(hyprforge_network::Ssid::new("Home-5G")) }),
-            access_points: Ok(vec![
-                ap("Home-5G", Security::Wpa2Personal, 82),
-                ap("voldemort-guest", Security::Open, 55),
-                ap("Cafe Slytherin", Security::Wpa3Personal, 40),
-            ]),
-            saved: Ok(vec![SavedNetwork {
-                ssid: hyprforge_network::Ssid::new("Home-5G"),
-                id: "conn-1".to_string(),
-                autoconnect: true,
-            }]),
-            wired: Ok(vec![]),
-            details: Ok(None),
-        })));
+        let saved = |ssid: &str, n: u8, autoconnect: bool| SavedNetwork {
+            ssid: Ssid::new(ssid),
+            id: format!("/org/freedesktop/NetworkManager/Settings/{n}"),
+            autoconnect,
+        };
+        let points = vec![
+            ap("Home-5G", 1, Security::Wpa2Personal, 82, 5180),
+            ap("voldemort-guest", 2, Security::Open, 55, 2412),
+            ap("Cafe Slytherin", 3, Security::Wpa3Personal, 40, 5180),
+        ];
+        let on = |connected: Option<&str>| Status { radio: RadioState::On, connected_to: connected.map(Ssid::new) };
+        let address = |ip: &str, prefix: u8| hyprforge_network::backend::Address { ip: ip.parse().unwrap(), prefix };
+        let facts = ConnectionDetails {
+            ipv4: hyprforge_network::IpConfig {
+                addresses: vec![address("192.0.2.42", 24)],
+                gateway: Some("192.0.2.1".parse().unwrap()),
+                dns: vec!["192.0.2.1".parse().unwrap()],
+            },
+            ipv6: hyprforge_network::IpConfig::default(),
+        };
+        let unavailable = || LoadError::from(NetworkError::Unavailable);
+        let loaded = match fixture {
+            NetworkFixture::StatusFailed => Loaded {
+                status: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                access_points: Ok(points),
+                saved: Ok(vec![saved("Home-5G", 1, true), saved("Cafe Slytherin", 2, false)]),
+                wired: Ok(vec![]),
+                details: Ok(Some(facts)),
+            },
+            NetworkFixture::TwoProfiles => Loaded {
+                status: Ok(on(Some("Home-5G"))),
+                access_points: Ok(points),
+                saved: Ok(vec![saved("Home-5G", 1, true), saved("Home-5G", 4, false), saved("Cafe Slytherin", 2, false)]),
+                wired: Ok(vec![]),
+                details: Ok(Some(facts)),
+            },
+            NetworkFixture::Connected | NetworkFixture::Details | NetworkFixture::Saved => Loaded {
+                status: Ok(on(Some("Home-5G"))),
+                access_points: Ok(points),
+                saved: Ok(if fixture == NetworkFixture::Saved {
+                    vec![saved("Home-5G", 1, true), saved("Cafe Slytherin", 2, false), saved("voldemort-guest", 3, true)]
+                } else {
+                    vec![saved("Home-5G", 1, true), saved("Cafe Slytherin", 2, false)]
+                }),
+                wired: Ok(vec![]),
+                details: Ok((fixture == NetworkFixture::Details).then_some(facts)),
+            },
+            NetworkFixture::Disconnected => Loaded {
+                status: Ok(on(None)),
+                access_points: Ok(points),
+                saved: Ok(vec![saved("Home-5G", 1, true)]),
+                wired: Ok(vec![]),
+                details: Ok(None),
+            },
+            NetworkFixture::NotAnswering => Loaded {
+                status: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                access_points: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                saved: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                wired: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                details: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+            },
+            NetworkFixture::Off => Loaded {
+                status: Ok(Status { radio: RadioState::Off, connected_to: None }),
+                access_points: Ok(vec![]),
+                saved: Ok(vec![saved("Home-5G", 1, true), saved("Cafe Slytherin", 2, false)]),
+                wired: Ok(vec![]),
+                details: Ok(None),
+            },
+            NetworkFixture::HardOff => Loaded {
+                status: Ok(Status { radio: RadioState::HardwareOff, connected_to: None }),
+                access_points: Ok(vec![]),
+                saved: Ok(vec![saved("Home-5G", 1, true), saved("Cafe Slytherin", 2, false)]),
+                wired: Ok(vec![]),
+                details: Ok(None),
+            },
+            NetworkFixture::NotRunning => Loaded {
+                status: Err(unavailable()),
+                access_points: Err(unavailable()),
+                saved: Err(unavailable()),
+                wired: Err(unavailable()),
+                details: Err(unavailable()),
+            },
+            NetworkFixture::WiredOnly => Loaded {
+                status: Err(LoadError::from(NetworkError::NoWifiDevice)),
+                access_points: Err(LoadError::from(NetworkError::NoWifiDevice)),
+                saved: Ok(vec![]),
+                wired: Ok(vec![WiredStatus {
+                    interface: "enp3s0".to_string(),
+                    state: WiredState::Connected,
+                    connection: Some("Wired connection 1".to_string()),
+                    speed_mbps: Some(1000),
+                }]),
+                details: Ok(None),
+            },
+        };
+        let _ = self.update(Message::Polled(self.generation, Box::new(loaded)));
     }
 
-    /// The join form, on the network that needs a password.
-    #[cfg(test)]
-    pub(crate) fn render_fixture_join(&mut self) {
-        self.render_fixture();
-        let _ = self.update(Message::RowClicked(2));
+    /// Whether the Wi-Fi row is outlined now: for the shell's tests.
+    pub(crate) fn is_wifi_outlined(&self) -> bool {
+        self.outlined(Row::Wifi, Instant::now())
+    }
+
+    /// The Network page as the render draws it by default.
+    pub(crate) fn render_fixture(&mut self) {
+        self.render_fixture_state(NetworkFixture::Connected);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::testing::outputs;
     use hyprforge_network::backend::mock::MockBackend;
-    use hyprforge_network::Ssid;
 
     fn ap(ssid: &str, security: Security, strength: u8) -> AccessPoint {
         AccessPoint {
             ssid: Ssid::new(ssid),
-            bssid: "aa:bb:cc:dd:ee:ff".to_string(),
+            bssid: "02:00:00:00:00:01".to_string(),
             strength,
             frequency_mhz: 2412,
             security,
@@ -1255,12 +1684,22 @@ mod tests {
         Loaded { status: Ok(status), access_points: Ok(points), saved: Ok(saved), wired: Ok(vec![]), details: Ok(None) }
     }
 
+    /// An answer asked under the first generation: the module has not
+    /// moved on yet in the tests that use this.
     fn loaded_message(loaded: Loaded) -> Message {
-        Message::Loaded(Box::new(loaded))
+        Message::Polled(0, Box::new(loaded))
     }
 
     fn status(radio: RadioState, connected_to: Option<&str>) -> Status {
         Status { radio, connected_to: connected_to.map(Ssid::new) }
+    }
+
+    fn saved(ssid: &str, id: &str, autoconnect: bool) -> SavedNetwork {
+        SavedNetwork { ssid: Ssid::new(ssid), id: id.to_string(), autoconnect }
+    }
+
+    fn timed_out() -> LoadError {
+        LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))
     }
 
     /// Builds a module with a fresh `MockBackend`, returning both — the
@@ -1273,109 +1712,30 @@ mod tests {
         (module, backend)
     }
 
-    /// Isolated config home and greeter export dir — see
-    /// [`crate::modules::with_temp_env`].
-    fn with_temp_config<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
-        crate::modules::with_temp_env(f)
+    fn fixture(which: NetworkFixture) -> NetworkModule<MockBackend> {
+        let (mut m, _backend) = module();
+        m.render_fixture_state(which);
+        m
     }
 
-    // --- tray preferences -------------------------------------------------
-
-    /// A missing `tray.toml` is first run: both icons read as shown, and
-    /// nothing about it is reported as an error — the same distinction
-    /// `hyprforge_tray::prefs::load` documents, one layer up.
-    #[test]
-    fn a_missing_tray_toml_is_first_run_and_reads_as_shown() {
-        with_temp_config(|_dir| {
-            let (m, _backend) = module();
-            let prefs = m.tray_prefs.as_ref().expect("a missing file is defaults, not an error");
-            assert!(prefs.network);
-            assert!(prefs.bluetooth);
-            assert!(m.error.is_none(), "a first run is not a load failure");
-        });
+    fn simulator(element: Element<'_, Message>) -> iced_test::Simulator<'_, Message> {
+        iced_test::Simulator::with_size(iced::Settings::default(), iced::Size::new(900.0, 1400.0), element)
     }
 
-    /// The rule this feature is most likely to break: a `tray.toml` that
-    /// exists and will not parse must be reported in the screen's error
-    /// banner, and a subsequent toggle must not then overwrite it with a
-    /// freshly-guessed default — that would destroy whatever the user (or
-    /// a hand edit) actually wrote.
-    #[test]
-    fn an_unreadable_tray_toml_is_reported_and_not_overwritten_by_a_toggle() {
-        with_temp_config(|dir| {
-            let tray_toml = dir.join("hyprforge").join("tray.toml");
-            std::fs::create_dir_all(tray_toml.parent().unwrap()).unwrap();
-            std::fs::write(&tray_toml, "network = yes please\n").unwrap();
-
-            let (mut m, _backend) = module();
-            assert!(m.tray_prefs.is_err(), "a malformed file must not be treated as defaults");
-            assert!(
-                m.error.as_ref().is_some_and(|e| e.contains("tray.toml")),
-                "the failure must reach the screen's own error banner, got {:?}",
-                m.error
-            );
-
-            let before = std::fs::read_to_string(&tray_toml).unwrap();
-            let _ = m.update(Message::TrayToggled(false));
-            let after = std::fs::read_to_string(&tray_toml).unwrap();
-            assert_eq!(before, after, "a toggle must never overwrite a file it could not read");
-        });
+    fn network_page(m: &NetworkModule<MockBackend>, names: bool) -> Element<'_, Message> {
+        m.network_page(FontScale::default(), names, Instant::now())
     }
 
-    /// Toggling the icon this screen owns must leave the other icon's
-    /// setting exactly as it was — never re-derived as a default, or
-    /// switching Wi-Fi off would silently also turn Bluetooth back on (or
-    /// off) depending on which way the default falls.
-    #[test]
-    fn toggling_the_tray_setting_on_one_screen_preserves_the_others_setting() {
-        use crate::modules::bluetooth::{BluetoothModule, Message as BtMessage};
-        use hyprforge_bluetooth::backend::mock::MockBackend as BtMockBackend;
-
-        with_temp_config(|_dir| {
-            // Bluetooth switches its own icon off first.
-            let bt_backend = Arc::new(BtMockBackend::new());
-            let (mut bt, _bt_backend) = BluetoothModule::new(Arc::clone(&bt_backend));
-            let _ = bt.update(BtMessage::TrayToggled(false));
-
-            // Network, built afterwards, must see that write and then
-            // leave it alone when it toggles its own icon.
-            let (mut net, _backend) = module();
-            assert!(
-                net.tray_prefs.as_ref().is_ok_and(|p| !p.bluetooth),
-                "network's own load must see bluetooth's write"
-            );
-            let _ = net.update(Message::TrayToggled(false));
-
-            let prefs = hyprforge_tray::prefs::load().unwrap();
-            assert!(!prefs.network, "the icon this screen owns was switched off");
-            assert!(!prefs.bluetooth, "the other icon's setting must survive untouched");
-        });
+    /// Whether the page says `text` on some row.
+    fn says(element: Element<'_, Message>, text: &str) -> bool {
+        simulator(element).find(text).is_ok()
     }
 
-    /// Reconnecting to your own network is the commonest thing this
-    /// screen does, and NetworkManager already holds the secret. Asking
-    /// for it again turns a click into a form — and it is the one thing
-    /// a tray menu cannot do at all, which is how this was noticed.
-    #[test]
-    fn clicking_a_saved_network_rejoins_it_without_asking_for_the_password() {
-        let (mut m, backend) = module();
-        let home = ap("home", Security::Wpa2Personal, 70);
-        let _ = m.update(loaded_message(loaded(
-            status(RadioState::On, None),
-            vec![home],
-            vec![SavedNetwork {
-                ssid: Ssid::new("home"),
-                id: "conn-1".to_string(),
-                autoconnect: true,
-            }],
-        )));
-
-        let _ = m.update(Message::RowClicked(0));
-        assert!(
-            m.joining.is_none(),
-            "a saved network must not open the passphrase dialog"
-        );
-        let _ = backend;
+    /// What pressing `text` sends.
+    fn pressing(element: Element<'_, Message>, text: &str) -> Vec<Message> {
+        let mut sim = simulator(element);
+        sim.click(text).unwrap_or_else(|_| panic!("a row or button saying {text:?}"));
+        sim.into_messages().collect()
     }
 
     fn port(interface: &str, state: WiredState) -> WiredStatus {
@@ -1387,33 +1747,296 @@ mod tests {
         }
     }
 
-    /// Home says what the network is now. A later load that failed (it
-    /// timed out) leaves the module holding the load before — a stale name
-    /// — and Home says nothing rather than that.
-    #[test]
-    fn a_failed_load_does_not_leave_the_last_network_name_on_home() {
-        use crate::states::Reading;
-        with_temp_config(|_| {
-            let (mut m, _backend) = module();
-            assert_eq!(m.reading(), Reading::Pending);
-            let _ = m.update(loaded_message(loaded(status(RadioState::On, Some("Home-5G")), vec![], vec![])));
-            let named = |m: &NetworkModule<MockBackend>| match m.reading() {
-                Reading::Ready(n) => n.wifi.and_then(|w| w.connected_to),
-                _ => None,
-            };
-            assert_eq!(named(&m).as_deref(), Some("Home-5G"));
-            let timed_out = LoadError::from(NetworkError::TimedOut(std::time::Duration::from_secs(5)));
-            let failed = Loaded { status: Err(timed_out), ..loaded(status(RadioState::On, None), vec![], vec![]) };
-            let _ = m.update(loaded_message(failed));
-            assert_eq!(m.reading(), Reading::Silent, "the row stays and says nothing");
-            // A load that works again says it again.
-            let _ = m.update(loaded_message(loaded(status(RadioState::On, Some("Home-5G")), vec![], vec![])));
-            assert_eq!(named(&m).as_deref(), Some("Home-5G"));
-        });
-    }
-
     fn loaded_with_wired(wired: Vec<WiredStatus>) -> Loaded {
         Loaded { wired: Ok(wired), ..loaded(status(RadioState::On, None), vec![], vec![]) }
+    }
+
+    // --- what the page draws before and instead of the networks ------------
+
+    #[test]
+    fn the_network_page_draws_nothing_but_its_title_until_networkmanager_answers() {
+        let (m, _backend) = module();
+        assert!(m.network_rows(FontScale::default(), true, Instant::now()).is_empty());
+        assert!(m.saved_link(FontScale::default()).is_none());
+        assert!(!says(network_page(&m, true), "Loading…"), "no placeholder either");
+    }
+
+    #[test]
+    fn networkmanager_not_running_is_one_plain_row_that_names_no_program_or_command() {
+        let m = fixture(NetworkFixture::NotRunning);
+        for names in [false, true] {
+            assert_eq!(m.network_rows(FontScale::default(), names, Instant::now()).len(), 1);
+            assert!(says(network_page(&m, names), NOT_RUNNING));
+        }
+        for forbidden in ["NetworkManager", "systemctl", "`"] {
+            assert!(!NOT_RUNNING.contains(forbidden), "{forbidden:?} in the sentence");
+        }
+        assert!(m.saved_link(FontScale::default()).is_none(), "nothing else is drawn");
+    }
+
+    #[test]
+    fn a_machine_without_wifi_shows_its_ethernet_rows_and_no_line_about_wifi() {
+        let m = fixture(NetworkFixture::WiredOnly);
+        assert!(!m.wifi_present);
+        let page = || network_page(&m, false);
+        assert!(says(page(), "Ethernet"));
+        assert!(says(page(), "Connected, 1 Gb/s"));
+        assert!(!says(page(), "Wi-Fi"));
+        assert!(!says(page(), NO_ADAPTER));
+        assert!(m.saved_link(FontScale::default()).is_none());
+        assert!(m.search_entries().is_empty(), "and nothing for the search to offer");
+    }
+
+    #[test]
+    fn a_machine_with_no_network_adapter_says_so_in_one_row() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(Loaded {
+            access_points: Err(LoadError::from(NetworkError::NoWifiDevice)),
+            ..loaded_with_wired(vec![])
+        }));
+        assert_eq!(m.network_rows(FontScale::default(), false, Instant::now()).len(), 1);
+        assert!(says(network_page(&m, false), NO_ADAPTER));
+    }
+
+    #[test]
+    fn a_hard_blocked_radio_has_no_switch_and_says_a_switch_or_key_turned_it_off() {
+        let mut m = fixture(NetworkFixture::HardOff);
+        assert!(says(network_page(&m, false), "Turned off by a switch or key on this computer"));
+        assert!(says(network_page(&m, false), "Off"));
+        // A stray message cannot send what the page did not offer.
+        assert_eq!(m.update(Message::RadioToggled(true)).units(), 0);
+        assert!(!m.radio_busy);
+    }
+
+    /// The property `radio_row` is built around: a rocker switch or an Fn
+    /// key is what has to move, and no control here can do that.
+    #[test]
+    fn a_hardware_off_radio_does_not_offer_a_working_toggle() {
+        assert!(!radio_offers_toggle(Some(RadioState::HardwareOff)));
+        assert!(radio_offers_toggle(Some(RadioState::On)));
+        assert!(radio_offers_toggle(Some(RadioState::Off)));
+    }
+
+    #[test]
+    fn wifi_off_shows_the_switch_and_saved_networks_and_nothing_else() {
+        let m = fixture(NetworkFixture::Off);
+        assert_eq!(m.network_rows(FontScale::default(), false, Instant::now()).len(), 1, "the switch");
+        assert!(m.saved_link(FontScale::default()).is_some(), "Saved networks is reachable with Wi-Fi off");
+        assert!(!says(network_page(&m, false), "voldemort-guest"));
+        assert!(says(network_page(&m, false), "Saved networks"));
+    }
+
+    #[test]
+    fn a_refused_switch_goes_back_and_says_couldnt_turn_wifi_on() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::Off, None), vec![], vec![])));
+        assert!(m.update(Message::RadioToggled(true)).units() > 0);
+        assert!(m.radio_busy);
+        let _ = m.update(Message::RadioSet(Err(LoadError::from(NetworkError::Refused("no".to_string())))));
+        assert!(!m.radio_busy, "the switch can be pressed again");
+        assert_eq!(m.status.as_ref().unwrap().radio, RadioState::Off, "and it is where it was");
+        assert!(says(network_page(&m, false), "Couldn't turn Wi-Fi on"));
+        // Off the other way, in the other words.
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![])));
+        let _ = m.update(Message::RadioToggled(false));
+        let _ = m.update(Message::RadioSet(Err(LoadError::from(NetworkError::Refused("no".to_string())))));
+        assert!(says(network_page(&m, false), "Couldn't turn Wi-Fi off"));
+        // The next attempt clears it.
+        let _ = m.update(Message::RadioToggled(false));
+        assert!(!says(network_page(&m, false), "Couldn't turn Wi-Fi off"));
+    }
+
+    #[test]
+    fn a_second_switch_press_while_one_is_in_flight_does_nothing() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![])));
+        assert!(m.update(Message::RadioToggled(false)).units() > 0);
+        assert_eq!(m.update(Message::RadioToggled(true)).units(), 0, "the second press was not taken");
+        assert_eq!(m.radio_asked, Some(false), "and the first is still what is asked");
+    }
+
+    #[test]
+    fn a_poll_asked_before_the_switch_moved_cannot_move_it_back() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![])));
+        let _ = m.update(Message::RadioToggled(false));
+        let _ = m.update(Message::RadioSet(Ok(())));
+        assert_eq!(m.status.as_ref().unwrap().radio, RadioState::Off);
+        // A poll asked under the old generation answers late, still On.
+        let _ = m.update(Message::Polled(0, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert_eq!(m.status.as_ref().unwrap().radio, RadioState::Off, "the late answer was dropped");
+        // One asked after it is believed.
+        let _ = m.update(Message::Polled(m.generation, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert_eq!(m.status.as_ref().unwrap().radio, RadioState::On);
+    }
+
+    // --- the networks ----------------------------------------------------------
+
+    #[test]
+    fn the_connected_network_leads_the_list_as_a_link_to_its_own_page() {
+        let m = fixture(NetworkFixture::Connected);
+        assert!(says(network_page(&m, false), "Connected"));
+        let sent = pressing(network_page(&m, false), "Home-5G");
+        assert!(matches!(sent[..], [Message::OpenDetails]));
+        assert_eq!(opens(&sent[0]), Some(Page::NetworkDetails));
+        assert_eq!(opens(&Message::OpenSaved), Some(Page::SavedNetworks));
+        assert_eq!(opens(&Message::Refresh), None);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_rows_and_no_longer_says_connected() {
+        let mut m = fixture(NetworkFixture::Connected);
+        let _ = m.update(Message::Polled(
+            0,
+            Box::new(Loaded {
+                status: Err(timed_out()),
+                access_points: Err(timed_out()),
+                ..loaded(status(RadioState::On, None), vec![], vec![])
+            }),
+        ));
+        assert!(m.status_silent);
+        // The rows from the last answer stay…
+        assert!(says(network_page(&m, false), "Home-5G"));
+        assert!(says(network_page(&m, false), "voldemort-guest"));
+        // …and nothing claims a state.
+        assert!(!says(network_page(&m, false), "Connected"));
+        assert!(m.search_entries().is_empty(), "the switch is not drawn, so it is not offered");
+        assert_eq!(m.reading(), crate::states::Reading::Silent);
+    }
+
+    #[test]
+    fn networks_in_range_are_one_row_per_name_with_a_lock_only_when_they_ask_for_a_password() {
+        assert!(!is_locked(Security::Open));
+        assert!(!is_locked(Security::Owe));
+        for secured in [Security::Wep, Security::Wpa2Personal, Security::Wpa3Personal, Security::Enterprise] {
+            assert!(is_locked(secured), "{secured:?}");
+        }
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(
+            status(RadioState::On, Some("home")),
+            vec![
+                ap("home", Security::Wpa2Personal, 80),
+                ap("cafe", Security::Open, 60),
+                ap("cafe", Security::Open, 20),
+                ap("neighbour", Security::Wpa2Personal, 30),
+            ],
+            vec![],
+        )));
+        // The switch, the network in use, and one row for each other name.
+        assert_eq!(m.network_rows(FontScale::default(), false, Instant::now()).len(), 4);
+    }
+
+    #[test]
+    fn a_press_is_for_the_network_it_names_not_the_row_a_refresh_moved_there() {
+        let (mut m, backend) = module();
+        let first = vec![ap("alpha", Security::Open, 80), ap("beta", Security::Open, 40)];
+        *backend.points.lock().unwrap() = first.clone();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), first, vec![])));
+        // A refresh puts a stronger network above both: beta is now third.
+        let _ = m.update(loaded_message(loaded(
+            status(RadioState::On, None),
+            vec![ap("gamma", Security::Open, 95), ap("alpha", Security::Open, 80), ap("beta", Security::Open, 40)],
+            vec![],
+        )));
+        let sent = outputs(m.update(Message::RowClicked(Ssid::new("beta"))));
+        assert_eq!(sent.len(), 1);
+        let calls = backend.connect_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, Ssid::new("beta"), "the network that was pressed, not the one now at its old place");
+    }
+
+    #[test]
+    fn work_or_school_and_wep_networks_are_listed_with_no_verb_and_name_no_program() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(
+            status(RadioState::On, None),
+            vec![ap("corp-wifi", Security::Enterprise, 80), ap("old-router", Security::Wep, 60)],
+            vec![],
+        )));
+        for names in [false, true] {
+            assert!(says(network_page(&m, names), "Work or school sign-in isn't supported yet"));
+            assert!(says(network_page(&m, names), "Its old kind of security isn't supported"));
+        }
+        for reason in ["Work or school sign-in isn't supported yet", "Its old kind of security isn't supported"] {
+            assert!(!reason.contains("nmcli") && !reason.contains("nmtui"));
+        }
+        // No press, from the page or from a stray message.
+        assert!(simulator(network_page(&m, false)).click("corp-wifi").is_ok(), "the row is there");
+        let mut sim = simulator(network_page(&m, false));
+        let _ = sim.click("corp-wifi");
+        assert_eq!(sim.into_messages().count(), 0, "pressing it sends nothing");
+        assert_eq!(m.update(Message::RowClicked(Ssid::new("corp-wifi"))).units(), 0);
+        assert_eq!(m.update(Message::RowClicked(Ssid::new("old-router"))).units(), 0);
+        assert!(m.joining.is_none());
+    }
+
+    /// Reconnecting to your own network is the commonest thing this
+    /// screen does, and NetworkManager already holds the secret. Asking
+    /// for it again turns a click into a form.
+    #[test]
+    fn clicking_a_saved_network_rejoins_it_without_asking_for_the_password() {
+        let (mut m, backend) = module();
+        let _ = m.update(loaded_message(loaded(
+            status(RadioState::On, None),
+            vec![ap("home", Security::Wpa2Personal, 70)],
+            vec![saved("home", "conn-1", true)],
+        )));
+        *backend.saved.lock().unwrap() = vec![saved("home", "conn-1", true)];
+        let sent = outputs(m.update(Message::RowClicked(Ssid::new("home"))));
+        assert!(m.joining.is_none(), "a saved network must not open the passphrase dialog");
+        assert!(matches!(sent[..], [Message::Connected(Ok(()))]));
+        assert_eq!(backend.connect_calls.lock().unwrap().len(), 1, "it asked the backend to rejoin");
+    }
+
+    #[test]
+    fn an_open_network_connects_without_asking_for_a_passphrase() {
+        let (mut m, backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("cafe", Security::Open, 60)], vec![])));
+        let sent = outputs(m.update(Message::RowClicked(Ssid::new("cafe"))));
+        assert!(m.joining.is_none(), "an open network is never routed through the join dialog");
+        assert!(matches!(sent[..], [Message::Connected(Ok(()))]));
+        assert_eq!(backend.connect_calls.lock().unwrap()[0].1, None);
+    }
+
+    #[test]
+    fn a_failed_connect_says_couldnt_connect_on_its_own_row_until_the_next_attempt() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("cafe", Security::Open, 60)], vec![])));
+        let _ = m.update(Message::RowClicked(Ssid::new("cafe")));
+        assert_eq!(m.update(Message::RowClicked(Ssid::new("cafe"))).units(), 0, "one at a time");
+        let _ = m.update(Message::Connected(Err(LoadError::from(NetworkError::Refused("no".to_string())))));
+        assert!(says(network_page(&m, false), "Couldn't connect"));
+        let _ = m.update(Message::RowClicked(Ssid::new("cafe")));
+        assert!(!says(network_page(&m, false), "Couldn't connect"));
+    }
+
+    #[test]
+    fn the_ethernet_hint_is_its_state_and_speed_in_plain_words() {
+        for (mbps, said) in [(1000, "1 Gb/s"), (2500, "2.5 Gb/s"), (100, "100 Mb/s")] {
+            assert_eq!(speed_label(mbps), said);
+            let connected = WiredStatus { speed_mbps: Some(mbps), ..port("enp3s0", WiredState::Connected) };
+            assert_eq!(wired_hint(&connected), format!("Connected, {said}"));
+        }
+        let no_speed = WiredStatus { speed_mbps: None, ..port("enp3s0", WiredState::Connected) };
+        assert_eq!(wired_hint(&no_speed), "Connected");
+        assert_eq!(wired_hint(&port("enp3s0", WiredState::Connecting)), "Connecting…");
+        assert_eq!(wired_hint(&port("enp3s0", WiredState::CableUnplugged)), "Cable unplugged");
+        assert_eq!(wired_hint(&port("enp3s0", WiredState::Disconnected)), "Plugged in, not connected");
+    }
+
+    #[test]
+    fn a_second_ethernet_port_is_called_ethernet_2_in_networkmanagers_order() {
+        assert_eq!(wired_name(0), "Ethernet");
+        assert_eq!(wired_name(1), "Ethernet 2");
+        assert_eq!(wired_name(2), "Ethernet 3");
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded_with_wired(vec![
+            port("enp3s0", WiredState::Connected),
+            port("enp4s0", WiredState::Disconnected),
+        ])));
+        assert!(says(network_page(&m, false), "Ethernet 2"));
+        assert!(says(network_page(&m, false), "Plugged in, not connected"));
     }
 
     /// No button for an unplugged port — no click plugs a cable in — and
@@ -1428,134 +2051,38 @@ mod tests {
     }
 
     #[test]
-    fn a_connected_ports_line_names_its_connection_and_speed() {
-        assert_eq!(
-            wired_detail(&port("enp3s0", WiredState::Connected)),
-            "enp3s0 \u{b7} Connected \u{b7} Wired connection 1 \u{b7} 1000 Mb/s"
-        );
-        assert_eq!(
-            wired_detail(&port("enp3s0", WiredState::CableUnplugged)),
-            "enp3s0 \u{b7} Cable unplugged"
-        );
-    }
-
-    #[test]
-    fn wired_ports_are_shown_in_every_state() {
-        let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(loaded_with_wired(vec![
-            port("enp3s0", WiredState::Connected),
-            port("enp4s0", WiredState::Disconnected),
-            port("enx0011", WiredState::CableUnplugged),
-            port("enx0022", WiredState::Connecting),
-        ])));
-        assert_eq!(m.wired.len(), 4);
-        let _ = m.view(FontScale::default());
-    }
-
-    /// A desktop on a cable is a kind of machine, not a failure: no
-    /// banner every ten seconds, and no Wi-Fi toggle for a radio that
-    /// isn't there — just a quiet line saying so.
-    #[test]
-    fn a_machine_with_no_wifi_adapter_is_a_state_not_a_warning() {
+    fn program_and_interface_names_appear_only_while_config_names_are_shown() {
         let (mut m, _backend) = module();
         let _ = m.update(loaded_message(Loaded {
-            access_points: Err(LoadError::from(NetworkError::NoWifiDevice)),
             ..loaded_with_wired(vec![port("enp3s0", WiredState::Connected)])
         }));
-        assert!(!m.wifi_present);
-        assert!(m.error.is_none(), "{:?}", m.error);
-        assert!(m.unavailable.is_none());
-        let _ = m.view(FontScale::default());
+        let config = "enp3s0 \u{b7} Wired connection 1";
+        assert!(!says(network_page(&m, false), config));
+        assert!(says(network_page(&m, true), config));
+        // The same for a network's band and security.
+        let m = fixture(NetworkFixture::Connected);
+        assert!(!says(network_page(&m, false), "2.4 GHz, open"));
+        assert!(says(network_page(&m, true), "2.4 GHz, open"));
+        // The network in use says its security, band and signal; the others band and security.
+        assert!(says(network_page(&m, true), "WPA2, 5 GHz, 82%"));
+        assert!(says(network_page(&m, true), "5 GHz, WPA3"));
+        // And never the program, on the page itself.
+        assert!(!says(network_page(&m, true), "NetworkManager"));
     }
 
-    /// Whichever call notices NetworkManager is gone wins — the wired one
-    /// included — so an outage never renders as "no wired ports".
     #[test]
-    fn networkmanager_going_away_mid_refresh_is_noticed_by_the_wired_read_too() {
+    fn a_failed_wired_change_says_why_on_its_own_port_and_frees_the_buttons() {
         let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(Loaded {
-            wired: Err(LoadError::from(NetworkError::Unavailable)),
-            ..loaded(status(RadioState::On, None), vec![], vec![])
-        }));
-        assert!(m.unavailable.is_some());
-    }
-
-    fn full_details() -> ConnectionDetails {
-        use hyprforge_network::{Address, IpConfig};
-        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-        ConnectionDetails {
-            ipv4: IpConfig {
-                addresses: vec![Address { ip: ip("192.0.2.11"), prefix: 24 }],
-                gateway: Some(ip("192.0.2.1")),
-                dns: vec![ip("192.0.2.53"), ip("198.51.100.53")],
-            },
-            ipv6: IpConfig {
-                addresses: vec![
-                    Address { ip: ip("2001:db8::11"), prefix: 64 },
-                    Address { ip: ip("fe80::1"), prefix: 64 },
-                ],
-                gateway: Some(ip("2001:db8::1")),
-                dns: vec![],
-            },
-        }
-    }
-
-    fn labels(details: &ConnectionDetails) -> Vec<&'static str> {
-        detail_facts(details).into_iter().map(|(label, _)| label).collect()
-    }
-
-    #[test]
-    fn the_wifi_card_lists_address_router_and_dns_in_plain_words() {
-        let facts = detail_facts(&full_details());
-        assert_eq!(
-            facts,
-            vec![
-                ("IP address", "192.0.2.11".to_string()),
-                ("IPv6 address", "2001:db8::11".to_string()),
-                ("Router", "192.0.2.1\n2001:db8::1".to_string()),
-                ("DNS", "192.0.2.53\n198.51.100.53".to_string()),
-            ]
+        let _ = m.update(loaded_message(loaded_with_wired(vec![port("enp3s0", WiredState::Disconnected)])));
+        let _ = m.update(Message::WiredConnect("enp3s0".to_string()));
+        let _ = m.update(Message::WiredChanged(Err(LoadError::from(NetworkError::Refused("The cable is unplugged.".to_string())))));
+        assert!(m.wired_busy.is_none());
+        assert!(says(network_page(&m, false), "Couldn't connect"));
+        assert!(!says(network_page(&m, false), "The cable is unplugged."), "the library's words are for the config line");
+        assert!(
+            says(network_page(&m, true), "enp3s0 \u{b7} The cable is unplugged."),
+            "the library's words are on the config line while names are shown"
         );
-    }
-
-    #[test]
-    fn a_family_that_is_not_configured_gets_no_row_rather_than_none() {
-        let mut d = full_details();
-        d.ipv6 = Default::default();
-        d.ipv4.gateway = None;
-        assert_eq!(labels(&d), ["IP address", "DNS"]);
-    }
-
-    #[test]
-    fn a_link_local_only_ipv6_is_not_an_ipv6_address_row() {
-        let mut d = full_details();
-        d.ipv6.addresses.retain(|a| a.ip.to_string() == "fe80::1");
-        assert!(!labels(&d).contains(&"IPv6 address"));
-    }
-
-    #[test]
-    fn networkmanager_going_away_is_noticed_by_the_details_read_too() {
-        let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(Loaded {
-            details: Err(LoadError::from(NetworkError::Unavailable)),
-            ..loaded(status(RadioState::On, None), vec![], vec![])
-        }));
-        assert!(m.unavailable.is_some());
-    }
-
-    /// "Could not read" is not "nothing to show": the card stays, the
-    /// facts go, and the reason is on screen.
-    #[test]
-    fn a_failed_details_read_keeps_the_network_and_says_why() {
-        let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(Loaded {
-            details: Err(LoadError::from(NetworkError::Refused("No addresses.".to_string()))),
-            ..loaded(status(RadioState::On, Some("home")), vec![], vec![])
-        }));
-        assert!(m.details.is_none());
-        assert_eq!(m.error.as_deref(), Some("No addresses."));
-        assert!(m.status.as_ref().unwrap().connected_to.is_some());
-        let _ = m.view(FontScale::default());
     }
 
     #[test]
@@ -1567,33 +2094,553 @@ mod tests {
         ])));
         let _ = m.update(Message::WiredConnect("enp3s0".to_string()));
         assert_eq!(m.wired_busy.as_deref(), Some("enp3s0"));
-        let _ = m.update(Message::WiredDisconnect("enp4s0".to_string()));
+        assert_eq!(m.update(Message::WiredDisconnect("enp4s0".to_string())).units(), 0);
         assert_eq!(m.wired_busy.as_deref(), Some("enp3s0"), "the second click was not taken");
-        let _ = m.view(FontScale::default());
     }
 
     #[test]
-    fn disconnecting_from_wifi_is_one_request_and_a_second_click_waits_for_it() {
-        let (mut m, _backend) = module();
+    fn the_network_page_has_no_scan_refresh_or_show_in_tray() {
+        let (m, _backend) = module();
+        assert!(m.header_actions(FontScale::default()).is_none(), "no buttons beside the title");
+        let m = fixture(NetworkFixture::Connected);
+        for gone in ["Scan", "Scanning…", "Refresh", "Show in tray", "Tray"] {
+            assert!(!says(network_page(&m, true), gone), "{gone:?} is still on the page");
+        }
+    }
+
+    #[test]
+    fn network_never_raises_the_apply_bar() {
+        let mut m = fixture(NetworkFixture::Connected);
+        assert!(m.pending().is_none());
+        let _ = m.update(Message::RowClicked(Ssid::new("Cafe Slytherin")));
+        let _ = m.update(Message::RadioToggled(false));
+        assert!(m.pending().is_none(), "no verb here is a draft");
+    }
+
+    // --- the network in use ------------------------------------------------------
+
+    fn full_details() -> ConnectionDetails {
+        let mut m = module().0;
+        m.render_fixture_state(NetworkFixture::Details);
+        m.details.take().unwrap()
+    }
+
+    #[test]
+    fn the_wifi_card_lists_address_router_and_dns_in_plain_words() {
+        let labels: Vec<&str> = detail_facts(&full_details()).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(labels, ["IP address", "Router", "DNS"], "and no row for a family that is not there");
+    }
+
+    #[test]
+    fn a_link_local_only_ipv6_is_not_an_ipv6_address_row() {
+        let mut details = full_details();
+        details.ipv6.addresses = vec![hyprforge_network::backend::Address { ip: "fe80::1".parse().unwrap(), prefix: 64 }];
+        assert!(detail_facts(&details).iter().all(|(label, _)| *label != "IPv6 address"));
+    }
+
+    #[test]
+    fn the_four_facts_become_one_row_when_the_addresses_cannot_be_read() {
+        let mut m = fixture(NetworkFixture::Details);
+        fn page(m: &NetworkModule<MockBackend>) -> Element<'_, Message> {
+            m.details_page(FontScale::default(), false)
+        }
+        assert!(says(page(&m), "IP address"));
+        let failed = Loaded {
+            details: Err(LoadError::from(NetworkError::Refused("No addresses.".to_string()))),
+            ..loaded(status(RadioState::On, Some("Home-5G")), vec![], vec![saved("Home-5G", "conn-1", true)])
+        };
+        let _ = m.update(Message::Polled(0, Box::new(failed)));
+        assert!(says(page(&m), "Couldn't read this network's addresses"));
+        assert!(!says(page(&m), "IP address"));
+        assert!(!says(page(&m), "No addresses."), "the library's words stay off the page");
+        assert!(says(page(&m), "Disconnect"), "and the rest of the page is still there");
+    }
+
+    #[test]
+    fn disconnecting_on_the_networks_page_acts_at_once_and_goes_back_once_it_is_done() {
+        let (mut m, backend) = module();
+        *backend.status.lock().unwrap() = Some(status(RadioState::On, Some("home")));
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, Some("home")), vec![ap("home", Security::Wpa2Personal, 70)], vec![])));
+        assert!(!m.subject_gone());
+        let sent = pressing(m.details_page(FontScale::default(), false), "Disconnect");
+        assert!(matches!(sent[..], [Message::WifiDisconnect]), "one press, one request");
+        let sent = outputs(m.update(Message::WifiDisconnect));
+        assert!(matches!(sent[..], [Message::WifiDisconnected(Ok(()))]));
+        assert!(m.wifi_busy);
+        assert!(says(m.details_page(FontScale::default(), false), "Disconnecting…"));
+        assert_eq!(m.update(Message::WifiDisconnect).units(), 0, "a second press waits for it");
+        let [answer] = <[Message; 1]>::try_from(sent).unwrap();
+        let _ = outputs(m.update(answer));
+        assert!(m.subject_gone(), "the answer is what sends the shell back");
+        assert_eq!(backend.status.lock().unwrap().as_ref().unwrap().connected_to, None);
+    }
+
+    #[test]
+    fn a_failed_disconnect_says_so_on_its_own_row_and_frees_the_button() {
+        let mut m = fixture(NetworkFixture::Details);
+        let _ = m.update(Message::WifiDisconnect);
+        let _ = m.update(Message::WifiDisconnected(Err(LoadError::from(NetworkError::Refused("The adapter is busy.".to_string())))));
+        assert!(!m.wifi_busy);
+        assert!(says(m.details_page(FontScale::default(), false), "Couldn't disconnect"));
+        assert!(!m.subject_gone(), "it is still connected");
+    }
+
+    #[test]
+    fn a_network_that_disconnects_elsewhere_takes_its_page_back_to_network() {
+        let mut m = fixture(NetworkFixture::Details);
+        assert!(!m.subject_gone());
+        let _ = m.update(Message::Polled(0, Box::new(loaded(status(RadioState::On, None), vec![], vec![]))));
+        assert!(m.subject_gone(), "an answer said it is not connected");
+    }
+
+    #[test]
+    fn a_failed_read_never_sends_the_networks_page_back() {
+        let mut m = fixture(NetworkFixture::Details);
+        let _ = m.update(Message::Polled(0, Box::new(Loaded { status: Err(timed_out()), ..loaded(status(RadioState::On, None), vec![], vec![]) })));
+        assert!(!m.subject_gone());
+        let _ = m.update(Message::Polled(0, Box::new(Loaded {
+            status: Err(LoadError::from(NetworkError::Unavailable)),
+            ..loaded(status(RadioState::On, None), vec![], vec![])
+        })));
+        assert!(!m.subject_gone(), "nor is NetworkManager going away");
+    }
+
+    #[test]
+    fn forgetting_on_the_networks_page_acts_at_once_and_goes_back() {
+        let (mut m, backend) = module();
+        *backend.saved.lock().unwrap() = vec![saved("home", "conn-1", true)];
         let _ = m.update(loaded_message(loaded(
             status(RadioState::On, Some("home")),
             vec![ap("home", Security::Wpa2Personal, 70)],
-            vec![],
+            vec![saved("home", "conn-1", true)],
         )));
-        let task = m.update(Message::WifiDisconnect);
-        assert!(task.units() > 0, "the first click asks the backend");
-        assert!(m.wifi_busy);
-        let _ = m.view(FontScale::default());
-        let second = m.update(Message::WifiDisconnect);
-        assert_eq!(second.units(), 0, "the second click was not taken");
+        let sent = pressing(m.details_page(FontScale::default(), false), "Forget");
+        assert!(matches!(&sent[..], [Message::ForgetPressed(id)] if id == "conn-1"));
+        let sent = outputs(m.update(sent.into_iter().next().unwrap()));
+        assert_eq!(*backend.forgotten.lock().unwrap(), ["conn-1"]);
+        assert_eq!(m.update(Message::ForgetPressed("conn-1".to_string())).units(), 0, "one at a time");
+        let [answer] = <[Message; 1]>::try_from(sent).unwrap();
+        let _ = outputs(m.update(answer));
+        assert!(m.subject_gone(), "forgotten, there is nothing it is connected to");
+        assert!(m.saved.is_empty());
+        assert!(m.saved_gone());
     }
 
-    /// The first test here to run a task rather than count its units: the
-    /// request reaches the backend (the mock's status is the proof, not the
-    /// module's own flag), and the refresh that follows answers with a load.
+    /// A failed forget must not silently vanish the network either — the
+    /// user needs to know it's still there and why.
+    #[test]
+    fn a_failed_forget_leaves_the_saved_network_in_place_and_says_so_on_its_row() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![saved("home", "conn-1", true)])));
+        let _ = m.update(Message::ForgetPressed("conn-1".to_string()));
+        let _ = m.update(Message::Forgotten("conn-1".to_string(), Err(LoadError::from(NetworkError::Refused("busy".to_string())))));
+        assert_eq!(m.saved.len(), 1, "still there");
+        assert!(m.forgetting.is_none());
+        assert!(says(m.saved_page(FontScale::default(), false), "Couldn't forget"));
+        assert!(!says(m.saved_page(FontScale::default(), false), "busy"));
+    }
+
+    // --- saved networks ----------------------------------------------------------
+
+    #[test]
+    fn saved_networks_lists_the_one_in_use_first_then_by_name_and_is_reachable_with_wifi_off() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(
+            status(RadioState::On, Some("Zed")),
+            vec![],
+            vec![saved("beta", "b", true), saved("Zed", "z", true), saved("Alpha", "a", true)],
+        )));
+        let order: Vec<String> = m.saved_in_order().iter().map(|s| s.ssid.to_display_string()).collect();
+        assert_eq!(order, ["Zed", "Alpha", "beta"], "in use first, then by name without regard to case");
+        let m = fixture(NetworkFixture::Off);
+        assert!(m.saved_link(FontScale::default()).is_some());
+        assert_eq!(pressing(network_page(&m, false), "Saved networks").len(), 1);
+    }
+
+    #[test]
+    fn a_saved_network_that_does_not_connect_on_its_own_says_so() {
+        let m = fixture(NetworkFixture::Saved);
+        let page = || m.saved_page(FontScale::default(), false);
+        assert!(says(page(), "Doesn't connect on its own"));
+        assert!(says(page(), "Connected"), "the one in use says so");
+        assert_eq!(m.saved_rows(FontScale::default(), false).len(), 3);
+        // No row opens a page: Forget is the only press.
+        assert!(matches!(&pressing(page(), "Cafe Slytherin")[..], []));
+    }
+
+    #[test]
+    fn with_nothing_saved_there_is_no_saved_networks_row() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![])));
+        assert!(m.saved_link(FontScale::default()).is_none());
+        assert!(!says(network_page(&m, false), "Saved networks"));
+    }
+
+    #[test]
+    fn forgetting_a_saved_network_removes_it_from_the_list_at_once() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![saved("home", "conn-1", true)])));
+        assert_eq!(m.saved.len(), 1);
+        let _ = m.update(Message::Forgotten("conn-1".to_string(), Ok(())));
+        assert!(m.saved.is_empty());
+    }
+
+    // --- search ------------------------------------------------------------------
+
+    #[test]
+    fn the_wifi_switch_is_found_by_search_and_outlined_when_opened() {
+        let mut m = fixture(NetworkFixture::Connected);
+        let entries = m.search_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "Wi-Fi");
+        assert_eq!(entries[0].shown.as_deref(), Some("On"));
+        assert!(!m.outlined(Row::Wifi, Instant::now()));
+        for message in entries[0].reveal.clone() {
+            let _ = m.update(message);
+        }
+        assert!(m.outlined(Row::Wifi, Instant::now()), "the row wears the outline");
+        // No row, no entry: with the adapter gone there is nothing to find.
+        let m = fixture(NetworkFixture::WiredOnly);
+        assert!(m.search_entries().is_empty());
+        let m = fixture(NetworkFixture::Off);
+        assert_eq!(m.search_entries()[0].shown.as_deref(), Some("Off"));
+    }
+
+    // --- everything it reads and says ----------------------------------------------
+
+    /// Home says what the network is now. A later load that failed (it
+    /// timed out) leaves the module holding the load before — a stale name
+    /// — and Home says nothing rather than that.
+    #[test]
+    fn a_failed_load_does_not_leave_the_last_network_name_on_home() {
+        use crate::states::Reading;
+        let (mut m, _backend) = module();
+        assert_eq!(m.reading(), Reading::Pending);
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, Some("Home-5G")), vec![], vec![])));
+        let named = |m: &NetworkModule<MockBackend>| match m.reading() {
+            Reading::Ready(n) => n.wifi.and_then(|w| w.connected_to),
+            _ => None,
+        };
+        assert_eq!(named(&m).as_deref(), Some("Home-5G"));
+        let failed = Loaded { status: Err(timed_out()), ..loaded(status(RadioState::On, None), vec![], vec![]) };
+        let _ = m.update(loaded_message(failed));
+        assert_eq!(m.reading(), Reading::Silent, "the row stays and says nothing");
+        // A load that works again says it again.
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, Some("Home-5G")), vec![], vec![])));
+        assert_eq!(named(&m).as_deref(), Some("Home-5G"));
+    }
+
+    /// A desktop on a cable is a kind of machine, not a failure.
+    #[test]
+    fn a_machine_with_no_wifi_adapter_is_a_state_not_a_warning() {
+        let m = fixture(NetworkFixture::WiredOnly);
+        assert!(!m.wifi_present);
+        assert!(!m.unavailable);
+        assert!(!m.status_silent);
+    }
+
+    /// Whichever call notices NetworkManager is gone wins — the wired one
+    /// included — so an outage never renders as "no wired ports".
+    #[test]
+    fn networkmanager_going_away_mid_refresh_is_noticed_by_every_read() {
+        for broken in 0..5 {
+            let (mut m, _backend) = module();
+            let gone = || LoadError::from(NetworkError::Unavailable);
+            let mut l = loaded(status(RadioState::On, None), vec![], vec![]);
+            match broken {
+                0 => l.status = Err(gone()),
+                1 => l.access_points = Err(gone()),
+                2 => l.saved = Err(gone()),
+                3 => l.wired = Err(gone()),
+                _ => l.details = Err(gone()),
+            }
+            let _ = m.update(loaded_message(l));
+            assert!(m.unavailable, "read {broken} noticed");
+            assert!(m.access_points.is_empty(), "no networks to show while the daemon is gone");
+        }
+    }
+
+    /// A typed passphrase falls under the same rule as the lock screen's:
+    /// never a log, never a panic message, never a debug dump.
+    #[test]
+    fn a_typed_passphrase_never_reaches_a_debug_rendering_of_its_message() {
+        let secret = "correct-horse-battery";
+        let message = Message::PassphraseChanged(Psk::new(secret));
+        let rendered = format!("{message:?}");
+        assert!(!rendered.contains(secret), "the passphrase reached a Debug rendering of Message: {rendered}");
+        assert!(rendered.contains("chars"), "expected a redacted count, got {rendered}");
+    }
+
+    #[test]
+    fn a_secured_network_asks_for_a_passphrase_and_refuses_an_implausible_one_before_the_backend_is_called() {
+        let (mut m, backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("home", Security::Wpa2Personal, 70)], vec![])));
+        let _ = m.update(Message::RowClicked(Ssid::new("home")));
+        assert!(m.joining.is_some(), "a secured network opens the passphrase dialog");
+        let _ = m.update(Message::PassphraseChanged(Psk::new("short".to_string())));
+        let _ = m.update(Message::JoinConfirm);
+        assert!(m.joining.as_ref().unwrap().error.is_some(), "an implausible password is refused on the spot");
+        assert!(backend.connect_calls.lock().unwrap().is_empty(), "the backend must never see a password the screen already knows is wrong");
+    }
+
+    /// A rejected password is a fact about the password, not about the
+    /// connection — the page must keep saying "not connected" and keep
+    /// the dialog open so the user can try again.
+    #[test]
+    fn a_wrong_passphrase_reports_a_bad_password_and_does_not_leave_the_screen_claiming_to_be_connected() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("home", Security::Wpa2Personal, 70)], vec![])));
+        let _ = m.update(Message::RowClicked(Ssid::new("home")));
+        let _ = m.update(Message::PassphraseChanged(Psk::new("a-plausible-passphrase".to_string())));
+        let _ = m.update(Message::JoinConfirm);
+        let _ = m.update(Message::Connected(Err(LoadError::from(NetworkError::BadPassphrase))));
+        let join = m.joining.as_ref().expect("the dialog stays open so the user can retry");
+        assert!(join.error.as_ref().is_some_and(|e| e.contains("password")));
+        assert!(!join.connecting, "no attempt is in flight after a failure");
+        assert_eq!(m.status.as_ref().and_then(|s| s.connected_to.as_ref()), None);
+        assert!(m.couldnt.is_none(), "the row does not blame the connection for the password");
+    }
+
+    #[test]
+    fn a_successful_join_closes_the_dialog() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("home", Security::Wpa2Personal, 70)], vec![])));
+        let _ = m.update(Message::RowClicked(Ssid::new("home")));
+        let _ = m.update(Message::Connected(Ok(())));
+        assert!(m.joining.is_none());
+    }
+
+    #[test]
+    fn leaving_the_page_drops_what_was_typed() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![ap("home", Security::Wpa2Personal, 70)], vec![])));
+        let _ = m.update(Message::Viewing(true));
+        let _ = m.update(Message::RowClicked(Ssid::new("home")));
+        let _ = m.update(Message::PassphraseChanged(Psk::new("a-plausible-passphrase".to_string())));
+        assert!(m.joining.is_some());
+        let _ = m.update(Message::Viewing(false));
+        assert!(m.joining.is_none());
+        assert!(m.update(Message::Viewing(true)).units() > 0, "and coming back reads the networks again");
+        assert_eq!(m.update(Message::Viewing(true)).units(), 0, "but being told twice does not");
+    }
+
+    /// Every state the page can be in has to build without panicking.
+    #[test]
+    fn the_pages_build_in_every_state() {
+        for which in [
+            NetworkFixture::Connected,
+            NetworkFixture::Off,
+            NetworkFixture::HardOff,
+            NetworkFixture::NotRunning,
+            NetworkFixture::WiredOnly,
+            NetworkFixture::Details,
+            NetworkFixture::Saved,
+            NetworkFixture::TwoProfiles,
+            NetworkFixture::StatusFailed,
+            NetworkFixture::Disconnected,
+            NetworkFixture::NotAnswering,
+        ] {
+            let m = fixture(which);
+            for names in [false, true] {
+                let _ = m.network_page(FontScale::default(), names, Instant::now());
+                let _ = m.details_page(FontScale::default(), names);
+                let _ = m.saved_page(FontScale::default(), names);
+            }
+        }
+        let (m, _backend) = module();
+        let _ = m.view(FontScale::default());
+    }
+
+
+    // --- what the sub-pages say when the answer is not there --------------------
+
+    #[test]
+    fn saved_networks_says_the_service_isnt_running_instead_of_an_empty_list() {
+        let m = fixture(NetworkFixture::NotRunning);
+        assert_eq!(m.saved_rows(FontScale::default(), false).len(), 1);
+        assert!(says(m.saved_page(FontScale::default(), false), NOT_RUNNING));
+        // Before anything has answered, nothing is said at all.
+        let (m, _backend) = module();
+        assert!(m.saved_rows(FontScale::default(), false).is_empty());
+    }
+
+    #[test]
+    fn the_networks_page_says_the_service_isnt_running_instead_of_going_blank() {
+        let m = fixture(NetworkFixture::NotRunning);
+        assert!(says(m.details_page(FontScale::default(), false), NOT_RUNNING));
+    }
+
+    #[test]
+    fn saved_networks_on_a_machine_with_no_wifi_says_there_is_no_wifi_even_with_a_cable_port() {
+        let m = fixture(NetworkFixture::WiredOnly);
+        assert!(!m.wired.is_empty(), "this machine has a cable port");
+        assert!(says(m.saved_page(FontScale::default(), false), NO_WIFI));
+        assert!(!says(m.saved_page(FontScale::default(), false), NO_ADAPTER), "which would be untrue");
+    }
+
+    #[test]
+    fn after_a_failed_status_read_the_networks_page_keeps_its_addresses_and_forget_and_drops_only_connected() {
+        let mut m = fixture(NetworkFixture::Details);
+        fn page(m: &NetworkModule<MockBackend>) -> Element<'_, Message> {
+            m.details_page(FontScale::default(), false)
+        }
+        assert!(says(page(&m), "Connected") && says(page(&m), "Disconnect"));
+        m.render_fixture_state(NetworkFixture::StatusFailed);
+        assert!(m.status_silent);
+        assert!(!says(page(&m), "Connected"), "nothing claims a state");
+        assert!(!says(page(&m), "Disconnect"));
+        assert!(says(page(&m), "IP address"), "the addresses stay");
+        assert!(says(page(&m), "192.0.2.42"));
+        assert!(says(page(&m), "Forget this network"), "and so does Forget");
+        // A failed read of the addresses is said, in the same place.
+        let _ = m.update(Message::Polled(
+            0,
+            Box::new(Loaded {
+                details: Err(timed_out()),
+                status: Err(timed_out()),
+                ..loaded(status(RadioState::On, None), vec![], vec![saved("Home-5G", "a", true)])
+            }),
+        ));
+        assert!(says(page(&m), "Couldn't read this network's addresses"));
+        assert!(says(page(&m), "Forget this network"));
+    }
+
+    #[test]
+    fn a_failed_first_saved_read_does_not_send_saved_networks_back() {
+        let (mut m, _backend) = module();
+        let _ = m.update(loaded_message(Loaded { saved: Err(timed_out()), ..loaded(status(RadioState::On, None), vec![], vec![]) }));
+        assert!(!m.saved_gone(), "a list that never answered is not an empty one");
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![])));
+        assert!(m.saved_gone(), "an answer that says nothing is saved is");
+        // NetworkManager going away forgets what had answered.
+        let _ = m.update(loaded_message(Loaded {
+            saved: Err(LoadError::from(NetworkError::Unavailable)),
+            ..loaded(status(RadioState::On, None), vec![], vec![])
+        }));
+        assert!(!m.saved_gone());
+    }
+
+    #[test]
+    fn subject_gone_needs_an_answer_that_says_so() {
+        let (mut m, _backend) = module();
+        assert!(!m.subject_gone(), "nothing has answered");
+        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![], vec![])));
+        assert!(m.subject_gone());
+        m.status_silent = true;
+        assert!(!m.subject_gone(), "a status read that failed says nothing");
+        m.status_silent = false;
+        m.unavailable = true;
+        assert!(!m.subject_gone(), "nor does the service being away");
+        m.unavailable = false;
+        m.loading = true;
+        assert!(!m.subject_gone());
+    }
+
+    // --- what a read that did not answer is never shown as -----------------------
+
+    #[test]
+    fn a_failed_first_wired_read_is_not_shown_as_no_network_adapter() {
+        let (mut m, _backend) = module();
+        let no_wifi = || LoadError::from(NetworkError::NoWifiDevice);
+        let _ = m.update(loaded_message(Loaded {
+            access_points: Err(no_wifi()),
+            wired: Err(timed_out()),
+            ..loaded(status(RadioState::On, None), vec![], vec![])
+        }));
+        assert!(m.network_rows(FontScale::default(), false, Instant::now()).is_empty(), "nothing is claimed");
+        assert_eq!(m.reading(), crate::states::Reading::Silent, "Home says nothing either");
+        // Heard from, and empty: that is no adapter.
+        let _ = m.update(loaded_message(Loaded { access_points: Err(no_wifi()), ..loaded_with_wired(vec![]) }));
+        assert!(says(network_page(&m, false), NO_ADAPTER));
+    }
+
+    #[test]
+    fn with_two_saved_networks_of_one_name_forget_this_network_is_not_drawn() {
+        let m = fixture(NetworkFixture::TwoProfiles);
+        let page = || m.details_page(FontScale::default(), false);
+        assert!(!says(page(), "Forget this network"), "which profile is in use cannot be told");
+        assert!(says(page(), "IP address"), "the rest of the page is there");
+        assert_eq!(m.saved_rows(FontScale::default(), false).len(), 3, "Saved networks offers a Forget for each");
+        let single = fixture(NetworkFixture::Details);
+        assert!(says(single.details_page(FontScale::default(), false), "Forget this network"));
+    }
+
+    #[test]
+    fn two_saved_profiles_of_one_name_do_not_both_say_connected() {
+        let m = fixture(NetworkFixture::TwoProfiles);
+        assert!(!says(m.saved_page(FontScale::default(), false), "Connected"));
+        let m = fixture(NetworkFixture::Saved);
+        assert!(says(m.saved_page(FontScale::default(), false), "Connected"), "exactly one: it says so");
+    }
+
+    #[test]
+    fn a_later_poll_that_answers_brings_the_rows_back_after_not_running() {
+        let mut m = fixture(NetworkFixture::NotRunning);
+        assert!(says(network_page(&m, false), NOT_RUNNING));
+        assert_eq!(m.subscription().units(), 1, "the poll keeps running, since there is no Refresh to press");
+        let generation = m.generation;
+        let _ = m.update(Message::Polled(
+            generation,
+            Box::new(loaded(status(RadioState::On, None), vec![ap("cafe", Security::Open, 60)], vec![])),
+        ));
+        assert!(!says(network_page(&m, false), NOT_RUNNING));
+        assert!(says(network_page(&m, false), "cafe"));
+        assert!(says(network_page(&m, false), "Wi-Fi"));
+    }
+
+    #[test]
+    fn a_failed_read_after_a_hard_block_says_neither_off_nor_turned_off_by_a_switch() {
+        let mut m = fixture(NetworkFixture::HardOff);
+        assert!(says(network_page(&m, false), "Turned off by a switch or key on this computer"));
+        m.render_fixture_state(NetworkFixture::NotAnswering);
+        assert!(m.status_silent);
+        assert!(!says(network_page(&m, false), "Turned off by a switch or key on this computer"));
+        assert!(!says(network_page(&m, false), "Off"));
+        assert!(says(network_page(&m, false), "Wi-Fi"), "the row stays");
+    }
+
+    // --- the real backend's wrapper ------------------------------------------------
+
+    /// The lazy wrapper is what the app runs on, and a trait method it does
+    /// not forward falls through to the trait's default — a refusal — which
+    /// for a real machine is the only answer it would ever give. Every
+    /// method this page uses must reach what is behind it.
+    #[tokio::test]
+    async fn the_lazy_networkmanager_backend_forwards_every_method_the_page_uses() {
+        let behind = Arc::new(MockBackend::new());
+        *behind.status.lock().unwrap() = Some(status(RadioState::Off, Some("home")));
+        *behind.points.lock().unwrap() = vec![ap("home", Security::Open, 50)];
+        *behind.saved.lock().unwrap() = vec![saved("home", "conn-1", true)];
+        *behind.wired.lock().unwrap() = vec![port("enp3s0", WiredState::Disconnected)];
+        *behind.details.lock().unwrap() = Some(full_details());
+        let lazy = LazyNetworkManagerBackend::connected_to(behind.clone());
+
+        assert_eq!(lazy.status().await.unwrap(), status(RadioState::Off, Some("home")));
+        assert_eq!(lazy.access_points().await.unwrap().len(), 1);
+        assert_eq!(lazy.saved_networks().await.unwrap().len(), 1);
+        assert_eq!(lazy.wired().await.unwrap().len(), 1);
+        assert!(lazy.wifi_details().await.unwrap().is_some(), "the default would have refused");
+        lazy.request_scan().await.unwrap();
+        assert_eq!(*behind.scans.lock().unwrap(), 1);
+        lazy.wired_connect("enp3s0").await.unwrap();
+        assert_eq!(behind.wired.lock().unwrap()[0].state, WiredState::Connected);
+        lazy.wired_disconnect("enp3s0").await.unwrap();
+        assert_eq!(behind.wired.lock().unwrap()[0].state, WiredState::Disconnected);
+        lazy.connect(&ap("home", Security::Open, 50), None).await.unwrap();
+        lazy.connect_saved("conn-1").await.unwrap();
+        assert_eq!(behind.connect_calls.lock().unwrap().len(), 2);
+        lazy.disconnect().await.unwrap();
+        assert_eq!(behind.status.lock().unwrap().as_ref().unwrap().connected_to, None);
+        lazy.forget("conn-1").await.unwrap();
+        assert_eq!(*behind.forgotten.lock().unwrap(), ["conn-1"]);
+        lazy.set_radio(true).await.unwrap();
+        assert_eq!(behind.status.lock().unwrap().as_ref().unwrap().radio, RadioState::On);
+    }
+
+    // --- tasks run against the mock ---------------------------------------------------
+
     #[test]
     fn disconnecting_from_wifi_asks_the_backend_and_a_refresh_follows() {
-        use crate::modules::testing::outputs;
         let (mut m, backend) = module();
         *backend.status.lock().unwrap() = Some(status(RadioState::On, Some("home")));
         let sent = outputs(m.update(Message::WifiDisconnect));
@@ -1608,13 +2655,13 @@ mod tests {
         let after = outputs(m.update(answer));
         assert!(!m.wifi_busy, "the button is free again");
         assert_eq!(after.len(), 1, "one refresh follows");
-        let Message::Loaded(loaded) = &after[0] else { panic!("the refresh is a load") };
+        let Message::Polled(asked, loaded) = &after[0] else { panic!("the refresh is a poll") };
+        assert_eq!(*asked, m.generation, "asked under the generation that includes the disconnect");
         assert_eq!(loaded.status.as_ref().unwrap().connected_to, None, "and it reads the disconnected state");
     }
 
     #[test]
     fn connecting_a_wired_port_asks_for_that_port_and_a_refresh_follows() {
-        use crate::modules::testing::outputs;
         let (mut m, backend) = module();
         *backend.wired.lock().unwrap() =
             vec![port("enp3s0", WiredState::Disconnected), port("enp4s0", WiredState::Disconnected)];
@@ -1628,331 +2675,8 @@ mod tests {
         let [answer] = <[Message; 1]>::try_from(sent).expect("one message");
         let after = outputs(m.update(answer));
         assert!(m.wired_busy.is_none());
-        let Some(Message::Loaded(loaded)) = after.first() else { panic!("a refresh follows") };
+        let Some(Message::Polled(_, loaded)) = after.first() else { panic!("a refresh follows") };
         let ports = loaded.wired.as_ref().expect("the ports read");
         assert_eq!(ports[1].state, WiredState::Connected, "and it reads what was done");
-    }
-
-    #[test]
-    fn a_failed_wifi_disconnect_says_why_and_frees_the_button() {
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::WifiDisconnect);
-        let _ = m.update(Message::WifiDisconnected(Err(LoadError::from(NetworkError::Refused(
-            "The adapter is busy.".to_string(),
-        )))));
-        assert!(!m.wifi_busy);
-        assert_eq!(m.error.as_deref(), Some("The adapter is busy."));
-    }
-
-    #[test]
-    fn a_failed_wired_change_says_why_and_frees_the_buttons() {
-        let (mut m, _backend) = module();
-        let _ = m.update(Message::WiredConnect("enp3s0".to_string()));
-        let _ = m.update(Message::WiredChanged(Err(LoadError::from(NetworkError::Refused(
-            "The cable is unplugged.".to_string(),
-        )))));
-        assert!(m.wired_busy.is_none());
-        assert_eq!(m.error.as_deref(), Some("The cable is unplugged."));
-    }
-
-    /// The tray toggle does not depend on NetworkManager, and is wanted
-    /// most when NetworkManager is down — that is when the icon is
-    /// sitting in the bar showing an error. The unavailable branch
-    /// returns early, so it is easy to lose; this is what notices.
-    #[test]
-    fn the_tray_toggle_is_still_reachable_when_networkmanager_is_down() {
-        let _guard = crate::modules::CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(Loaded {
-            status: Err(LoadError::from(NetworkError::Unavailable)),
-            access_points: Err(LoadError::from(NetworkError::Unavailable)),
-            saved: Err(LoadError::from(NetworkError::Unavailable)),
-            wired: Err(LoadError::from(NetworkError::Unavailable)),
-            details: Err(LoadError::from(NetworkError::Unavailable)),
-        }));
-        assert!(m.unavailable.is_some(), "precondition: the screen is on its dead-end path");
-        // `view` is what renders the row; it must not panic and must be
-        // built from the unavailable branch rather than the normal one.
-        let _ = m.view(FontScale::default());
-        assert!(
-            m.tray_prefs.is_ok(),
-            "the toggle's own state is readable regardless of the daemon"
-        );
-    }
-
-    /// The distinction `hyprforge-network` exists to keep, one layer up:
-    /// a daemon that isn't running must not render as an empty network
-    /// list on this screen either.
-    #[test]
-    fn an_unavailable_networkmanager_shows_its_message_rather_than_an_empty_list() {
-        let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(Loaded {
-            status: Err(LoadError::from(NetworkError::Unavailable)),
-            access_points: Err(LoadError::from(NetworkError::Unavailable)),
-            saved: Err(LoadError::from(NetworkError::Unavailable)),
-            wired: Err(LoadError::from(NetworkError::Unavailable)),
-            details: Err(LoadError::from(NetworkError::Unavailable)),
-        }));
-        assert!(m.unavailable.as_ref().is_some_and(|msg| msg.contains("isn't running")));
-        assert!(m.access_points.is_empty(), "no networks to show while the daemon is gone");
-        let _ = m.view(FontScale::default());
-    }
-
-    /// The property `radio_row` is built around: a rocker switch or an Fn
-    /// key is what has to move, and no control here can do that.
-    #[test]
-    fn a_hardware_off_radio_does_not_offer_a_working_toggle() {
-        assert!(!radio_offers_toggle(Some(RadioState::HardwareOff)));
-        assert!(radio_offers_toggle(Some(RadioState::On)));
-        assert!(radio_offers_toggle(Some(RadioState::Off)));
-
-        let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(loaded(
-            status(RadioState::HardwareOff, None),
-            Vec::new(),
-            Vec::new(),
-        )));
-        // Toggling it must be a no-op even if some stray message reaches
-        // update — the view not rendering a control is not the only
-        // guard.
-        let task = m.update(Message::RadioToggled(true));
-        assert_eq!(task.units(), 0, "a hardware-off radio must dispatch nothing");
-        let _ = m.view(FontScale::default());
-    }
-
-    /// Enterprise networks are listed — a missing network is a bug report
-    /// — but this screen can't join them, and has to say why rather than
-    /// pretend the row is like any other.
-    #[test]
-    fn an_enterprise_network_is_listed_but_cannot_be_joined_and_says_why() {
-        let (mut m, _backend) = module();
-        let corp = ap("corp-wifi", Security::Enterprise, 80);
-        assert!(corp.security.unsupported_reason().is_some());
-        let _ = m.update(loaded_message(loaded(
-            status(RadioState::On, None),
-            vec![corp],
-            Vec::new(),
-        )));
-        assert_eq!(m.access_points.len(), 1, "still listed");
-
-        let _ = m.update(Message::RowClicked(0));
-        assert!(m.joining.is_none(), "clicking it must not open a passphrase dialog it can't use");
-        let _ = m.view(FontScale::default());
-    }
-
-    /// Open and OWE networks need nothing typed, so clicking one must
-    /// connect immediately rather than opening an empty passphrase box.
-    #[test]
-    fn an_open_network_connects_without_asking_for_a_passphrase() {
-        let (mut m, _backend) = module();
-        let cafe = ap("cafe", Security::Open, 60);
-        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![cafe], Vec::new())));
-
-        let _ = m.update(Message::RowClicked(0));
-        assert!(m.joining.is_none(), "an open network is never routed through the join dialog");
-    }
-
-    /// NetworkManager reports a too-short or too-long WPA passphrase the
-    /// same way it reports a wrong one, several seconds later — so this
-    /// has to be caught before the call is even made, or the two failures
-    /// look identical to whoever's watching the screen.
-    /// The passphrase is typed, so it falls under the same rule as the
-    /// lock screen's: never a log, never a panic message, never a debug
-    /// dump. `Message` derives `Debug` and this variant is built on every
-    /// keystroke, so a `String` here put the password one `{:?}` away
-    /// from the journal — and in an agent session, from the transcript.
-    ///
-    /// Pinned rather than reviewed, because the failure is silent: a
-    /// `String` compiles, every other test passes, and nothing looks
-    /// wrong until someone adds a `tracing::debug!(?message)`.
-    #[test]
-    fn a_typed_passphrase_never_reaches_a_debug_rendering_of_its_message() {
-        let secret = "correct-horse-battery";
-        let message = Message::PassphraseChanged(Psk::new(secret));
-        let rendered = format!("{message:?}");
-        assert!(
-            !rendered.contains(secret),
-            "the passphrase reached a Debug rendering of Message: {rendered}"
-        );
-        assert!(rendered.contains("chars"), "expected a redacted count, got {rendered}");
-    }
-
-    #[test]
-    fn a_secured_network_asks_for_a_passphrase_and_refuses_an_implausible_one_before_the_backend_is_called() {
-        let (mut m, backend) = module();
-        let home = ap("home", Security::Wpa2Personal, 70);
-        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![home], Vec::new())));
-
-        let _ = m.update(Message::RowClicked(0));
-        assert!(m.joining.is_some(), "a secured network opens the passphrase dialog");
-
-        let _ = m.update(Message::PassphraseChanged(Psk::new("short".to_string())));
-        let _ = m.update(Message::JoinConfirm);
-
-        assert!(
-            m.joining.as_ref().unwrap().error.is_some(),
-            "an implausible password is refused on the spot"
-        );
-        assert!(
-            backend.connect_calls.lock().unwrap().is_empty(),
-            "the backend must never see a password the screen already knows is wrong"
-        );
-    }
-
-    /// A rejected password is a fact about the password, not about the
-    /// connection — the screen must keep saying "not connected" and keep
-    /// the dialog open so the user can try again, not flip to Connected
-    /// and then silently be wrong.
-    #[test]
-    fn a_wrong_passphrase_reports_a_bad_password_and_does_not_leave_the_screen_claiming_to_be_connected() {
-        let (mut m, _backend) = module();
-        let home = ap("home", Security::Wpa2Personal, 70);
-        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![home], Vec::new())));
-        let _ = m.update(Message::RowClicked(0));
-        let _ = m.update(Message::PassphraseChanged(Psk::new("a-plausible-passphrase".to_string())));
-
-        let bad_password: NetworkError = NetworkError::BadPassphrase;
-        let _ = m.update(Message::Connected(Err(LoadError::from(bad_password))));
-
-        let join = m.joining.as_ref().expect("the dialog stays open so the user can retry");
-        assert!(join.error.as_ref().is_some_and(|e| e.contains("password")));
-        assert!(!join.connecting, "no attempt is in flight after a failure");
-        assert_eq!(
-            m.status.as_ref().and_then(|s| s.connected_to.as_ref()),
-            None,
-            "a rejected password must never leave the screen looking connected"
-        );
-    }
-
-    /// A successful join closes the dialog and clears any banner from a
-    /// previous attempt — the whole reason the dialog exists is to get out
-    /// of the way once it has worked.
-    #[test]
-    fn a_successful_join_closes_the_dialog() {
-        let (mut m, _backend) = module();
-        let home = ap("home", Security::Wpa2Personal, 70);
-        let _ = m.update(loaded_message(loaded(status(RadioState::On, None), vec![home], Vec::new())));
-        let _ = m.update(Message::RowClicked(0));
-        m.error = Some("stale error from a previous attempt".to_string());
-
-        let _ = m.update(Message::Connected(Ok(())));
-        assert!(m.joining.is_none());
-        assert!(m.error.is_none());
-    }
-
-    /// Forgetting has to be reflected immediately — waiting for the next
-    /// poll to notice would leave a network the user just told the app to
-    /// forget sitting in the list for up to ten seconds.
-    #[test]
-    fn forgetting_a_saved_network_removes_it_from_the_list() {
-        let (mut m, _backend) = module();
-        let saved = SavedNetwork { ssid: Ssid::new("home"), id: "conn-1".to_string(), autoconnect: true };
-        let _ = m.update(loaded_message(loaded(
-            status(RadioState::On, None),
-            Vec::new(),
-            vec![saved],
-        )));
-        assert_eq!(m.saved.len(), 1);
-
-        let _ = m.update(Message::Forgotten("conn-1".to_string(), Ok(())));
-        assert!(m.saved.is_empty());
-    }
-
-    /// A failed forget must not silently vanish the network either — the
-    /// user needs to know it's still there and why.
-    #[test]
-    fn a_failed_forget_leaves_the_saved_network_in_place_and_reports_why() {
-        let (mut m, _backend) = module();
-        let saved = SavedNetwork { ssid: Ssid::new("home"), id: "conn-1".to_string(), autoconnect: true };
-        let _ = m.update(loaded_message(loaded(
-            status(RadioState::On, None),
-            Vec::new(),
-            vec![saved],
-        )));
-
-        let _ = m.update(Message::Forgotten(
-            "conn-1".to_string(),
-            Err(LoadError::from(NetworkError::Refused("busy".to_string()))),
-        ));
-        assert_eq!(m.saved.len(), 1, "still there");
-        assert!(m.error.is_some());
-    }
-
-    /// Every state the screen can be in has to build without panicking:
-    /// loading, unavailable, a hardware-off radio, a populated list with
-    /// every security kind, and the join dialog on top of it.
-    #[test]
-    fn the_screen_builds_in_every_state() {
-        let (mut m, _backend) = module();
-        let scale = FontScale::default();
-        let _ = m.view(scale); // loading
-
-        let _ = m.update(loaded_message(Loaded {
-            status: Err(LoadError::from(NetworkError::Unavailable)),
-            access_points: Err(LoadError::from(NetworkError::Unavailable)),
-            saved: Err(LoadError::from(NetworkError::Unavailable)),
-            wired: Err(LoadError::from(NetworkError::Unavailable)),
-            details: Err(LoadError::from(NetworkError::Unavailable)),
-        }));
-        let _ = m.view(scale); // unavailable
-
-        let (mut m, _backend) = module();
-        let _ = m.update(loaded_message(loaded(
-            status(RadioState::HardwareOff, None),
-            Vec::new(),
-            Vec::new(),
-        )));
-        let _ = m.view(scale); // hardware-off radio
-
-        let (mut m, _backend) = module();
-        let points = vec![
-            ap("open-cafe", Security::Open, 40),
-            ap("home", Security::Wpa2Personal, 70),
-            ap("corp-wifi", Security::Enterprise, 55),
-            ap("guest", Security::Owe, 65),
-            // Secured and *not* saved, which is the only case that still
-            // opens the passphrase dialog — a saved one rejoins with the
-            // secret NetworkManager already has.
-            ap("neighbour", Security::Wpa2Personal, 30),
-        ];
-        let saved = vec![SavedNetwork {
-            ssid: Ssid::new("home"),
-            id: "conn-1".to_string(),
-            autoconnect: true,
-        }];
-        let _ = m.update(loaded_message(Loaded {
-            status: Ok(status(RadioState::On, Some("home"))),
-            access_points: Ok(points),
-            saved: Ok(saved),
-            wired: Ok(vec![]),
-            details: Ok(None),
-        }));
-        let _ = m.view(scale); // populated, one connected, one saved
-
-        m.details = Some(full_details());
-        let _ = m.view(scale); // connected card with its facts
-
-        m.wifi_busy = true;
-        let _ = m.view(scale); // Disconnect in flight on the connected card
-        m.wifi_busy = false;
-
-        m.error = Some("a scan failed".to_string());
-        let _ = m.view(scale); // error banner over a populated list
-
-        // `for_display` reorders by strength, so find the row rather than
-        // assuming an index — and it must be the *unsaved* secured one,
-        // since a saved network no longer prompts.
-        let unsaved_index = m
-            .access_points
-            .iter()
-            .position(|ap| ap.ssid == Ssid::new("neighbour"))
-            .unwrap();
-        let _ = m.update(Message::RowClicked(unsaved_index));
-        assert!(m.joining.is_some());
-        let _ = m.view(scale); // join dialog open
-
-        let _ = m.update(Message::PassphraseChanged(Psk::new("short".to_string())));
-        let _ = m.update(Message::JoinConfirm);
-        let _ = m.view(scale); // join dialog with its own error
     }
 }

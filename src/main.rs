@@ -80,6 +80,7 @@ const SCREEN_NAMES: &[&str] = &[
     "keyboard-mouse",
     "default-apps",
     "network",
+    "saved-networks",
     "bluetooth",
     "windows",
     "keybinds",
@@ -704,7 +705,6 @@ enum Screen {
     Monitors,
     Input,
     DefaultApps,
-    Network,
     Bluetooth,
     WindowsWorkspaces,
     Shortcuts,
@@ -729,11 +729,10 @@ impl Screen {
     /// Every screen, for tests that walk them. Kept honest by an
     /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
     #[cfg(test)]
-    const ALL: [Screen; 22] = [
+    const ALL: [Screen; 21] = [
         Screen::Monitors,
         Screen::Input,
         Screen::DefaultApps,
-        Screen::Network,
         Screen::Bluetooth,
         Screen::WindowsWorkspaces,
         Screen::Shortcuts,
@@ -760,7 +759,6 @@ impl Screen {
             Screen::Monitors => Host::Displays,
             Screen::Input => Host::Input,
             Screen::DefaultApps => Host::DefaultApps,
-            Screen::Network => Host::Network,
             Screen::Bluetooth => Host::Bluetooth,
             Screen::Shortcuts => Host::Shortcuts,
             Screen::WindowRules => Host::WindowRules,
@@ -851,6 +849,11 @@ enum Body {
 enum Composed {
     SleepAndHibernate,
     BatteryAndPower,
+    /// The Wi-Fi switch, the network in use and what is in range.
+    Network,
+    /// The network in use: its addresses, Disconnect, Forget.
+    NetworkDetails,
+    SavedNetworks,
 }
 
 impl Body {
@@ -867,6 +870,7 @@ impl Body {
         match self {
             Body::Old(screen) => screen.host(),
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => Host::Power,
+            Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => Host::Network,
         }
     }
 }
@@ -875,7 +879,9 @@ impl Body {
 /// nothing from before the regroup is lost, and nothing is drawn twice.
 fn body(page: Page) -> Body {
     match page {
-        Page::Network => Body::Old(Screen::Network),
+        Page::Network => Body::Composed(Composed::Network),
+        Page::NetworkDetails => Body::Composed(Composed::NetworkDetails),
+        Page::SavedNetworks => Body::Composed(Composed::SavedNetworks),
         Page::Bluetooth => Body::Old(Screen::Bluetooth),
         Page::Sharing => Body::Old(Screen::Sharing),
         Page::Displays => Body::Old(Screen::Monitors),
@@ -1303,7 +1309,16 @@ impl App {
                 Task::batch([task, self.sync_revert_popup()])
             }
             Message::Input(msg) => self.input.update(msg).map(Message::Input),
-            Message::Network(msg) => self.network.update(msg).map(Message::Network),
+            Message::Network(msg) => {
+                let opens = modules::network::opens(&msg);
+                let task = self.network.update(msg).map(Message::Network);
+                let opened = match opens {
+                    Some(page) => self.update(Message::Go(Place::Page(page))),
+                    None => Task::none(),
+                };
+                let left = self.leave_vanished_subject();
+                Task::batch([task, opened, left])
+            }
             Message::Bluetooth(msg) => self.bluetooth.update(msg).map(Message::Bluetooth),
             Message::Power(msg) => self.power.update(msg).map(Message::Power),
             Message::Tray(msg) => self.tray.update(msg).map(Message::Tray),
@@ -1614,13 +1629,38 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// A page about one thing goes back to the page it was opened from when
+    /// the thing is gone — the network in use stopped being in use, or the
+    /// last saved network was forgotten. Only on an *answer*: a read that
+    /// failed leaves the page where it is.
+    fn leave_vanished_subject(&mut self) -> Task<Message> {
+        let gone = match self.place {
+            Place::Page(Page::NetworkDetails) => self.network.subject_gone(),
+            Place::Page(Page::SavedNetworks) => self.network.saved_gone(),
+            _ => false,
+        };
+        if !gone {
+            return Task::none();
+        }
+        self.place = Place::Page(Page::Network);
+        // Back on Network: it is the page on screen again, and says so.
+        self.sync_viewing()
+    }
+
     /// Tells each module that does something only while its page is open
     /// whether that page is the one on screen: for Power, its health and day
     /// of history are read only while Battery and power is, and at once when
     /// it opens. Called wherever the place changes.
     fn sync_viewing(&mut self) -> Task<Message> {
         let power = self.place == Place::Page(Page::BatteryAndPower);
-        self.power.update(modules::power::Message::Viewing(power)).map(Message::Power)
+        // Network is the page itself, not what it opens: leaving for its
+        // network's page or Saved networks drops what was typed toward a
+        // password.
+        let network = self.place == Place::Page(Page::Network);
+        Task::batch([
+            self.power.update(modules::power::Message::Viewing(power)).map(Message::Power),
+            self.network.update(modules::network::Message::Viewing(network)).map(Message::Network),
+        ])
     }
 
     /// Points Appearance, Desktop and Session at the tab the current page is.
@@ -1675,6 +1715,13 @@ impl App {
                 .into_iter()
                 .map(|e| e.map(Message::Power))
                 .map(tag(Page::BatteryAndPower)),
+        );
+        all.extend(
+            self.network
+                .search_entries()
+                .into_iter()
+                .map(|e| e.map(Message::Network))
+                .map(tag(Page::Network)),
         );
         all.extend(
             self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Page::Advanced)),
@@ -1815,6 +1862,10 @@ impl App {
         match place {
             Place::Page(Page::BatteryAndPower) if matches!(self.power.battery_reading(), Reading::Ready(None)) => {
                 "Power mode".to_string()
+            }
+            // A page about one network is called by it.
+            Place::Page(Page::NetworkDetails) => {
+                self.network.connected_name().unwrap_or_else(|| Page::NetworkDetails.title().to_string())
             }
             place => place.title().to_string(),
         }
@@ -1974,6 +2025,10 @@ impl App {
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => {
                 return self.power.pending().is_some();
             }
+            // Joining and every verb act at once: nothing here waits.
+            Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => {
+                return self.network.pending().is_some();
+            }
         };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
@@ -2008,6 +2063,8 @@ impl App {
             // "unreadable". Each composed page decides for itself, so one
             // that does read a file cannot be missed by falling through.
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => return false,
+            // NetworkManager is asked, not read from a file.
+            Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => return false,
         };
         if let Some(tab) = screen.desktop_tab() {
             return self.desktop.unreadable_in(tab);
@@ -2128,6 +2185,19 @@ impl App {
             // pieces: no padding of its own to take back.
             Body::Composed(Composed::BatteryAndPower) => {
                 return self.power.battery_page(scale, std::time::Instant::now()).map(Message::Power);
+            }
+            // The module draws the rows, the gap and the link under them.
+            Body::Composed(Composed::Network) => {
+                return self
+                    .network
+                    .network_page(scale, self.prefs.show_config_names, std::time::Instant::now())
+                    .map(Message::Network);
+            }
+            Body::Composed(Composed::NetworkDetails) => {
+                return self.network.details_page(scale, self.prefs.show_config_names).map(Message::Network);
+            }
+            Body::Composed(Composed::SavedNetworks) => {
+                return self.network.saved_page(scale, self.prefs.show_config_names).map(Message::Network);
             }
             Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
         };
@@ -2577,7 +2647,8 @@ mod cli_tests {
     /// be screenshotted — and that is how every page here gets checked.
     #[test]
     fn every_page_has_a_name_the_usage_message_lists() {
-        for page in Page::ALL {
+        // Except a page about one thing, which has nothing to be named by.
+        for page in Page::ALL.iter().filter(|p| !p.has_subject()) {
             assert!(
                 SCREEN_NAMES.iter().any(|n| place_from_cli(n) == Some(Place::Page(*page))),
                 "{page:?} has no --screen name in the usage message"
@@ -2601,7 +2672,7 @@ mod cli_tests {
             // Compile-time: a new `Screen` variant has to be added to
             // `ALL` and to this match before the suite builds.
             match screen {
-                Screen::Monitors | Screen::Input | Screen::DefaultApps | Screen::Network
+                Screen::Monitors | Screen::Input | Screen::DefaultApps
                 | Screen::Bluetooth | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
                 | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
                 | Screen::Gestures | Screen::Permissions | Screen::System | Screen::Appearance
@@ -2611,7 +2682,7 @@ mod cli_tests {
             let times = drawn.iter().filter(|d| **d == screen).count();
             assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
         }
-        assert_eq!(Screen::ALL.len(), 22);
+        assert_eq!(Screen::ALL.len(), 21);
     }
 
     /// Every old screen can be reached from the sidebar in two clicks: a
@@ -3746,15 +3817,15 @@ mod search_tests {
     }
 
     /// Whether pressing along the title row reaches the page's own
-    /// controls: Network's header buttons send `Message::Network`, and
-    /// results never do.
+    /// controls: Keyboard shortcuts' header buttons send
+    /// `Message::Shortcuts`, and results never do.
     fn page_is_drawn(app: &App) -> bool {
         let mut window = window_of(app);
         let mut reached = false;
         for y in (40..120).step_by(6) {
             for x in (700..1090).step_by(10) {
                 let (_, sent) = drive(&mut window, &left_press(), iced::Point::new(x as f32, y as f32));
-                reached |= sent.iter().any(|m| matches!(m, Message::Network(_)));
+                reached |= sent.iter().any(|m| matches!(m, Message::Shortcuts(_)));
             }
         }
         reached
@@ -3775,7 +3846,7 @@ mod search_tests {
         crate::modules::with_temp_env(|_dir| {
             let (mut app, _) = App::new();
             app.main_window = Some(window::Id::unique());
-            let _ = app.update(Message::Go(Place::Page(Page::Network)));
+            let _ = app.update(Message::Go(Place::Page(Page::KeyboardShortcuts)));
             assert!(page_is_drawn(&app), "the page is drawn before anyone searches");
 
             let _ = app.update(Message::SearchChanged("lid".into()));
@@ -3803,7 +3874,7 @@ mod search_tests {
             drop(window);
             let _ = app.update(message);
             assert!(!app.searching());
-            assert_eq!(app.place, Place::Page(Page::Network), "the place that was on screen is back");
+            assert_eq!(app.place, Place::Page(Page::KeyboardShortcuts), "the place that was on screen is back");
             assert!(page_is_drawn(&app), "and so is its page");
         });
     }
@@ -4031,6 +4102,143 @@ mod home_tests {
 }
 
 #[cfg(test)]
+mod network_page_tests {
+    use super::*;
+    use crate::modules::network::{Message as NetworkMessage, NetworkFixture};
+
+    fn app_in<T>(f: impl FnOnce(&mut App) -> T) -> T {
+        crate::modules::with_temp_env(|_dir| {
+            let (mut app, _) = App::new();
+            f(&mut app)
+        })
+    }
+
+    /// Something harmless to say to the Network module, for the shell to
+    /// look at the answer after.
+    fn nudge() -> Message {
+        Message::Network(NetworkMessage::OutlineEnded(std::time::Instant::now()))
+    }
+
+    #[test]
+    fn the_connected_networks_page_is_titled_with_its_name_and_its_crumbs_end_at_network() {
+        app_in(|app| {
+            let place = Place::Page(Page::NetworkDetails);
+            assert_eq!(app.place_title_of(place), "Network details", "before anything is known");
+            app.network.render_fixture_state(NetworkFixture::Details);
+            assert_eq!(app.place_title_of(place), "Home-5G");
+            assert_eq!(place.crumbs(), vec![Place::Group(Group::Connections), Place::Page(Page::Network)]);
+            assert_eq!(app.place_title_of(Place::Page(Page::SavedNetworks)), "Saved networks");
+            // Pressing the network in use opens its page, and the page above
+            // it is Network.
+            app.place = Place::Page(Page::Network);
+            let _ = app.update(Message::Network(NetworkMessage::OpenDetails));
+            assert_eq!(app.place, place);
+            assert_eq!(place.up(), Some(Place::Page(Page::Network)));
+            let _ = app.update(Message::Network(NetworkMessage::OpenSaved));
+            assert_eq!(app.place, Place::Page(Page::SavedNetworks));
+        });
+    }
+
+    #[test]
+    fn the_networks_own_page_is_never_a_search_result_a_foot_link_or_a_screen_name() {
+        app_in(|app| {
+            app.network.render_fixture_state(NetworkFixture::Details);
+            for query in ["network details", "details", "Home-5G", "network"] {
+                app.search_query = query.into();
+                assert!(
+                    !app.results().pages.contains(&Page::NetworkDetails),
+                    "{query:?} finds the page about one network"
+                );
+            }
+            app.search_query = "saved networks".into();
+            assert!(app.results().pages.contains(&Page::SavedNetworks), "the list of them is found");
+            let foot: Vec<Page> = app.foot_links(Page::Network).into_iter().map(|(page, _)| page).collect();
+            assert_eq!(foot, [Page::SavedNetworks]);
+            assert!(place_from_cli("network-details").is_none());
+            assert!(place_from_cli("Network details").is_none());
+        });
+    }
+
+    #[test]
+    fn a_network_that_disconnects_elsewhere_takes_its_page_back_to_network() {
+        app_in(|app| {
+            app.network.render_fixture_state(NetworkFixture::Details);
+            app.place = Place::Page(Page::NetworkDetails);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::NetworkDetails), "still connected: it stays");
+            app.network.render_fixture_state(NetworkFixture::Disconnected);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::Network), "an answer said it is not connected");
+        });
+    }
+
+    #[test]
+    fn a_failed_read_never_sends_the_networks_page_back() {
+        app_in(|app| {
+            app.network.render_fixture_state(NetworkFixture::Details);
+            app.place = Place::Page(Page::NetworkDetails);
+            app.network.render_fixture_state(NetworkFixture::NotAnswering);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::NetworkDetails));
+            app.network.render_fixture_state(NetworkFixture::NotRunning);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::NetworkDetails), "nor is the service going away");
+        });
+    }
+
+    #[test]
+    fn saved_networks_goes_back_to_network_when_the_last_one_is_forgotten() {
+        app_in(|app| {
+            app.network.render_fixture_state(NetworkFixture::Saved);
+            app.place = Place::Page(Page::SavedNetworks);
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::SavedNetworks));
+            app.network.render_fixture_state(NetworkFixture::Off);
+            for id in ["/org/freedesktop/NetworkManager/Settings/1", "/org/freedesktop/NetworkManager/Settings/2"] {
+                let _ = app.network.update(NetworkMessage::ForgetPressed(id.to_string()));
+                let _ = app.network.update(NetworkMessage::Forgotten(id.to_string(), Ok(())));
+            }
+            let _ = app.update(nudge());
+            assert_eq!(app.place, Place::Page(Page::Network));
+        });
+    }
+
+    #[test]
+    fn the_wifi_switch_is_found_by_search_and_outlined_when_opened() {
+        app_in(|app| {
+            app.network.render_fixture_state(NetworkFixture::Connected);
+            app.search_query = "wi-fi".into();
+            let results = app.results();
+            let (page, entry) = results
+                .settings
+                .iter()
+                .find(|(_, e)| e.label == "Wi-Fi")
+                .cloned()
+                .expect("the switch is a result");
+            assert_eq!(page, Page::Network);
+            assert_eq!(entry.shown.as_deref(), Some("On"));
+            assert!(!app.network.is_wifi_outlined());
+            let _ = app.update(Message::Reveal(page, entry.reveal));
+            assert_eq!(app.place, Place::Page(Page::Network));
+            assert!(app.network.is_wifi_outlined(), "the row is outlined once the page is open");
+        });
+    }
+
+    #[test]
+    fn network_never_raises_the_apply_bar_or_a_waiting_dot() {
+        app_in(|app| {
+            app.network.render_fixture_state(NetworkFixture::Connected);
+            for page in [Page::Network, Page::NetworkDetails, Page::SavedNetworks] {
+                assert!(!app.has_pending(page), "{page:?}");
+                assert!(!app.page_unreadable(page), "{page:?}");
+                app.place = Place::Page(page);
+                assert!(app.pending().is_none(), "{page:?}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 mod revert_tests {
     use super::*;
 
@@ -4073,6 +4281,7 @@ mod render {
     //! empty here ("Not available on this desktop") and never in the app.
 
     use super::*;
+    use crate::modules::network::NetworkFixture;
     use iced::{Color, Rectangle};
     use iced_runtime::core::renderer::Style;
     use iced_runtime::user_interface::{Cache, UserInterface};
@@ -4232,12 +4441,57 @@ mod render {
                     if place == Place::Page(Page::Wallpaper) {
                         app.desktop.render_fixture_wallpaper();
                     }
+                    // The network's own page needs its addresses read, and
+                    // Saved networks every network saved: Home-5G, Cafe
+                    // Slytherin and voldemort-guest, as the pictures have it.
+                    match place {
+                        Place::Page(Page::NetworkDetails) => app.network.render_fixture_state(NetworkFixture::Details),
+                        Place::Page(Page::SavedNetworks) => app.network.render_fixture_state(NetworkFixture::Saved),
+                        Place::Page(Page::Network) => app.network.render_fixture(),
+                        _ => {}
+                    }
                     let name = format!("{}{}", slug(place), if collapsed { "-collapsed" } else { "" });
                     draw(&app, &shots, &name, 1280.0, 800.0, 1.6);
                     draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
                 }
             }
             app.prefs.sidebar_collapsed = false;
+            // The Network page in the other states its pictures cover: the
+            // radio off, a switch on the computer turning it off, NetworkManager
+            // not running, and a desktop on a cable.
+            app.place = Place::Page(Page::Network);
+            for (name, state) in [
+                ("off", NetworkFixture::Off),
+                ("hard-off", NetworkFixture::HardOff),
+                ("not-running", NetworkFixture::NotRunning),
+                ("wired-only", NetworkFixture::WiredOnly),
+            ] {
+                app.network.render_fixture_state(state);
+                draw(&app, &shots, &format!("page-network-{name}"), 1280.0, 800.0, 1.6);
+                draw(&app, &shots, &format!("page-network-{name}-mock"), 1100.0, 760.0, 1.0);
+            }
+            // The two sub-pages where the answer is not all there: Saved
+            // networks while NetworkManager is not running, the network's
+            // page after a status read that did not answer (its addresses
+            // and Forget stay), and a name saved twice (no Forget on the
+            // network's page, and neither row says Connected).
+            {
+                use NetworkFixture::*;
+                for (name, page, states) in [
+                    ("page-saved-networks-not-running", Page::SavedNetworks, &[NotRunning][..]),
+                    ("page-network-details-read-failed", Page::NetworkDetails, &[Details, StatusFailed][..]),
+                    ("page-network-details-two-profiles", Page::NetworkDetails, &[TwoProfiles][..]),
+                    ("page-saved-networks-two-profiles", Page::SavedNetworks, &[TwoProfiles][..]),
+                ] {
+                    for state in states {
+                        app.network.render_fixture_state(*state);
+                    }
+                    app.place = Place::Page(page);
+                    draw(&app, &shots, name, 1280.0, 800.0, 1.6);
+                    draw(&app, &shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                }
+            }
+            app.network.render_fixture();
             app.place = Place::Home;
 
             // Home with Keep awake held, a group's page and the sidebar
@@ -4394,8 +4648,6 @@ mod render {
             editor(Page::WindowRules, "windowrules-lists-smallest", (760.0, 1400.0), &|a| a.window_rules.render_fixture_lists());
             editor(Page::KeyboardShortcuts, "shortcuts-editor", normal, &|a| a.shortcuts.render_fixture(false));
             editor(Page::KeyboardShortcuts, "shortcuts-editor-capturing", normal, &|a| a.shortcuts.render_fixture(true));
-            editor(Page::Network, "network-list", normal, &|a| a.network.render_fixture());
-            editor(Page::Network, "network-join", normal, &|a| a.network.render_fixture_join());
             editor(Page::DefaultApps, "defaultapps-rows", normal, &|a| a.default_apps.render_fixture());
             // The two states before there are rows, which every opening of
             // the page passes through: reading, and no database to read.

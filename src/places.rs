@@ -120,6 +120,9 @@ pub enum Page {
     Sharing,
     MoreSharingSettings,
     Displays,
+    /// The sets of screens this computer remembers, to switch to one or
+    /// forget it.
+    SavedLayouts,
     NightLight,
     KeyboardAndMouse,
     /// The rest of the keyboard and the pointer, by device, ending in
@@ -163,6 +166,7 @@ impl Page {
         Page::Sharing,
         Page::MoreSharingSettings,
         Page::Displays,
+        Page::SavedLayouts,
         Page::NightLight,
         Page::KeyboardAndMouse,
         Page::MoreKeyboardAndMouse,
@@ -197,6 +201,7 @@ impl Page {
             Page::Sharing => "Sharing",
             Page::MoreSharingSettings => "More sharing settings",
             Page::Displays => "Displays",
+            Page::SavedLayouts => "Saved layouts",
             Page::NightLight => "Night light",
             Page::KeyboardAndMouse => "Keyboard and mouse",
             Page::MoreKeyboardAndMouse => "More keyboard and mouse settings",
@@ -228,7 +233,7 @@ impl Page {
             Page::NetworkDetails | Page::SavedNetworks => Parent::Page(Page::Network),
             Page::MoreSharingSettings => Parent::Page(Page::Sharing),
             Page::BluetoothDevice => Parent::Page(Page::Bluetooth),
-            Page::NightLight => Parent::Page(Page::Displays),
+            Page::NightLight | Page::SavedLayouts => Parent::Page(Page::Displays),
             Page::MoreSleepSettings => Parent::Page(Page::SleepAndHibernate),
             Page::TouchpadGestures | Page::MoreKeyboardAndMouse => Parent::Page(Page::KeyboardAndMouse),
             Page::BatteryAndPower | Page::SleepAndHibernate => Parent::Group(Group::Power),
@@ -290,6 +295,7 @@ impl Page {
             Page::Sharing => &["screen-sharing", "screensharing", "screen sharing", "screencast"],
             Page::MoreSharingSettings => &["more-sharing-settings", "frame rate", "picker", "screen share black"],
             Page::Displays => &["monitors", "monitor", "screens", "resolution", "scaling", "refresh rate"],
+            Page::SavedLayouts => &["saved layouts", "saved-layouts", "profiles", "display profiles", "docked"],
             Page::NightLight => &["nightlight", "night-light", "blue light", "warmer"],
             Page::KeyboardAndMouse => &[
                 "keyboard-mouse", "input", "keyboard", "mouse", "touchpad", "pointer", "scroll", "layout",
@@ -333,7 +339,7 @@ impl Page {
             Page::Network | Page::NetworkDetails | Page::SavedNetworks => Sign::Page(PageMark::Network),
             Page::Bluetooth | Page::BluetoothDevice => Sign::Page(PageMark::Bluetooth),
             Page::Sharing | Page::MoreSharingSettings => Sign::Page(PageMark::ScreenSharing),
-            Page::Displays => Sign::Page(PageMark::Display),
+            Page::Displays | Page::SavedLayouts => Sign::Page(PageMark::Display),
             Page::NightLight => Sign::Page(PageMark::NightLight),
             Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse | Page::TouchpadGestures => Sign::Page(PageMark::Keyboard),
             Page::BatteryAndPower => Sign::Battery,
@@ -456,6 +462,7 @@ pub fn place_from_cli(name: &str) -> Option<Place> {
         "screen-sharing" | "screensharing" | "sharing" => Page::Sharing,
         "more-sharing-settings" => Page::MoreSharingSettings,
         "displays" | "monitors" => Page::Displays,
+        "saved-layouts" => Page::SavedLayouts,
         "night-light" | "nightlight" => Page::NightLight,
         "keyboard-mouse" | "input" | "keyboard" | "mouse" => Page::KeyboardAndMouse,
         "more-keyboard-and-mouse" => Page::MoreKeyboardAndMouse,
@@ -523,8 +530,8 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_nine_pages_and_each_is_listed_once() {
-        assert_eq!(Page::ALL.len(), 29);
+    fn there_are_thirty_pages_and_each_is_listed_once() {
+        assert_eq!(Page::ALL.len(), 30);
         for (i, page) in Page::ALL.iter().enumerate() {
             assert!(!Page::ALL[i + 1..].contains(page), "{page:?} is listed twice");
         }
@@ -634,6 +641,7 @@ mod tests {
             (&["screen-sharing", "screensharing", "sharing"], Page::Sharing),
             (&["more-sharing-settings"], Page::MoreSharingSettings),
             (&["displays", "monitors"], Page::Displays),
+            (&["saved-layouts"], Page::SavedLayouts),
             (&["night-light", "nightlight"], Page::NightLight),
             (&["keyboard-mouse", "input", "keyboard", "mouse"], Page::KeyboardAndMouse),
             (&["more-keyboard-and-mouse"], Page::MoreKeyboardAndMouse),

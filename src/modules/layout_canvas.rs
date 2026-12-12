@@ -19,7 +19,11 @@ use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Path, Text as CanvasText};
 use iced::{Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
 
-pub const CANVAS_HEIGHT: f32 = 380.0;
+/// The arrangement's height, 248 as the approved drawing has it: short enough
+/// that the rows under it are in the first window. Only how tall it is drawn —
+/// the transform is fitted to whatever bounds it is given, so nothing about
+/// dragging or snapping depends on it.
+pub const CANVAS_HEIGHT: f32 = 248.0;
 
 /// The canvas's own corner, and a head's: the card radius the rows below
 /// use, and a smaller one for something drawn on it.

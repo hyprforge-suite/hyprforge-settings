@@ -79,6 +79,7 @@ const SCREEN_NAMES: &[&str] = &[
     "group:system",
     "setup",
     "displays",
+    "saved-layouts",
     "power",
     "keyboard-mouse",
     "more-keyboard-and-mouse",
@@ -720,7 +721,6 @@ async fn focus_self() {
 /// their state — see [`Screen::host`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
-    Monitors,
     DefaultApps,
     WindowsWorkspaces,
     Shortcuts,
@@ -743,8 +743,7 @@ impl Screen {
     /// Every screen, for tests that walk them. Kept honest by an
     /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
     #[cfg(test)]
-    const ALL: [Screen; 17] = [
-        Screen::Monitors,
+    const ALL: [Screen; 16] = [
         Screen::DefaultApps,
         Screen::WindowsWorkspaces,
         Screen::Shortcuts,
@@ -766,7 +765,6 @@ impl Screen {
     /// The module that holds this page's state and draws its body.
     fn host(self) -> Host {
         match self {
-            Screen::Monitors => Host::Displays,
             Screen::DefaultApps => Host::DefaultApps,
             Screen::Shortcuts => Host::Shortcuts,
             Screen::WindowRules => Host::WindowRules,
@@ -877,6 +875,12 @@ enum Composed {
     /// The three-finger switch, the other gestures, and Add a gesture: drawn
     /// from Session's own rows, with its dialog.
     TouchpadGestures,
+    /// The links to Saved layouts and Night light, the arrangement and a
+    /// screen's rows: drawn from the Displays module's own pieces.
+    Displays,
+    /// The layouts this computer remembers, and what to do with another
+    /// screen that is plugged in.
+    SavedLayouts,
 }
 
 impl Body {
@@ -898,6 +902,7 @@ impl Body {
             Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => Host::Desktop,
             Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => Host::Input,
             Body::Composed(Composed::TouchpadGestures) => Host::Session,
+            Body::Composed(Composed::Displays | Composed::SavedLayouts) => Host::Displays,
         }
     }
 }
@@ -913,7 +918,8 @@ fn body(page: Page) -> Body {
         Page::BluetoothDevice => Body::Composed(Composed::BluetoothDevice),
         Page::Sharing => Body::Composed(Composed::Sharing),
         Page::MoreSharingSettings => Body::Composed(Composed::MoreSharingSettings),
-        Page::Displays => Body::Old(Screen::Monitors),
+        Page::Displays => Body::Composed(Composed::Displays),
+        Page::SavedLayouts => Body::Composed(Composed::SavedLayouts),
         Page::NightLight => Body::Old(Screen::NightLight),
         Page::KeyboardAndMouse => Body::Composed(Composed::KeyboardAndMouse),
         Page::MoreKeyboardAndMouse => Body::Composed(Composed::MoreKeyboardAndMouse),
@@ -1085,6 +1091,9 @@ struct ViewingMessages {
     input: modules::input::Message,
     /// Touchpad gestures: its dialog belongs to the page it opened on.
     session: modules::session::Message,
+    /// Displays and Saved layouts: the layouts are read each time one opens,
+    /// and a layout's dialog belongs to Saved layouts alone.
+    displays: modules::displays::Message,
 }
 
 fn viewing_messages(place: Place) -> ViewingMessages {
@@ -1104,6 +1113,10 @@ fn viewing_messages(place: Place) -> ViewingMessages {
             Place::Page(Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse)
         )),
         session: modules::session::Message::Viewing(place == Place::Page(Page::TouchpadGestures)),
+        displays: modules::displays::Message::Viewing(match place {
+            Place::Page(page @ (Page::Displays | Page::SavedLayouts)) => Some(page),
+            _ => None,
+        }),
     }
 }
 
@@ -1121,7 +1134,7 @@ impl App {
         // `init` keeps the first choice, so a second `App::new` is
         // harmless.
         density::init(density::Density::Comfortable);
-        let (displays, displays_task) = DisplaysModule::new();
+        let (mut displays, displays_task) = DisplaysModule::new();
         let (window_rules, window_rules_task) = WindowRulesModule::new();
         let (shortcuts, shortcuts_task) = ShortcutsModule::new();
         let (mut input, input_task) = InputModule::new();
@@ -1154,6 +1167,7 @@ impl App {
             bluetooth.update(viewing.bluetooth).map(Message::Bluetooth),
             bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
             input.update(viewing.input).map(Message::Input),
+            displays.update(viewing.displays).map(Message::Displays),
         ]);
         let (mut appearance, appearance_task) = AppearanceModule::new();
         let (mut desktop, desktop_task) = DesktopModule::new();
@@ -1433,12 +1447,6 @@ impl App {
                     // tracking "is anything open" at the App level.
                     Task::batch([
                         self.displays
-                            .update(modules::displays::Message::RenameCancelled)
-                            .map(Message::Displays),
-                        self.displays
-                            .update(modules::displays::Message::DeleteCancel)
-                            .map(Message::Displays),
-                        self.displays
                             .update(modules::displays::Message::ImportClose)
                             .map(Message::Displays),
                         self.window_rules
@@ -1504,8 +1512,13 @@ impl App {
                 },
             },
             Message::Displays(msg) => {
+                let opens = modules::displays::opens(&msg);
                 let task = self.displays.update(msg).map(Message::Displays);
-                Task::batch([task, self.sync_revert_popup()])
+                let opened = match opens {
+                    Some(page) => self.update(Message::Go(Place::Page(page))),
+                    None => Task::none(),
+                };
+                Task::batch([task, opened, self.sync_revert_popup()])
             }
             Message::Input(msg) => {
                 let opens = modules::catalog_screen::opens(&msg);
@@ -1920,6 +1933,7 @@ impl App {
             self.bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
             self.input.update(viewing.input).map(Message::Input),
             self.session.update(viewing.session).map(Message::Session),
+            self.displays.update(viewing.displays).map(Message::Displays),
         ])
     }
 
@@ -1961,6 +1975,8 @@ impl App {
         // Each input setting is found on the page that draws it: the first
         // view's few and the More page's rest are told apart by the tables.
         all.extend(self.input.placed_search_entries().into_iter().map(|(page, e)| (page, e.map(Message::Input))));
+        // Displays' four rows and the policy, each on the page that draws it.
+        all.extend(self.displays.placed_search_entries().into_iter().map(|(page, e)| (page, e.map(Message::Displays))));
         all.extend(
             self.appearance
                 .search_entries()
@@ -2151,6 +2167,8 @@ impl App {
             Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse => self.input.dialog_open(),
             // A gesture's dialog: Add a gesture, or a gesture's own.
             Page::TouchpadGestures => self.session.dialog_open(),
+            // A saved layout's dialog: Rename, and Forget at its foot.
+            Page::SavedLayouts => self.displays.dialog_open(),
             _ => false,
         }
     }
@@ -2186,6 +2204,12 @@ impl App {
                 .session
                 .dialog(scale, self.prefs.show_config_names)
                 .map(|open| open.into_shell(pane, scale, Message::Session)),
+            // A saved layout's own card: Name, and Forget at the foot's left.
+            Body::Composed(Composed::SavedLayouts) => self
+                .displays
+                .dialog(scale, self.prefs.show_config_names)
+                .map(|open| open.into_shell(pane, scale, Message::Displays)),
+            Body::Composed(Composed::Displays) => None,
             Body::Composed(Composed::Network) => self
                 .network
                 .dialog(scale, self.prefs.show_config_names)
@@ -2538,6 +2562,9 @@ impl App {
             Body::Composed(Composed::TouchpadGestures) => {
                 return self.session.has_pending(modules::session::Tab::Gestures);
             }
+            // One draft of the layout in use under both pages, one Apply: the
+            // policy on Saved layouts is edited with the rest of it.
+            Body::Composed(Composed::Displays | Composed::SavedLayouts) => return self.displays.has_pending(),
         };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
@@ -2592,6 +2619,9 @@ impl App {
             Body::Composed(Composed::TouchpadGestures) => {
                 return self.session.unreadable_in(modules::session::Tab::Gestures);
             }
+            // displayd is asked, not read from a file of this app's: a store
+            // that answers badly is `Unreadable` on the page, not a file here.
+            Body::Composed(Composed::Displays | Composed::SavedLayouts) => return false,
         };
         if let Some(tab) = screen.desktop_tab() {
             return self.desktop.unreadable_in(tab);
@@ -2771,6 +2801,19 @@ impl App {
                     .session
                     .gestures_page(scale, &self.input.plugged, std::time::Instant::now())
                     .map(Message::Session);
+            }
+            // The module draws the links at the top, the arrangement and the rows.
+            Body::Composed(Composed::Displays) => {
+                return self
+                    .displays
+                    .displays_page(scale, self.prefs.show_config_names, self.has_pending(Page::NightLight), std::time::Instant::now())
+                    .map(Message::Displays);
+            }
+            Body::Composed(Composed::SavedLayouts) => {
+                return self
+                    .displays
+                    .saved_layouts_page(scale, self.prefs.show_config_names, std::time::Instant::now())
+                    .map(Message::Displays);
             }
             Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
         };
@@ -3326,7 +3369,7 @@ mod cli_tests {
             // Compile-time: a new `Screen` variant has to be added to
             // `ALL` and to this match before the suite builds.
             match screen {
-                Screen::Monitors | Screen::DefaultApps
+                Screen::DefaultApps
                 | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
                 | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
                 | Screen::Permissions | Screen::System | Screen::Appearance
@@ -3336,7 +3379,7 @@ mod cli_tests {
             let times = drawn.iter().filter(|d| **d == screen).count();
             assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
         }
-        assert_eq!(Screen::ALL.len(), 17);
+        assert_eq!(Screen::ALL.len(), 16);
     }
 
     /// Every old screen can be reached from the sidebar in two clicks: a
@@ -5077,6 +5120,117 @@ mod search_tests {
         });
     }
 
+    /// A saved layout's dialog is the shell's: Escape, whether or not a field
+    /// took it, cancels it and outlines the row; typing under it starts no search;
+    /// nothing is written by any of it. One draft of the layout in use is one bar on
+    /// Displays and on Saved layouts alike — and the dot on Devices and the question
+    /// on closing name Displays once.
+    #[test]
+    fn a_saved_layouts_dialog_is_the_shells_dialog_and_displays_has_one_bar_one_dot_and_one_name() {
+        use crate::modules::displays::{DisplayRow, DisplaysFixture as D, Message as Dis};
+        let open = |app: &mut App| {
+            app.main_window = Some(window::Id::unique());
+            app.displays.render_fixture(D::SavedLayouts);
+            app.place = Place::Page(Page::SavedLayouts);
+            app.open_tabs();
+            let _ = app.update(Message::Displays(Dis::OpenLayout("home".into())));
+            assert!(app.dialog_open() && app.open_dialog().is_some(), "opened over Saved layouts");
+            assert!(app.pending().is_none() && !app.has_pending(Page::SavedLayouts), "a verb raises no bar");
+        };
+        for status in [iced::event::Status::Captured, iced::event::Status::Ignored] {
+            app_in(|app| {
+                open(app);
+                let message = window_event(escape(), status, window::Id::unique(), true).unwrap();
+                let _ = app.update(message);
+                assert!(!app.dialog_open(), "{status:?}");
+                assert!(app.displays.is_outlined(DisplayRow::Layout("home".into())), "{status:?}: the row that opened it is outlined");
+            });
+        }
+        // Typing is the card's, not a search; Back goes nowhere; the page behind is as it was.
+        app_in(|app| {
+            open(app);
+            let id = app.main_window.unwrap();
+            let _ = app.update(Message::SearchLetter(id, "h".into()));
+            assert!(app.search_query.is_empty() && app.dialog_open());
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Page(Page::SavedLayouts));
+        });
+        // The page's dialog does not follow the person to another page.
+        app_in(|app| {
+            open(app);
+            assert!(app.displays.dialog_open());
+            let _ = app.update(Message::ExternalRequest(ipc::Signal::ShowScreen("displays".into())));
+            assert_eq!(app.place, Place::Page(Page::Displays));
+            assert!(!app.dialog_open());
+        });
+        // One draft, one bar, one dot, one name.
+        app_in(|app| {
+            app.main_window = Some(window::Id::unique());
+            app.displays.render_fixture(D::TwoScreensDraft);
+            let _ = app.update(Message::Displays(Dis::PolicyChosen("mirror".into())));
+            for page in [Page::Displays, Page::SavedLayouts] {
+                assert!(app.has_pending(page), "{page:?}");
+            }
+            assert!(!app.has_pending(Page::NightLight), "Night light's draft is its own");
+            app.place = Place::Page(Page::SavedLayouts);
+            assert_eq!(app.pending().map(|p| p.summary), Some("2 pending changes".to_string()), "the bar counts both, on either page");
+            assert_eq!(app.waiting_groups(), vec![Group::Devices]);
+            assert_eq!(app.waiting_pages(), vec![Page::Displays], "Displays once, and not its sub-page beside it");
+            let id = app.main_window.unwrap();
+            let _ = app.update(Message::CloseRequested(id));
+            assert!(app.close_asked);
+            assert_eq!(close_sentence(&["Displays"]), "Displays has changes that aren't applied.");
+            let _ = app.update(Message::CloseKeep);
+            // Discard takes the whole draft away, and with it every dot.
+            let _ = app.update(Message::Displays(Dis::DiscardEdits));
+            assert!(app.pending().is_none() && app.waiting_pages().is_empty());
+        });
+    }
+
+    /// Displays and Saved layouts are the shell's own pages over one module,
+    /// opened by every name the old screens had and by `saved-layouts`; the
+    /// search finds their rows and brings the right page up with the row outlined.
+    #[test]
+    fn displays_and_saved_layouts_are_composed_pages_and_the_search_opens_their_rows() {
+        use crate::modules::displays::{DisplayRow, DisplaysFixture as D};
+        assert_eq!(body(Page::Displays), Body::Composed(Composed::Displays));
+        assert_eq!(body(Page::SavedLayouts), Body::Composed(Composed::SavedLayouts));
+        assert_eq!(body(Page::SavedLayouts).host(), Host::Displays);
+        for name in ["displays", "monitors", "saved-layouts"] {
+            assert!(place_from_cli(name).is_some(), "{name}");
+        }
+        assert!(SCREEN_NAMES.contains(&"saved-layouts") && SCREEN_NAMES.contains(&"displays"));
+        app_in(|app| {
+            app.displays.render_fixture(D::TwoScreens);
+            // `ConnectionPicker`-style: found by the row's own name, on the page that draws it.
+            for (query, page, label) in [
+                ("scale", Page::Displays, "Scale"),
+                ("resolution", Page::Displays, "Resolution"),
+                ("orientation", Page::Displays, "Orientation"),
+                ("plugged", Page::SavedLayouts, "When another screen is plugged in"),
+            ] {
+                let _ = app.update(Message::SearchChanged(query.into()));
+                let results = app.results();
+                let (found, entry) = results
+                    .settings
+                    .iter()
+                    .find(|(_, e)| e.label == label)
+                    .unwrap_or_else(|| panic!("{label} is found by {query:?}"))
+                    .clone();
+                assert_eq!(found, page, "{label}");
+                let _ = app.update(Message::Reveal(found, entry.reveal));
+                assert_eq!(app.place, Place::Page(page));
+                assert!(app.search_query.is_empty(), "opening a result closes the search");
+            }
+            assert!(app.displays.is_outlined(DisplayRow::Policy), "the last row opened is outlined");
+            // And Home's phrase for the screens is what it was.
+            assert_eq!(app.facts().screens, crate::states::Reading::Ready(vec![
+                crate::states::Monitor { connector: "DP-1".into(), model: "Dell U2723QE".into() },
+                crate::states::Monitor { connector: "eDP-1".into(), model: "0x0BC9".into() },
+            ]));
+        });
+    }
+
     /// The search finds the three-finger switch by its words, brings its page
     /// up and outlines the row — and not when there is no touchpad.
     #[test]
@@ -5475,7 +5629,7 @@ mod home_tests {
             app.started -= HOME_SETTLES_BY;
             app.network.render_fixture();
             assert_eq!(says(app, Page::Network).as_deref(), Some("Home-5G"));
-            app.displays.render_fixture(true);
+            app.displays.render_fixture(modules::displays::DisplaysFixture::TwoScreens);
             assert_eq!(says(app, Page::Displays).as_deref(), Some("2 screens"));
             let rows = app.home_rows();
             assert!(rows.iter().any(|r| r.label == "Wi-Fi"), "a Wi-Fi adapter answered, so the row exists");
@@ -7056,7 +7210,7 @@ mod render {
             let _ = app.window_rules.update(modules::window_rules::Message::AppsLoaded(std::sync::Arc::new(
                 hyprforge_mime::MimeDb::load_from(&[], &[]),
             )));
-            app.displays.render_fixture(true);
+            app.displays.render_fixture(modules::displays::DisplaysFixture::TwoScreens);
             app.network.render_fixture();
             // Everything Home reads from the modules, invented: Bluetooth
             // with a keyboard, a battery at 62%, the desktop on dark, one
@@ -7306,6 +7460,81 @@ mod render {
             draw(app, shots, "page-keyboard-and-mouse-gesture-waiting-mock", 1100.0, 760.0, 1.0);
             app.session.render_fixture_gestures(G::Two);
             app.input.render_fixture(InputFixture::Laptop);
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws Displays and Saved layouts to $SHOTS; a tool, never run automatically"]
+    fn render_displays() {
+        rendered("render_displays", |app, shots| {
+            use crate::modules::displays::DisplaysFixture as D;
+            // Every state the approved pictures and the design's empty and
+            // error states cover — fed through the module's own `update`, never
+            // displayd and never `systemctl`. At the window's own scale, at the
+            // approved pictures' size as `-mock`, and narrow.
+            let pictures = [
+                // The five the spec names.
+                ("page-displays", Page::Displays, D::OneScreen),
+                ("page-displays-two", Page::Displays, D::TwoScreensDraft),
+                ("page-displays-not-running", Page::Displays, D::NotRunning),
+                ("page-saved-layouts", Page::SavedLayouts, D::SavedLayouts),
+                ("page-displays-went-back", Page::Displays, D::WentBack),
+                // And the rest of what the design says.
+                ("page-displays-docked", Page::Displays, D::TwoScreens),
+                ("page-displays-built-in-selected", Page::Displays, D::BuiltInSelected),
+                ("page-displays-identical", Page::Displays, D::Identical),
+                ("page-displays-identical-swapped", Page::Displays, D::IdenticalSwapped),
+                ("page-displays-mirrored", Page::Displays, D::Mirrored),
+                ("page-displays-config-also-sets", Page::Displays, D::ConfigAlsoSets),
+                ("page-displays-modes-unreadable", Page::Displays, D::ModesUnreadable),
+                ("page-displays-not-yet-known", Page::Displays, D::NotYetKnown),
+                ("page-displays-no-layout-yet", Page::Displays, D::NoLayoutYet),
+                ("page-displays-not-answering", Page::Displays, D::NotAnswering),
+                ("page-displays-unreadable", Page::Displays, D::Unreadable),
+                ("page-displays-apply-refused", Page::Displays, D::ApplyRefused),
+                ("page-displays-not-running-no-unit", Page::Displays, D::NotRunningNoUnit),
+                ("page-displays-start-failed", Page::Displays, D::StartFailed),
+                ("page-saved-layouts-use-refused", Page::SavedLayouts, D::UseRefused),
+                ("page-saved-layouts-policy-draft", Page::SavedLayouts, D::PolicyDraft),
+                ("page-saved-layouts-not-running", Page::SavedLayouts, D::NotRunning),
+                ("page-saved-layouts-rename", Page::SavedLayouts, D::RenameOpen),
+                ("page-saved-layouts-rename-duplicate", Page::SavedLayouts, D::RenameDuplicate),
+                ("page-saved-layouts-rename-empty", Page::SavedLayouts, D::RenameEmpty),
+                ("page-saved-layouts-rename-refused", Page::SavedLayouts, D::RenameRefused),
+            ];
+            for (name, page, fixture) in pictures {
+                app.place = Place::Page(page);
+                app.open_tabs();
+                app.displays.render_fixture(fixture);
+                draw(app, shots, name, 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, &format!("{name}-narrow"), 640.0, 700.0, 1.0);
+                // The pages with an arrangement are longer than the approved
+                // pictures' window: the whole of them, once.
+                if matches!(fixture, D::TwoScreensDraft | D::TwoScreens | D::Identical | D::ApplyRefused | D::ConfigAlsoSets | D::ModesUnreadable) {
+                    draw(app, shots, &format!("{name}-tall"), 1100.0, 1150.0, 1.0);
+                }
+            }
+            // With config names shown: the connector, the fingerprint, the files.
+            app.prefs.show_config_names = true;
+            crate::prefs::set_show_config_names(true);
+            for (name, page, fixture) in [
+                ("page-displays-names", Page::Displays, D::TwoScreens),
+                ("page-displays-config-also-sets-names", Page::Displays, D::ConfigAlsoSets),
+                ("page-saved-layouts-names", Page::SavedLayouts, D::SavedLayouts),
+                ("page-saved-layouts-rename-refused-names", Page::SavedLayouts, D::RenameRefused),
+            ] {
+                app.place = Place::Page(page);
+                app.displays.render_fixture(fixture);
+                draw(app, shots, name, 1100.0, 760.0, 1.0);
+            }
+            app.prefs.show_config_names = false;
+            crate::prefs::set_show_config_names(false);
+            // Devices, which says the screens in words and carries the dot.
+            app.displays.render_fixture(D::TwoScreensDraft);
+            app.place = Place::Group(Group::Devices);
+            draw(app, shots, "group-devices-displays-waiting-mock", 1100.0, 760.0, 1.0);
+            app.displays.render_fixture(D::TwoScreens);
         });
     }
 
@@ -7651,8 +7880,8 @@ mod render {
             let normal = (1280.0, 1800.0);
             let tall = (1280.0, 4600.0);
             let smallest = (760.0, 4600.0);
-            editor(Page::Displays, "monitors-editor", normal, &|a| a.displays.render_fixture(true));
-            editor(Page::Displays, "monitors-editor-no-modes", normal, &|a| a.displays.render_fixture(false));
+            editor(Page::Displays, "monitors-editor", normal, &|a| a.displays.render_fixture(modules::displays::DisplaysFixture::TwoScreensDraft));
+            editor(Page::Displays, "monitors-editor-no-modes", normal, &|a| a.displays.render_fixture(modules::displays::DisplaysFixture::ModesUnreadable));
             editor(Page::WindowRules, "windowrules-editor", tall, &|a| a.window_rules.render_fixture_editor());
             editor(Page::WindowRules, "windowrules-editor-smallest", smallest, &|a| a.window_rules.render_fixture_editor());
             editor(Page::WindowRules, "windowrules-lists", (1280.0, 1100.0), &|a| a.window_rules.render_fixture_lists());

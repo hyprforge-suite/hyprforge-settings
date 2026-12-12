@@ -1,15 +1,58 @@
-use crate::modules::layout_canvas::{CanvasHead, LayoutCanvas};
-use hyprforge_core::geometry::{logical_size, nearest_valid_scale};
+//! Displays and Saved layouts: what each screen shows and where the screens
+//! sit, and the sets of screens this computer remembers.
+//!
+//! **Nothing here changes a screen until Apply.** Scale, resolution, refresh
+//! rate, orientation, dragging a screen, swapping two identical ones and what
+//! to do with another screen that is plugged in all edit a **draft** of the
+//! layout in use ([`LayoutEditor`]); the shell's one bar offers Apply and
+//! Discard while the draft differs from what displayd stores
+//! ([`LayoutEditor::is_dirty`]), so a dropdown put back to its stored value
+//! leaves nothing waiting. Apply sends displayd the policy and swap
+//! differences, then every head's geometry, then asks for the reversible
+//! apply ([`apply_plan`], pure) — and displayd's own keep-or-revert countdown
+//! starts. That countdown **is** this page's Undo: after Keep there is no
+//! "Saved · Undo" (a second Undo would start a second countdown for one
+//! question), and after Go back the bar says so for [`UNDO_WINDOW`] with no
+//! button.
+//!
+//! What acts at once, because displayd does it: **Use** a saved layout,
+//! **Rename** and **Forget** it, **Start it** for the display service. Each
+//! sits behind a busy guard, and a refusal is said on its own row.
+//!
+//! **A read that could not be made is never "nothing there".** displayd not
+//! running, not answering and answering with an error are three different
+//! states ([`Service`]); only the first replaces the rows with one sentence.
+//!
+//! **Nothing here runs without being asked, and no wait is unbounded.** Every
+//! displayd call is bounded ([`bounded`]); `systemctl` goes through
+//! [`super::user_service`] on the blocking pool.
+//!
+//! **A reply for an older request never overwrites a newer state.** Reads of
+//! the list, of the layout in use and of the editor's layout each carry the
+//! generation they were asked under.
+
+use super::kb_layouts::Typed;
+use super::layout_canvas::{CanvasHead, LayoutCanvas};
+use super::reveal::{self, Highlighted};
+use super::user_service::{SystemdUser, UserUnits};
+use crate::dialog::OpenDialog;
+use crate::module::{Applied, SearchEntry, SettingsModule};
+use crate::places::Page;
+use crate::staged::UNDO_WINDOW;
 use hyprforge_core::displayd_proxy::DisplaydProxy;
-use std::time::Duration;
-use hyprforge_core::lua_setup::{self, HyprConfig, Placement, SetupPlan};
-use hyprforge_ui::theme::{spacing, FontScale, BASE_TEXT_SIZE};
+use hyprforge_core::geometry::{logical_size, nearest_valid_scale};
+use hyprforge_core::lua_setup::{self, HyprConfig, Placement};
+use hyprforge_ui::density::ControlWidth;
+use hyprforge_ui::theme::{self, spacing, FontScale, BASE_TEXT_SIZE};
 use hyprforge_ui::widgets::{
-    config_line, confirm_dialog, danger_button, divider, dropdown, dropdown_saying, text_field,
-    meta_text, primary_button, row_field, scaled_text, secondary_button, section,
-    segmented_choice, setting_list, setting_row, stepped_slider,
+    config_line, dropdown, dropdown_saying, field_pair, hint_text, meta_text, pending_label, primary_button, scaled_text,
+    secondary_button, section, setting_list, text_field, FormDialog, LinkRow, SettingRow,
 };
-use crate::module::SettingsModule;
+use iced::widget::{checkbox, column, container, row};
+use iced::{Element, Length, Subscription, Task};
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Monitors goes first among the user's own `require()` calls, same
 /// reasoning as window rules: the exact precedence of repeated
@@ -22,29 +65,62 @@ const MONITORS_PLACEMENT: Placement = Placement::BeforeUserRequires;
 fn monitors_require_line() -> String {
     lua_setup::require_line("monitors")
 }
-use hyprforge_ui::density::ControlWidth;
-use iced::widget::{checkbox, column, container, row, scrollable};
-use iced::{Element, Length, Subscription, Task};
-use serde::Deserialize;
+
+/// The display service's own user unit: the one thing "Start it" starts.
+const DISPLAYD_UNIT: &str = "hyprforge-displayd.service";
+
+// The words. Every one is the approved drawing's (`mock-devices.html`,
+// `design-devices.json`); nothing here explains itself.
+
+/// The one row that replaces the screens while displayd is not running.
+const NOT_RUNNING: &str = "Screens can't be changed because the display service isn't running";
+/// Said under Start it when starting did not bring the service up.
+const COULDNT_START: &str = "Couldn't start it";
+/// What the bar says when Apply was refused: the draft is kept.
+const COULDNT_CHANGE: &str = "Couldn't change the screens";
+/// In place of the rows while displayd cannot read its own settings.
+const UNREADABLE: &str = "Couldn't read your screen settings";
+const CONFIG_ALSO_SETS: &str = "Your Hyprland config also sets screens";
+const MAY_UNDO: &str = "It may undo these settings when Hyprland reloads";
+const MIXED_UP: &str = "These two screens are mixed up";
+const NEEDS_A_NAME: &str = "Needs a name";
+const NAME_TAKEN: &str = "Another layout is called that";
+const COULDNT_RENAME: &str = "Couldn't rename it";
+const WENT_BACK: &str = "Went back to the old settings";
+const ANOTHER_SCREEN: &str = "When another screen is plugged in";
+const IN_USE: &str = "In use";
+/// The row Bring-in is, until D5 makes it an offer that appears only when
+/// the person's config has something to bring in.
+const BRING_IN: &str = "Bring in screens from your Hyprland config";
+
+/// What a person is told about a layout's name: the one the drawing uses
+/// for a head it can say nothing better about.
+const BUILT_IN_SCREEN: &str = "Built-in screen";
 
 /// Full geometry for one stored profile, fetched on demand for the
-/// Monitors editor — `ListProfiles`' summary row doesn't carry per-head
-/// detail. Field names/renames mirror `hyprforge_displayd::profile::Profile`
-/// exactly, since it's what `GetProfile` serializes; kept as a local,
-/// GUI-only type rather than a dependency on the (Wayland-heavy) daemon
-/// crate.
-#[derive(Debug, Clone, Deserialize)]
+/// editor — `ListProfiles`' summary row doesn't carry per-head detail. Field
+/// names/renames mirror `hyprforge_displayd::profile::Profile` exactly, since
+/// it's what `GetProfile` serializes; kept as a local, GUI-only type rather
+/// than a dependency on the (Wayland-heavy) daemon crate.
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct ProfileDetail {
     id: String,
     name: String,
     extra_output_policy: String,
-    #[allow(dead_code)]
     head_swaps: Vec<(String, String)>,
     #[serde(rename = "head")]
     heads: Vec<HeadDetail>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl std::fmt::Debug for ProfileDetail {
+    /// Which layout and how many screens — never its name, which a person
+    /// typed: nothing typed is printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileDetail").field("id", &self.id).field("heads", &self.heads.len()).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 struct HeadDetail {
     make: String,
     model: String,
@@ -62,18 +138,15 @@ struct HeadDetail {
 }
 
 /// Connector prefixes the kernel uses for internal panels. A laptop's own
-/// screen is "Built-in display" to everyone except the DRM subsystem.
+/// screen is "Built-in screen" to everyone except the DRM subsystem.
 const BUILTIN_CONNECTOR_PREFIXES: [&str; 3] = ["edp", "lvds", "dsi"];
 
+fn is_built_in(connector: &str) -> bool {
+    let connector = connector.to_ascii_lowercase();
+    BUILTIN_CONNECTOR_PREFIXES.iter().any(|p| connector.starts_with(p))
+}
+
 impl HeadDetail {
-    /// A name a person would recognise on sight.
-    ///
-    /// `eDP-2` is a connector, not a monitor — it tells the user nothing
-    /// about which physical screen they're editing. Every mainstream
-    /// display panel (Windows, macOS, GNOME) leads with a friendly name and
-    /// demotes the connector to metadata, so this does too. Built-in panels
-    /// get a generic label because their EDID model is typically a part
-    /// number (`0x0BC9`), which is no more meaningful than the connector.
     /// The size this head occupies in layout space, which is what the
     /// arrangement canvas has to draw.
     ///
@@ -95,75 +168,93 @@ impl HeadDetail {
         }
     }
 
-    fn display_name(&self) -> String {
-        let connector = self.connector_hint.to_ascii_lowercase();
-        if BUILTIN_CONNECTOR_PREFIXES
+    /// What this screen is called before two of them are told apart: the
+    /// model ("Dell U2723QE"), else the make, else nothing — and a laptop's
+    /// own panel is "Built-in screen" whatever its EDID says, because its
+    /// model is a part number (`0x0BC9`) no more meaningful than the
+    /// connector. `None` is a screen that reports nothing usable.
+    fn base_name(&self) -> Option<String> {
+        if is_built_in(&self.connector_hint) {
+            return Some(BUILT_IN_SCREEN.to_string());
+        }
+        let (make, model) = (self.make.trim(), self.model.trim());
+        if !model.is_empty() {
+            Some(model.to_string())
+        } else if !make.is_empty() {
+            Some(make.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+/// What to call `head`, among `all` the screens of its layout: a name a
+/// person would recognise, never the socket it is plugged into.
+///
+/// The model, else the make, else "Screen N" counted in connector order among
+/// the screens that report nothing; "Built-in screen" for a laptop's panel
+/// (the word Home uses for it too). Two screens that come out the same — two
+/// identical monitors report one EDID — are numbered in connector order,
+/// "Dell U2723QE 1" and "Dell U2723QE 2": the connector is the one thing that
+/// differs and it decides which is which, but it is not what is said. The
+/// connector is config, and is shown only behind **Show config names**.
+fn screen_name(head: &HeadDetail, all: &[HeadDetail]) -> String {
+    let Some(base) = head.base_name() else {
+        let nameless_before = all
             .iter()
-            .any(|p| connector.starts_with(p))
-        {
-            return "Built-in display".to_string();
+            .filter(|h| h.base_name().is_none() && h.connector_hint < head.connector_hint)
+            .count();
+        return format!("Screen {}", nameless_before + 1);
+    };
+    let mut sharing: Vec<&HeadDetail> = all.iter().filter(|h| h.base_name().as_deref() == Some(base.as_str())).collect();
+    if sharing.len() < 2 {
+        return base;
+    }
+    sharing.sort_by(|a, b| a.connector_hint.cmp(&b.connector_hint));
+    let rank = sharing.iter().position(|h| h.connector_hint == head.connector_hint).unwrap_or(0);
+    format!("{base} {}", rank + 1)
+}
+
+/// The two screens a swap is about: the first two that share one name, in
+/// connector order. `None` when no two do — two identical monitors are the
+/// only case displayd cannot tell apart from their EDID.
+fn identical_pair(heads: &[HeadDetail]) -> Option<(String, String)> {
+    let mut sorted: Vec<&HeadDetail> = heads.iter().collect();
+    sorted.sort_by(|a, b| a.connector_hint.cmp(&b.connector_hint));
+    for (at, first) in sorted.iter().enumerate() {
+        let name = first.base_name();
+        if name.is_none() {
+            continue;
         }
-        let make = self.make.trim();
-        let model = self.model.trim();
-        match (make.is_empty(), model.is_empty()) {
-            // Nothing usable in the EDID — the connector is all we have.
-            (_, true) => self.connector_hint.clone(),
-            (true, false) => model.to_string(),
-            (false, false) => format!("{make} {model}"),
+        if let Some(second) = sorted[at + 1..].iter().find(|other| other.base_name() == name) {
+            return Some((first.connector_hint.clone(), second.connector_hint.clone()));
         }
+    }
+    None
+}
+
+/// "Dell U2723QE" / "Dell U2723QE and Built-in screen" / "A, B and C": a
+/// layout's screens, as the row says what it holds.
+fn screens_phrase(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
     }
 }
 
-/// What to write on a monitor's tile in the arrangement canvas.
-///
-/// Its name, plus the connector when that name is not unique. Two
-/// identical monitors report identical EDIDs — a pair of AOC 2475Ws on
-/// one desk both read "AOC 2475W" — so the canvas showed two tiles with
-/// the same words on them, and getting them into the right order "took
-/// some finagling". The connector (`DP-12`, `HDMI-A-1`) is the one
-/// thing that differs, and it names the socket the cable goes into.
-///
-/// Only when ambiguous: a desk with a laptop screen and one monitor
-/// gains nothing from `DP-4` on every tile, and the tiles are small.
-fn canvas_label(head: &HeadDetail, all: &[HeadDetail]) -> String {
-    let name = head.display_name();
-    let shared = all
-        .iter()
-        .filter(|other| other.connector_hint != head.connector_hint)
-        .any(|other| other.display_name() == name);
-    match shared {
-        true => format!("{name} ({})", head.connector_hint),
-        false => name,
-    }
-}
-
-/// One entry in a monitor picker. Carries the `connector_hint` as the
+/// One entry in a screen picker. Carries the `connector_hint` as the
 /// identity (that's what every message and D-Bus call is keyed on) while
-/// showing the friendly name.
+/// showing the screen's name.
 #[derive(Debug, Clone, PartialEq)]
 struct HeadChoice {
     hint: String,
     label: String,
 }
 
-impl HeadChoice {
-    fn new(h: &HeadDetail) -> Self {
-        HeadChoice {
-            hint: h.connector_hint.clone(),
-            label: h.display_name(),
-        }
-    }
-}
-
 impl std::fmt::Display for HeadChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The connector still earns its place here: it's the only thing
-        // that disambiguates two identical monitors in a picker.
-        if self.label == self.hint {
-            write!(f, "{}", self.label)
-        } else {
-            write!(f, "{} ({})", self.label, self.hint)
-        }
+        write!(f, "{}", self.label)
     }
 }
 
@@ -194,9 +285,6 @@ impl PartialEq for ScaleChoice {
 }
 
 impl Eq for ScaleChoice {}
-
-/// The most refresh rates shown side by side before they become a list.
-const MAX_REFRESH_SEGMENTS: usize = 4;
 
 /// The scale dropdown's contents for a `width`x`height` head, and which
 /// entry is selected, given the draft field's percentage.
@@ -241,11 +329,13 @@ fn scale_choices(width: i32, height: i32, field_scale: &str) -> (Vec<ScaleChoice
 
 impl std::fmt::Display for ScaleChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let rounded = self.percent.round() as i64;
-        if rounded == 100 {
-            write!(f, "100% (recommended)")
+        // A whole percentage as one; one the panel can only take as a
+        // fraction (5/3) as itself, to two places: "166.67%".
+        let rounded = self.percent.round();
+        if (self.percent - rounded).abs() < 0.005 {
+            write!(f, "{}%", rounded as i64)
         } else {
-            write!(f, "{rounded}%")
+            write!(f, "{:.2}%", self.percent)
         }
     }
 }
@@ -318,20 +408,25 @@ impl std::fmt::Display for RefreshOption {
     }
 }
 
-/// Orientation options shown in the property panel, in the same order as
+/// Orientation options, in the words a person uses, in the same order as
 /// `Transform`'s wire representation (`GetProfile`'s JSON / `Transform`'s
 /// default serde variant names) — index-paired with `TRANSFORM_RAW` so a
 /// label picked from the dropdown maps straight back to the string
 /// `SetHeadGeometry` expects.
+///
+/// The four that turn a screen are always offered. A mirrored one
+/// (`Flipped*`) is something a hand-written config sets and a person never
+/// asks for here: it is shown as itself while it is what is stored, and
+/// offered only then ([`orientation_options`]).
 const TRANSFORM_LABELS: [&str; 8] = [
     "Landscape",
-    "Portrait (90°)",
-    "Landscape (180°)",
-    "Portrait (270°)",
-    "Landscape (mirrored)",
-    "Portrait (90°, mirrored)",
-    "Landscape (180°, mirrored)",
-    "Portrait (270°, mirrored)",
+    "Portrait",
+    "Landscape, upside down",
+    "Portrait, upside down",
+    "Landscape, mirrored",
+    "Portrait, mirrored",
+    "Landscape, upside down, mirrored",
+    "Portrait, upside down, mirrored",
 ];
 const TRANSFORM_RAW: [&str; 8] = [
     "Normal",
@@ -358,6 +453,17 @@ fn label_to_transform(label: &str) -> &'static str {
         .position(|l| *l == label)
         .map(|i| TRANSFORM_RAW[i])
         .unwrap_or(TRANSFORM_RAW[0])
+}
+
+/// What the Orientation dropdown offers: the four turns, and the mirrored
+/// one the stored layout holds, if it does.
+fn orientation_options(stored_transform: &str) -> Vec<String> {
+    let mut options: Vec<String> = TRANSFORM_LABELS[..4].iter().map(|s| (*s).to_string()).collect();
+    let stored = transform_to_label(stored_transform);
+    if !options.iter().any(|o| o == stored) {
+        options.push(stored.to_string());
+    }
+    options
 }
 
 /// The property-panel draft for whichever head is selected — text fields
@@ -425,13 +531,155 @@ fn commit_selected_head(editor: &mut LayoutEditor) {
     }
 }
 
+/// Whether two scales are the same scale: the compositor's are fractions of
+/// 120, and a text round trip drifts in the last places.
+fn same_scale(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// Whether two heads are set the same way.
+fn same_head(a: &HeadDetail, b: &HeadDetail) -> bool {
+    true
+        && true
+        && a.width == b.width
+        && a.height == b.height
+        && a.refresh_mhz == b.refresh_mhz
+        && same_scale(a.scale, b.scale)
+        && a.transform == b.transform
+        && a.enabled == b.enabled
+}
+
+/// A swap pair in one order, so `(a, b)` and `(b, a)` are the one pair.
+fn normal_pair(pair: &(String, String)) -> (String, String) {
+    if pair.0 <= pair.1 {
+        pair.clone()
+    } else {
+        (pair.1.clone(), pair.0.clone())
+    }
+}
+
+/// The pairs `swaps` holds, each in one order and the list in one order.
+fn swap_set(swaps: &[(String, String)]) -> Vec<(String, String)> {
+    let mut set: Vec<(String, String)> = swaps.iter().map(normal_pair).collect();
+    set.sort();
+    set.dedup();
+    set
+}
+
+/// Whether two drafts of a layout are the same layout: every head set the
+/// same way, the same policy and the same swaps. **The whole question "is
+/// anything waiting"**: a dropdown returned to its stored value, a screen
+/// dragged back to where it was, a swap pressed twice all come out equal, so
+/// there and back leaves nothing for the bar to say.
+fn same_layout(a: &ProfileDetail, b: &ProfileDetail) -> bool {
+    a.extra_output_policy == b.extra_output_policy
+        && swap_set(&a.head_swaps) == swap_set(&b.head_swaps)
+        && a.heads.len() == b.heads.len()
+        && a.heads.iter().all(|head| {
+            b.heads.iter().find(|other| other.connector_hint == head.connector_hint).is_some_and(|other| same_head(head, other))
+        })
+}
+
+/// What differs between one head and its stored self, a row at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HeadDiff {
+    scale: bool,
+    resolution: bool,
+    refresh: bool,
+    orientation: bool,
+    position: bool,
+}
+
+impl HeadDiff {
+    fn of(draft: &HeadDetail, stored: &HeadDetail) -> Self {
+        HeadDiff {
+            scale: !same_scale(draft.scale, stored.scale),
+            resolution: (draft.width, draft.height) != (stored.width, stored.height),
+            refresh: draft.refresh_mhz != stored.refresh_mhz,
+            orientation: draft.transform != stored.transform,
+            position: (draft.x, draft.y) != (stored.x, stored.y),
+        }
+    }
+
+    fn count(self) -> usize {
+        [self.scale, self.resolution, self.refresh, self.orientation, self.position].into_iter().filter(|d| *d).count()
+    }
+}
+
+/// One call Apply makes to displayd, in the order it makes them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Call {
+    SetPolicy { profile: String, policy: String },
+    /// displayd's swap is a toggle of the pair: one call for each pair that
+    /// is in one of the two layouts and not the other.
+    SwapHeads { profile: String, a: String, b: String },
+    SetGeometry { profile: String, head: HeadGeometry },
+    /// The reversible apply, which is what starts displayd's countdown.
+    ApplyReversible { profile: String },
+}
+
+/// What Apply sends displayd for `draft`, given `stored` as displayd holds
+/// it now — in this order and no other:
+///
+/// 1. the policy, if it differs;
+/// 2. a swap for every pair that differs;
+/// 3. every head's geometry, **all** of them as this page always sent (a
+///    layout's heads are one thing, and what is sent for a given edit must
+///    not change);
+/// 4. the reversible apply, only when `apply` — when the layout being
+///    edited is the one in use. Editing another saved layout never puts it
+///    on the screens out from under the person.
+///
+/// Policy and swap go first because they decide which stored head each
+/// connector resolves to; the geometry written after them is written to the
+/// right ones, and nothing but the last call changes what is on screen. Pure,
+/// so the order is a test and not a promise.
+pub(crate) fn apply_plan(draft: &ProfileDetail, stored: &ProfileDetail, apply: bool) -> Vec<Call> {
+    let profile = draft.id.clone();
+    let mut calls = Vec::new();
+    if draft.extra_output_policy != stored.extra_output_policy {
+        calls.push(Call::SetPolicy { profile: profile.clone(), policy: draft.extra_output_policy.clone() });
+    }
+    let (now, then) = (swap_set(&draft.head_swaps), swap_set(&stored.head_swaps));
+    for (a, b) in now.iter().filter(|p| !then.contains(p)).chain(then.iter().filter(|p| !now.contains(p))) {
+        calls.push(Call::SwapHeads { profile: profile.clone(), a: a.clone(), b: b.clone() });
+    }
+    for head in &draft.heads {
+        calls.push(Call::SetGeometry {
+            profile: profile.clone(),
+            head: (
+                head.connector_hint.clone(),
+                head.x,
+                head.y,
+                head.width,
+                head.height,
+                head.refresh_mhz,
+                head.scale,
+                head.transform.clone(),
+            ),
+        });
+    }
+    if apply {
+        calls.push(Call::ApplyReversible { profile });
+    }
+    calls
+}
+
+/// The layout in use as the page edits it: a draft over what displayd
+/// stores, and the text fields of the selected head.
 struct LayoutEditor {
+    /// What displayd stores for this layout, as last read — and what the
+    /// draft is compared with.
+    stored: ProfileDetail,
+    /// What the page shows: `stored` and every edit not yet applied.
     profile: ProfileDetail,
     selected: Option<String>,
-    /// Live modes for `selected`'s connector, if it's currently connected
-    /// — empty otherwise, in which case the view falls back to free-text
-    /// width/height/refresh fields.
+    /// Live modes for `selected`'s connector, if it's currently connected —
+    /// empty otherwise.
     available_modes: Vec<ModeOption>,
+    /// Whether displayd has answered for the modes of `selected`: until it
+    /// has, the page offers the stored mode and no typed fields.
+    modes_answered: bool,
     field_x: String,
     field_y: String,
     field_width: String,
@@ -439,51 +687,85 @@ struct LayoutEditor {
     field_refresh: String,
     field_scale: String,
     field_transform: String,
-    swap_a: Option<String>,
-    swap_b: Option<String>,
-    status: Option<String>,
-    error: Option<String>,
-    /// Edits made here that the compositor has not been told about.
-    ///
-    /// The page used to apply every edit as it happened, debounced by
-    /// 700ms. That reads well in a design document — GNOME's HIG asks
-    /// instant-apply pages to have no dismissal button, and the
-    /// daemon's revert countdown is a real safety net — and it is
-    /// wrong in use: arranging three monitors means dragging one,
-    /// looking at it, dragging it again, and the screen rearranging
-    /// itself under you between each of those is disorienting enough
-    /// that the user asked for it to stop. Nothing is applied now until
-    /// this is true and Save & Apply is pressed.
-    unapplied: bool,
 }
 
 impl LayoutEditor {
     fn new(profile: ProfileDetail) -> Self {
-        let selected = profile.heads.first().map(|h| h.connector_hint.clone());
-        let (field_x, field_y, field_width, field_height, field_refresh, field_scale, field_transform) =
-            profile.heads.first().map(fields_from_head).unwrap_or_default();
-        LayoutEditor {
+        let mut editor = LayoutEditor {
+            stored: profile.clone(),
+            selected: profile.heads.first().map(|h| h.connector_hint.clone()),
             profile,
-            selected,
             available_modes: Vec::new(),
-            field_x,
-            field_y,
-            field_width,
-            field_height,
-            field_refresh,
-            field_scale,
-            field_transform,
-            swap_a: None,
-            swap_b: None,
-            unapplied: false,
-            status: None,
-            error: None,
+            modes_answered: false,
+            field_x: String::new(),
+            field_y: String::new(),
+            field_width: String::new(),
+            field_height: String::new(),
+            field_refresh: String::new(),
+            field_scale: String::new(),
+            field_transform: String::new(),
+        };
+        editor.reseed();
+        editor
+    }
+
+    /// Fills the text fields from the selected head.
+    fn reseed(&mut self) {
+        if let Some(head) = self.selected_head() {
+            let (x, y, w, h, r, s, t) = fields_from_head(head);
+            (self.field_x, self.field_y, self.field_width, self.field_height) = (x, y, w, h);
+            (self.field_refresh, self.field_scale, self.field_transform) = (r, s, t);
         }
+    }
+
+    /// The arrangement is drawn only with two or more screens: with one it
+    /// is a box holding a single rectangle that cannot be meaningfully dragged.
+    fn shows_arrangement(&self) -> bool {
+        self.profile.heads.len() > 1
+    }
+
+    /// Whether the selected screen's mode is typed — a width and a height and
+    /// a rate — because displayd answered and listed no modes. Before it has
+    /// answered the stored mode is offered, so the fields do not flash by.
+    fn types_its_mode(&self) -> bool {
+        self.modes_answered && self.available_modes.is_empty()
     }
 
     fn selected_head(&self) -> Option<&HeadDetail> {
         let hint = self.selected.as_ref()?;
         self.profile.heads.iter().find(|h| &h.connector_hint == hint)
+    }
+
+    fn stored_head(&self, connector: &str) -> Option<&HeadDetail> {
+        self.stored.heads.iter().find(|h| h.connector_hint == connector)
+    }
+
+    /// Whether anything waits for Apply.
+    fn is_dirty(&self) -> bool {
+        !same_layout(&self.profile, &self.stored)
+    }
+
+    /// The selected head's differences from what is stored, for the dots on
+    /// its rows.
+    fn diff(&self) -> HeadDiff {
+        match (self.selected_head(), self.selected.as_deref().and_then(|c| self.stored_head(c))) {
+            (Some(draft), Some(stored)) => HeadDiff::of(draft, stored),
+            _ => HeadDiff::default(),
+        }
+    }
+
+    /// How many things differ: each head's rows, the policy, each swap.
+    fn change_count(&self) -> usize {
+        let heads: usize = self
+            .profile
+            .heads
+            .iter()
+            .filter_map(|h| Some(HeadDiff::of(h, self.stored_head(&h.connector_hint)?).count()))
+            .sum();
+        let policy = usize::from(self.profile.extra_output_policy != self.stored.extra_output_policy);
+        let (now, then) = (swap_set(&self.profile.head_swaps), swap_set(&self.stored.head_swaps));
+        let swaps = now.iter().filter(|p| !then.contains(p)).count() + then.iter().filter(|p| !now.contains(p)).count();
+        heads + policy + swaps
     }
 }
 
@@ -491,11 +773,13 @@ impl LayoutEditor {
 pub struct ProfileInfo {
     pub id: String,
     pub name: String,
-    pub head_count: u32,
-    pub last_used: String,
+    /// Its screens, said as a person would ("Dell U2723QE and Built-in
+    /// screen"). `None` when displayd did not say: a row with no hint, never
+    /// one that claims an empty layout.
+    pub screens: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoadedState {
     profiles: Vec<ProfileInfo>,
     current_fingerprint: String,
@@ -506,90 +790,249 @@ pub struct LoadedState {
     current_profile: String,
 }
 
+impl std::fmt::Debug for LoadedState {
+    /// How many layouts, never their names.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedState").field("profiles", &self.profiles.len()).finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SignalKind {
-    ProfileApplied { id: String, name: String, tier: String },
+    /// Which layout, and how it was matched. The layout's name is not carried:
+    /// a name a person typed is read from the layouts, not from a signal.
+    ProfileApplied { id: String, tier: String },
     NewTopologySeen { summary: String },
     RevertPending { seconds: u32 },
     RevertResolved { reverted: bool },
 }
 
+/// Why a call to displayd came back with nothing, which is three different
+/// things to say: it is not running, it did not answer, or it answered no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    NotRunning,
+    NotAnswering,
+    Refused,
+}
+
+/// A failed call: what it means ([`Why`]) and displayd's or zbus's own words
+/// for it, which are for the dim config line and never for the page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    why: Why,
+    text: String,
+}
+
+impl Failure {
+    fn refused(text: impl Into<String>) -> Self {
+        Failure { why: Why::Refused, text: text.into() }
+    }
+
+    fn not_answering(text: impl Into<String>) -> Self {
+        Failure { why: Why::NotAnswering, text: text.into() }
+    }
+
+    fn from_zbus(e: &zbus::Error) -> Self {
+        let why = match e {
+            zbus::Error::MethodError(name, _, _) => why_of_error_name(name.as_str()),
+            // No bus to talk to at all.
+            zbus::Error::Address(_) | zbus::Error::InputOutput(_) => Why::NotRunning,
+            _ => Why::Refused,
+        };
+        Failure { why, text: e.to_string() }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// A bare text is a refusal: it is what a test or a parse says.
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Failure::refused(text)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        Failure::refused(text)
+    }
+}
+
+/// What a D-Bus error name says about the service: nobody owns the name (not
+/// running), or somebody said no. Collapsing the two would put "no screen
+/// settings" on a machine whose display service is stopped.
+fn why_of_error_name(name: &str) -> Why {
+    if name.ends_with(".ServiceUnknown") || name.ends_with(".NameHasNoOwner") {
+        Why::NotRunning
+    } else if name.ends_with(".NoReply") || name.ends_with(".Timeout") || name.ends_with(".TimedOut") {
+        Why::NotAnswering
+    } else {
+        Why::Refused
+    }
+}
+
+/// What the last read of displayd said about displayd.
+#[derive(Debug, Clone, PartialEq)]
+enum Service {
+    /// Nothing has come back yet: the page draws its title and nothing else.
+    Unknown,
+    Running,
+    /// It is not there: the rows become one sentence.
+    NotRunning,
+    /// It is there and did not answer this time: the rows from the last
+    /// answer stay, and nothing claims what is in use.
+    NotAnswering,
+    /// It answered, and what it answered was no: its own settings could not
+    /// be read.
+    Unreadable(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// Read the layouts again (Ctrl+R, opening the page).
     Refresh,
-    Loaded(Result<LoadedState, String>),
+    /// An answer, with the generation it was asked under.
+    Loaded(u64, Result<LoadedState, Failure>),
+    /// Which of this module's pages is on screen, if either.
+    Viewing(Option<Page>),
+    /// A link row: another page.
+    Open(Page),
+    /// Use a saved layout: displayd applies it, and its countdown starts.
     Apply(String),
-    Applied(String, Result<(), String>),
-    RenameStart(String, String),
-    RenameInput(String),
+    Applied(String, Result<(), Failure>),
+    /// A saved layout's row was pressed: its dialog.
+    OpenLayout(String),
+    RenameInput(Typed),
     RenameSubmit,
     RenameCancelled,
-    Renamed(Result<(), String>),
-    ToggleAdvanced,
-    DeleteStart(String),
-    DeleteConfirm,
-    DeleteCancel,
-    Deleted(Result<(), String>),
+    Renamed(Result<(), Failure>),
+    /// The dialog's Forget: acts at once and closes the dialog.
+    ForgetNow,
+    Forgotten(String, Result<(), Failure>),
     KeepLayout,
     RevertLayoutNow,
-    RevertActionDone(Result<(), String>),
+    RevertActionDone(Result<(), Failure>),
     /// One tick of the revert countdown.
     RevertTick,
     /// What the provisional change changed, as the daemon describes it.
     RevertChanges(Vec<String>),
     SignalReceived(SignalKind),
-    ToggleOtherProfiles,
-    EditLayout(String),
-    LayoutLoaded(Result<ProfileDetail, String>),
+    /// The layout in use, read for the editor: the generation it was asked
+    /// under, and what it said.
+    LayoutLoaded(u64, Result<ProfileDetail, Failure>),
     /// The daemon's answer for the current layout's monitors: which request
     /// it answers, which layout, and what it said. Home's, and nobody else's.
-    CurrentLayoutRead(u64, String, Result<ProfileDetail, String>),
+    CurrentLayoutRead(u64, String, Result<ProfileDetail, Failure>),
     SelectHead(String),
     ModesLoaded(String, Vec<(i32, i32, i32, bool)>),
     HeadDragMoved(String, i32, i32),
-    FieldX(String),
-    FieldY(String),
     FieldWidth(String),
     FieldHeight(String),
     FieldRefresh(String),
     FieldScale(String),
     FieldTransform(String),
-    SwapSelectA(String),
-    SwapSelectB(String),
-    ToggleSwap,
-    SwapToggled(Result<ProfileDetail, String>),
-    SetPolicy(String),
-    PolicySet(Result<ProfileDetail, String>),
-    /// Save & Apply: hand the edited layout to the daemon. The only
-    /// thing that changes what is on screen — see
-    /// [`LayoutEditor::unapplied`].
+    /// Swap the two identical screens' settings: staged, with the layout.
+    SwapThem,
+    /// What to do with another screen that is plugged in: staged.
+    PolicyChosen(String),
+    /// Apply: hand the draft to the daemon. The only thing that changes what
+    /// is on screen — see [`LayoutEditor::is_dirty`].
     ApplyEditor,
-    /// Throw the edits away and reload what is on disk.
+    /// Throw the edits away.
     DiscardEdits,
-    LayoutSaved(Result<(), String>),
+    LayoutSaved(Result<(), Failure>),
     ResolutionSelected(ResolutionOption),
     RefreshSelected(RefreshOption),
-    ToggleWarnings,
+    /// Start the display service: acts at once.
+    StartService,
+    /// Whether the unit is installed (`None`: could not be asked).
+    UnitChecked(Option<bool>),
+    ServiceStarted(Result<(), String>),
+    /// A moment after a start that worked: the service has had time to take
+    /// its name on the bus.
+    StartSettled,
+    /// The "Went back" note's time is up (the generation it was shown under).
+    WentBackExpired(u64),
     ImportFromConfig,
     ImportEvaluated((hyprforge_lua_import::ImportResult, Vec<LiveHead>)),
     /// Tick an entry that resolves to a connected display.
     ImportToggle(usize, bool),
     /// Write the checked entries' geometry into the current profile.
     ImportApply,
-    ImportApplied(Result<(), String>),
+    ImportApplied(Result<(), Failure>),
     ImportClose,
+    /// Outline a row, for a search result or a dialog that has just closed.
+    Highlight(DisplayRow),
+    HighlightEnded(Instant),
 }
 
-/// A profile delete the user has asked for but not yet confirmed.
-struct PendingDelete {
-    id: String,
-    body: String,
-    detail: String,
+/// A row a search result or a closing dialog can outline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DisplayRow {
+    Scale,
+    Resolution,
+    RefreshRate,
+    Orientation,
+    /// "When another screen is plugged in".
+    Policy,
+    /// A saved layout's row.
+    Layout(String),
+    /// Whatever row the dialog that has just closed came from: the module
+    /// knows which, and says so when the outline is drawn.
+    Closed,
 }
+
+/// The page a message opens, if it opens one.
+pub(crate) fn opens(message: &Message) -> Option<Page> {
+    match message {
+        Message::Open(page) => Some(*page),
+        _ => None,
+    }
+}
+
+/// The dialog of a saved layout: its name as typed, and where the verb is.
+struct RenameForm {
+    id: String,
+    /// What the dialog is titled: the layout's name when the card opened,
+    /// not as it is being typed.
+    title: String,
+    name: String,
+    /// Rename is on its way to displayd.
+    busy: bool,
+    /// displayd said no, and the dialog stays.
+    refused: Option<String>,
+}
+
+impl std::fmt::Debug for RenameForm {
+    /// How much was typed — never what: nothing typed is printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenameForm").field("name", &format_args!("<{} chars>", self.name.chars().count())).finish_non_exhaustive()
+    }
+}
+
+/// Why Save cannot be pressed for `name`, if it cannot: nothing typed, or
+/// another layout already has the name. A layout keeps its own name.
+fn name_problem(name: &str, id: &str, profiles: &[ProfileInfo]) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some(NEEDS_A_NAME);
+    }
+    let taken = profiles.iter().any(|p| p.id != id && p.name.trim().to_lowercase() == name.to_lowercase());
+    taken.then_some(NAME_TAKEN)
+}
+
+/// The password-free question "where does the cursor start": the Name field.
+static NAME_ID: std::sync::LazyLock<iced::widget::Id> = std::sync::LazyLock::new(|| iced::widget::Id::new("saved-layout-name"));
 
 pub struct DisplaysModule {
-    connected: bool,
-    error: Option<String>,
+    service: Service,
+    /// Which read of the layouts is the one whose answer counts.
+    load_gen: u64,
     profiles: Vec<ProfileInfo>,
     current_fingerprint: String,
     /// The profile the daemon actually matched/applied, tracked from the
@@ -599,10 +1042,8 @@ pub struct DisplaysModule {
     current_profile_id: Option<String>,
     /// The monitors that are switched on in the *current* layout, read from
     /// the daemon for that profile and kept with its id. Home reads this,
-    /// not the editor: the editor may hold another saved profile (Edit on
-    /// any row replaces it) or unsaved changes, and neither is what is on
-    /// the desk. Only [`Message::CurrentLayoutRead`] writes it, so editing
-    /// another profile never can.
+    /// not the editor: the editor may hold unsaved changes, and neither is
+    /// what is on the desk. Only [`Message::CurrentLayoutRead`] writes it.
     current_monitors: Option<(String, Vec<crate::states::Monitor>)>,
     /// Which request for the current layout's monitors is the one whose
     /// answer counts: bumped on each, so a late answer for an earlier one —
@@ -614,14 +1055,18 @@ pub struct DisplaysModule {
     /// not the layout before.
     current_silent: bool,
     competing_monitor_rules: Vec<String>,
-    renaming: Option<(String, String)>,
-    /// A delete awaiting confirmation. Holds pre-rendered strings because
-    /// `confirm_dialog` borrows them for the dialog's lifetime, and the
-    /// wording differs for the connected topology (which gets re-learned).
-    deleting: Option<PendingDelete>,
+    /// Use is asking displayd for this layout: a second press does nothing.
+    using: Option<String>,
+    /// The layout a Use was refused for, said on its row.
+    use_failed: Option<String>,
+    /// A Forget is on its way; a second does nothing.
+    forgetting: Option<String>,
+    /// The layout a Forget was refused for, said on its row.
+    forget_failed: Option<String>,
+    renaming: Option<RenameForm>,
     /// Seconds left before the daemon rolls back a provisional display
     /// change. `None` means nothing is pending. The daemon owns the real
-    /// deadline — this is only what the banner counts down, so a stalled or
+    /// deadline — this is only what the prompt counts down, so a stalled or
     /// killed GUI can't keep a bad layout alive.
     revert_seconds_left: Option<u32>,
     /// How long the countdown was when it started, so the prompt can
@@ -630,39 +1075,47 @@ pub struct DisplaysModule {
     revert_seconds_total: Option<u32>,
     /// What the provisional change changed, one line per output, so the
     /// prompt can say what it is asking about. Empty until the daemon
-    /// answers, and for a daemon too old to (the prompt then asks as it
-    /// always did). Cleared with `revert_seconds_left`.
+    /// answers, and for a daemon too old to. Cleared with `revert_seconds_left`.
     revert_changes: Vec<String>,
-    /// Whether the rarely-used per-head controls (numeric position, output
-    /// policy, head swaps) are expanded. Collapsed on open.
-    show_advanced: bool,
-    /// Whether the competing-`hl.monitor()` warning is expanded. It's a
-    /// standing condition, not news, so it sits collapsed at the bottom
-    /// rather than shouting above the controls every visit.
-    show_warnings: bool,
+    /// The generation of the "Went back to the old settings" note that is
+    /// showing, if one is. Never set by Keep: the countdown was the question
+    /// and Keep answers it, with nothing left to say or to undo.
+    went_back: Option<u64>,
+    went_back_gen: u64,
     last_event: Option<String>,
-    /// Managing every stored profile (not just the one loaded in the
-    /// editor) is the power-user case — collapsed by default.
-    show_other_profiles: bool,
-    /// The profile currently shown in the canvas/property panel. Starts
-    /// out following `current_profile_id` automatically; once the user
-    /// explicitly picks a different profile to edit (via `EditLayout`),
-    /// it stops following so an unrelated apply/auto-learn elsewhere
-    /// can't yank their in-progress edit out from under them.
+    /// The layout in use, as the page edits it. Follows `current_profile_id`
+    /// until a draft waits, and then is never replaced under it.
     editor: Option<LayoutEditor>,
-    /// Which Hyprland config the user has, for the `monitors.lua` fallback
-    /// setup banner. Unlike Window Rules/Shortcuts, nothing here blocks on
-    /// this — Displays works fully without it, since the daemon applies
-    /// layouts live regardless. This only controls whether the daemon's
-    /// generated `monitors.lua` is actually sourced by Hyprland, i.e.
-    /// whether a layout survives the daemon simply not running.
+    /// Which read of the editor's layout is the one whose answer counts:
+    /// bumped by each request and by each edit, so a late answer can neither
+    /// replace a newer one nor a draft.
+    editor_gen: u64,
+    /// The draft being written: what `stored` becomes if the write works,
+    /// so an edit made meanwhile stays waiting.
+    applying: Option<ProfileDetail>,
+    /// Apply was refused: the draft is kept and this is displayd's own text.
+    failure: Option<Failure>,
+    /// Whether the display service's unit is installed: `None` is not known.
+    unit_installed: Option<bool>,
+    unit_asking: bool,
+    starting: bool,
+    start_failed: bool,
+    /// The read asked a moment after a start worked: its answer says whether
+    /// the service came up.
+    settling: Option<u64>,
+    /// The seam to `systemctl --user`: a fake in every test.
+    units: Arc<dyn UserUnits>,
+    highlight: Option<Highlighted<DisplayRow>>,
+    /// The layout whose dialog has just closed, to outline its row.
+    closed_on: Option<String>,
+    /// Which Hyprland config the user has, for the `monitors.lua` fallback.
+    /// Unlike Window Rules/Shortcuts, nothing here blocks on this — Displays
+    /// works fully without it, since the daemon applies layouts live
+    /// regardless. This only controls whether the daemon's generated
+    /// `monitors.lua` is actually sourced by Hyprland, i.e. whether a layout
+    /// survives the daemon simply not running.
     config: HyprConfig,
-    /// Only meaningful when `config` is [`HyprConfig::Lua`].
-    setup_plan: SetupPlan,
-    /// Separate from `error` deliberately: `error` reflects live D-Bus/
-    /// daemon connectivity and gets reset on every successful `Loaded`,
-    /// which would otherwise wipe out a setup failure noticed once at
-    /// startup before the user ever saw it.
+    /// Why setting up that fallback failed, said on the config-names line.
     setup_error: Option<String>,
     /// `None` when no import is in progress or under review.
     import_review: Option<ImportState>,
@@ -801,6 +1254,7 @@ impl ImportSummary {
     }
 }
 
+
 impl DisplaysModule {
     /// Asks the daemon for the current layout's monitors, unless they are
     /// already held (or already being asked for) — or always when `force`,
@@ -823,14 +1277,18 @@ impl DisplaysModule {
     }
 
     /// The monitors that are on, for Home: the current layout's, as the
-    /// daemon last described it. `NotRunning` once the daemon has failed to answer;
-    /// `Pending` before it has answered, before the current layout has been
-    /// read, and after a different layout became current until that one is
-    /// read — nothing, rather than the previous layout's screens.
+    /// daemon last described it. `NotRunning` once the daemon is known not to
+    /// be there; `Silent` when it is there and did not answer, or answered
+    /// no; `Pending` before it has answered, before the current layout has
+    /// been read, and after a different layout became current until that one
+    /// is read — nothing, rather than the previous layout's screens.
     pub(crate) fn reading(&self) -> crate::states::Reading<Vec<crate::states::Monitor>> {
         use crate::states::Reading;
-        if !self.connected {
-            return if self.error.is_some() { Reading::NotRunning } else { Reading::Pending };
+        match self.service {
+            Service::Unknown => return Reading::Pending,
+            Service::NotRunning => return Reading::NotRunning,
+            Service::NotAnswering | Service::Unreadable(_) => return Reading::Silent,
+            Service::Running => {}
         }
         if self.current_silent {
             return Reading::Silent;
@@ -841,54 +1299,13 @@ impl DisplaysModule {
         }
     }
 
-    /// What the offscreen render shows of the layout editor: a desk with
-    /// an external monitor and a built-in panel, the built-in one
-    /// selected, Advanced open. `with_modes` false is the daemon not
-    /// listing the panel's modes, which draws the custom-resolution
-    /// fields. Invented; the messages go straight to `update` and the
-    /// tasks they return are dropped, so nothing asks displayd.
-    #[cfg(test)]
-    pub(crate) fn render_fixture(&mut self, with_modes: bool) {
-        let head = |make: &str, model: &str, hint: &str, x: i32, w: i32, h: i32, mhz: i32, scale: f64| {
-            serde_json::json!({
-                "make": make, "model": model, "serial": "0", "connector_hint": hint,
-                "x": x, "y": 0, "width": w, "height": h, "refresh_mhz": mhz,
-                "scale": scale, "transform": "normal", "enabled": true,
-            })
-        };
-        let detail: ProfileDetail = serde_json::from_value(serde_json::json!({
-            "id": "fixture",
-            "name": "Home desk",
-            "extra_output_policy": "extend_right",
-            "head_swaps": [],
-            "head": [
-                head("Dell Inc.", "Dell U2723QE", "DP-2", 0, 2560, 1440, 59951, 1.0),
-                head("BOE", "Built-in", "eDP-1", 2560, 2560, 1600, 165000, 1.6),
-            ],
-        }))
-        .expect("the fixture is a profile");
-        self.connected = true;
-        self.profiles = vec![ProfileInfo {
-            id: "fixture".into(),
-            name: "Home desk".into(),
-            head_count: 2,
-            last_used: "today".into(),
-        }];
-        self.current_profile_id = Some("fixture".into());
-        let _ = self.read_current_layout(true);
-        let _ = self.update(Message::CurrentLayoutRead(self.current_gen, "fixture".into(), Ok(detail.clone())));
-        let _ = self.update(Message::LayoutLoaded(Ok(detail)));
-        let _ = self.update(Message::SelectHead("eDP-1".into()));
-        if with_modes {
-            let _ = self.update(Message::ModesLoaded(
-                "eDP-1".into(),
-                vec![(2560, 1600, 165000, true), (2560, 1600, 60000, false), (1920, 1200, 60000, false)],
-            ));
-        }
-        self.show_advanced = true;
+    pub fn new() -> (Self, Task<Message>) {
+        Self::with_units(Arc::new(SystemdUser))
     }
 
-    pub fn new() -> (Self, Task<Message>) {
+    /// As [`DisplaysModule::new`], with `units` standing for `systemctl
+    /// --user` — what every test puts a fake behind.
+    pub(crate) fn with_units(units: Arc<dyn UserUnits>) -> (Self, Task<Message>) {
         // Through the shared bootstrap, like every other module that
         // owns a require line. This was a hand-copy of it, and the copy
         // had drifted in the one way that matters: it wrote the
@@ -914,36 +1331,52 @@ impl DisplaysModule {
                 ),
             },
         );
-        let (config, setup_plan, error) = (setup.config, setup.plan, setup.error);
-        (
-            DisplaysModule {
-                connected: false,
-                error: None,
-                setup_error: error,
-                profiles: Vec::new(),
-                current_fingerprint: String::new(),
-                current_profile_id: None,
-                current_monitors: None,
-                current_gen: 0,
-                current_fetching: None,
-                current_silent: false,
-                competing_monitor_rules: Vec::new(),
-                renaming: None,
-                deleting: None,
-                revert_seconds_left: None,
-                revert_seconds_total: None,
-                revert_changes: Vec::new(),
-                show_advanced: false,
-                show_warnings: false,
-                last_event: None,
-                show_other_profiles: false,
-                editor: None,
-                config,
-                setup_plan,
-                import_review: None,
-            },
-            Task::perform(load(), Message::Loaded),
-        )
+        let mut module = Self::fresh(units, setup.config, setup.error);
+        let task = module.load();
+        (module, task)
+    }
+
+    /// A module that has asked nothing yet, with the config and the seam to
+    /// `systemctl` it is given. The one place a module's fields are listed.
+    fn fresh(units: Arc<dyn UserUnits>, config: HyprConfig, setup_error: Option<String>) -> Self {
+        DisplaysModule {
+            service: Service::Unknown,
+            load_gen: 0,
+            profiles: Vec::new(),
+            current_fingerprint: String::new(),
+            current_profile_id: None,
+            current_monitors: None,
+            current_gen: 0,
+            current_fetching: None,
+            current_silent: false,
+            competing_monitor_rules: Vec::new(),
+            using: None,
+            use_failed: None,
+            forgetting: None,
+            forget_failed: None,
+            renaming: None,
+            revert_seconds_left: None,
+            revert_seconds_total: None,
+            revert_changes: Vec::new(),
+            went_back: None,
+            went_back_gen: 0,
+            last_event: None,
+            editor: None,
+            editor_gen: 0,
+            applying: None,
+            failure: None,
+            unit_installed: None,
+            unit_asking: false,
+            starting: false,
+            start_failed: false,
+            settling: None,
+            units,
+            highlight: None,
+            closed_on: None,
+            config,
+            setup_error,
+            import_review: None,
+        }
     }
 
     /// Seconds left before the daemon rolls back a provisional change, or
@@ -963,113 +1396,1331 @@ impl DisplaysModule {
         &self.revert_changes
     }
 
+    /// Reads the layouts again. Each read has its own generation, so one asked
+    /// before another finished is dropped when it arrives.
+    fn load(&mut self) -> Task<Message> {
+        self.load_gen += 1;
+        let generation = self.load_gen;
+        Task::perform(read_layouts(), move |result| Message::Loaded(generation, result))
+    }
+
+    /// Asks the editor's layout of displayd, under a fresh generation: any
+    /// answer still on its way for an earlier request is then dropped.
+    fn request_editor(&mut self, id: String) -> Task<Message> {
+        self.editor_gen += 1;
+        let generation = self.editor_gen;
+        Task::perform(load_profile(id), move |result| Message::LayoutLoaded(generation, result))
+    }
+
+    /// Makes the editor show the layout in use — unless a draft waits, which
+    /// is **never replaced, and never applied, by a layout arriving from
+    /// displayd**: a screen plugged in, or another program changing things,
+    /// does not take away what the person has set up and does not put it on
+    /// screen. (D4 says more to them about it; until then the draft just
+    /// stays, and Apply still writes it into the layout it was made for.)
+    /// `force` reads again even when the editor already shows that layout,
+    /// for a layout that may have changed under the same id.
+    fn follow_current(&mut self, force: bool) -> Task<Message> {
+        let Some(id) = self.current_profile_id.clone() else { return Task::none() };
+        match &self.editor {
+            None => self.request_editor(id),
+            Some(editor) if editor.is_dirty() => Task::none(),
+            Some(editor) if editor.profile.id != id || force => self.request_editor(id),
+            Some(_) => Task::none(),
+        }
+    }
+
+    /// A change to the draft: whatever was said about the last Apply or the
+    /// last revert is not about this, and an editor read still on its way is
+    /// older than what the person just did.
+    fn edited(&mut self) {
+        self.editor_gen += 1;
+        self.failure = None;
+        self.went_back = None;
+    }
+
     /// Applies one edit to the selected head, then records that the
     /// layout on screen is no longer what the compositor is running.
-    ///
-    /// Six text fields and two dropdowns each did these three steps in
-    /// their own arm: write the field, `commit_selected_head`, mark.
-    /// Either of the last two is silently omissible, and omitting the
-    /// mark means an edit that never offers Save & Apply.
-    fn edit(&mut self, change: impl FnOnce(&mut LayoutEditor)) -> Task<Message> {
+    fn edit(&mut self, change: impl FnOnce(&mut LayoutEditor)) {
         if let Some(editor) = &mut self.editor {
             change(editor);
             commit_selected_head(editor);
         }
-        self.mark_unapplied()
+        self.edited();
     }
 
-    /// Records that the layout on screen is no longer what the
-    /// compositor is running.
-    ///
-    /// This used to schedule an apply 700ms after edits stopped — see
-    /// [`LayoutEditor::unapplied`] for why it does not any more. It
-    /// returns a `Task` so the call sites read unchanged; there is
-    /// nothing to do but remember.
-    fn mark_unapplied(&mut self) -> Task<Message> {
-        if let Some(editor) = &mut self.editor {
-            editor.unapplied = true;
-            // A stale "applied" line under an edited layout says the
-            // opposite of what is true.
-            editor.status = None;
-        }
-        Task::none()
-    }
-
-    /// Hands the editor's layout to the daemon — Save & Apply, and the
-    /// only thing that changes what is on screen.
-    fn apply_editor(&mut self) -> Task<Message> {
-        let Some(editor) = &self.editor else {
+    /// Asks systemd whether the display service's unit is installed, once per
+    /// time the service turns out not to be running: Start it is drawn only
+    /// when this has said yes.
+    fn ask_unit(&mut self) -> Task<Message> {
+        if self.unit_asking || self.unit_installed.is_some() {
             return Task::none();
-        };
-        let heads: Vec<HeadGeometry> = editor
-            .profile
-            .heads
-            .iter()
-            .map(|h| {
-                (
-                    h.connector_hint.clone(),
-                    h.x,
-                    h.y,
-                    h.width,
-                    h.height,
-                    h.refresh_mhz,
-                    h.scale,
-                    h.transform.clone(),
-                )
-            })
-            .collect();
-        let is_current = self.current_profile_id.as_ref() == Some(&editor.profile.id);
+        }
+        self.unit_asking = true;
+        let units = Arc::clone(&self.units);
         Task::perform(
-            save_geometry(editor.profile.id.clone(), heads, is_current),
-            Message::LayoutSaved,
+            async move { tokio::task::spawn_blocking(move || units.installed(DISPLAYD_UNIT)).await.unwrap_or(None) },
+            Message::UnitChecked,
         )
     }
 
-    /// Loads `current_profile_id` into the editor, but only if nothing is
-    /// loaded there yet — see the `editor` field doc for why this doesn't
-    /// run unconditionally on every update.
-    fn maybe_autoload_editor(&self) -> Task<Message> {
-        if self.editor.is_none() {
-            if let Some(id) = &self.current_profile_id {
-                return Task::perform(load_profile(id.clone()), Message::LayoutLoaded);
+    /// The layout in use's name, if the layouts have been read and say which.
+    fn in_use_name(&self) -> Option<&str> {
+        let id = self.current_profile_id.as_deref()?;
+        self.profiles.iter().find(|p| p.id == id).map(|p| p.name.as_str())
+    }
+
+    fn fetch_modes_task(hint: String) -> Task<Message> {
+        Task::perform(fetch_modes(hint.clone()), move |modes| Message::ModesLoaded(hint.clone(), modes))
+    }
+
+    /// Whether the policy on the Saved layouts page is not what is stored: the
+    /// dot on the link to it.
+    pub(crate) fn saved_layouts_has_changes(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.profile.extra_output_policy != e.stored.extra_output_policy)
+    }
+
+    /// Whether this module's draft has anything waiting: the bar's question,
+    /// and the dot on Displays and on Devices.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.editor.as_ref().is_some_and(LayoutEditor::is_dirty)
+    }
+
+    /// Whether `row` is outlined now: a search result has just opened on it, or
+    /// the dialog that came from it has just closed. For the shell's tests.
+    #[cfg(test)]
+    pub(crate) fn is_outlined(&self, row: DisplayRow) -> bool {
+        reveal::is_outlined(&self.highlight, row, Instant::now())
+    }
+
+    /// Whether the Rename dialog is open.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    // --- the two pages ------------------------------------------------------
+
+    /// Displays: the links to Saved layouts and Night light at the top, then
+    /// the arrangement and a screen's rows — or, while the display service
+    /// is not there, the one sentence that says so and the button that starts
+    /// it. The Night light link says nothing yet (N1 gives it its words);
+    /// `night_waiting` is its dot.
+    pub(crate) fn displays_page(&self, scale: FontScale, names: bool, night_waiting: bool, now: Instant) -> Element<'_, Message> {
+        // The review of the person's own config is shown in place of the page
+        // while it is open.
+        if let Some(review) = &self.import_review {
+            return self.import_review_view(review, scale);
+        }
+        let mut blocks: Vec<Element<'_, Message>> = Vec::new();
+        let mut links: Vec<Element<'_, Message>> = Vec::new();
+        links.extend(self.saved_layouts_link(scale));
+        links.push(LinkRow::new(Page::NightLight.title(), Message::Open(Page::NightLight), scale).waiting(night_waiting).into());
+        blocks.push(setting_list(links).into());
+        match &self.service {
+            Service::Unknown => {}
+            Service::NotRunning => blocks.push(setting_list(vec![self.not_running_row(scale)]).into()),
+            Service::Unreadable(why) => blocks.push(setting_list(vec![self.unreadable_row(why, scale, names)]).into()),
+            Service::Running | Service::NotAnswering => {
+                blocks.extend(self.failure_row(scale, names));
+                if let Some(editor) = &self.editor {
+                    if editor.shows_arrangement() {
+                        blocks.push(self.arrangement(editor));
+                    }
+                    blocks.push(setting_list(self.screen_rows(editor, scale, names, now)).into());
+                }
+                let mut tail: Vec<Element<'_, Message>> = Vec::new();
+                tail.extend(self.competing_row(scale, names));
+                // D5: Bring in is the review of the person's own config, a row
+                // that is always there until D5 makes it an offer that appears
+                // only when the config has something to bring in.
+                if self.service == Service::Running {
+                    tail.push(
+                        SettingRow::new(BRING_IN, scale)
+                            .control(secondary_button("Bring in").on_press(Message::ImportFromConfig))
+                            .into(),
+                    );
+                }
+                if !tail.is_empty() {
+                    blocks.push(setting_list(tail).into());
+                }
+                if names {
+                    blocks.extend(self.names_line(scale));
+                }
             }
         }
-        Task::none()
+        column(blocks).spacing(scale.apply(24.0)).width(Length::Fill).into()
     }
 
-    fn profile_row(&self, p: &ProfileInfo, scale: FontScale, is_current: bool) -> Element<'_, Message> {
-        let name = if is_current {
-            format!("{} (current)", p.name)
-        } else {
-            p.name.clone()
+    /// Saved layouts: a row for each layout this computer remembers, and what
+    /// to do with another screen that is plugged in.
+    pub(crate) fn saved_layouts_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
+        let rows: Vec<Element<'_, Message>> = match &self.service {
+            Service::Unknown => Vec::new(),
+            Service::NotRunning => vec![self.not_running_row(scale)],
+            Service::Unreadable(why) => vec![self.unreadable_row(why, scale, names)],
+            Service::Running | Service::NotAnswering => {
+                let mut rows: Vec<Element<'_, Message>> =
+                    self.profiles.iter().map(|p| self.layout_row(p, scale, names, now)).collect();
+                if let Some(editor) = &self.editor {
+                    rows.push(self.policy_row(editor, scale, now));
+                }
+                rows
+            }
         };
-        let info = column![
-            scaled_text(name, BASE_TEXT_SIZE, scale),
-            meta_text(
-                format!("{} head(s) · last used {}", p.head_count, p.last_used),
-                12.0,
+        let mut blocks: Vec<Element<'_, Message>> = Vec::new();
+        blocks.extend(self.failure_row(scale, names));
+        blocks.push(setting_list(rows).into());
+        column(blocks).spacing(scale.apply(24.0)).width(Length::Fill).into()
+    }
+
+    /// The link to Saved layouts: with two or more layouts, saying which is in
+    /// use — and saying nothing of it while displayd is not answering.
+    fn saved_layouts_link(&self, scale: FontScale) -> Option<Element<'_, Message>> {
+        if !matches!(self.service, Service::Running | Service::NotAnswering) || self.profiles.len() < 2 {
+            return None;
+        }
+        let mut link = LinkRow::new(Page::SavedLayouts.title(), Message::Open(Page::SavedLayouts), scale)
+            .waiting(self.saved_layouts_has_changes());
+        if self.service == Service::Running {
+            if let Some(name) = self.in_use_name() {
+                link = link.value(name);
+            }
+        }
+        Some(link.into())
+    }
+
+    /// The one row that stands for every screen row while displayd is not
+    /// there: no program name and no command. Start it only when the unit is
+    /// known to be installed.
+    fn not_running_row(&self, scale: FontScale) -> Element<'_, Message> {
+        let mut row = SettingRow::new(NOT_RUNNING, scale);
+        if self.start_failed {
+            row = row.hint(hint_text(COULDNT_START, scale).color(theme::warning()));
+        }
+        if self.unit_installed == Some(true) {
+            row = row.control(
+                secondary_button("Start it").on_press_maybe((!self.starting).then_some(Message::StartService)),
+            );
+        }
+        row.into()
+    }
+
+    /// displayd is there and cannot read its own settings: one row, and what
+    /// it said only for someone who asked to see config names.
+    fn unreadable_row(&self, why: &str, scale: FontScale, names: bool) -> Element<'_, Message> {
+        let mut row = SettingRow::new(UNREADABLE, scale);
+        if names {
+            row = row.hint(config_line(why.lines().next().unwrap_or_default().to_string(), scale));
+        }
+        row.into()
+    }
+
+    /// Apply was refused: said in words at the top, the draft kept.
+    fn failure_row(&self, scale: FontScale, names: bool) -> Option<Element<'_, Message>> {
+        let failure = self.failure.as_ref()?;
+        let mut row = SettingRow::new(COULDNT_CHANGE, scale);
+        if names {
+            row = row.hint(config_line(failure.text.lines().next().unwrap_or_default().to_string(), scale));
+        }
+        Some(setting_list(vec![row.into()]).into())
+    }
+
+    /// The person's own config sets screens too: one row, the files only on the
+    /// config-names line.
+    fn competing_row(&self, scale: FontScale, names: bool) -> Option<Element<'_, Message>> {
+        if self.competing_monitor_rules.is_empty() {
+            return None;
+        }
+        let mut lines: Vec<Element<'_, Message>> = vec![hint_text(MAY_UNDO, scale).color(theme::warning()).into()];
+        if names {
+            lines.push(config_line(self.competing_monitor_rules.join(", "), scale).into());
+        }
+        Some(SettingRow::new(CONFIG_ALSO_SETS, scale).hint(column(lines).spacing(2.0)).into())
+    }
+
+    /// What only someone who asked for config names reads: displayd's
+    /// fingerprint of the screens, the last thing it said, and why the
+    /// fallback file could not be set up.
+    fn names_line(&self, scale: FontScale) -> Option<Element<'_, Message>> {
+        let mut lines: Vec<String> = Vec::new();
+        if !self.current_fingerprint.is_empty() {
+            lines.push(format!("fingerprint {}", self.current_fingerprint));
+        }
+        lines.extend(self.last_event.clone());
+        lines.extend(super::setup_notice::headline(&self.config, "monitor settings"));
+        lines.extend(self.setup_error.as_ref().map(|e| format!("monitors.lua: {e}")));
+        if lines.is_empty() {
+            return None;
+        }
+        Some(column(lines.into_iter().map(|l| config_line(l, scale).into()).collect::<Vec<Element<'_, Message>>>()).spacing(2.0).into())
+    }
+
+    /// The arrangement, drawn only with two or more screens.
+    fn arrangement(&self, editor: &LayoutEditor) -> Element<'_, Message> {
+        let all = &editor.profile.heads;
+        let heads: Vec<CanvasHead> = all
+            .iter()
+            .map(|h| {
+                // Logical, to match x/y — see `HeadDetail::logical_size`.
+                let (width, height) = h.logical_size();
+                CanvasHead {
+                    connector_hint: h.connector_hint.clone(),
+                    label: screen_name(h, all),
+                    x: h.x,
+                    y: h.y,
+                    width,
+                    height,
+                    enabled: h.enabled,
+                }
+            })
+            .collect();
+        LayoutCanvas::new(heads, editor.selected.clone(), Message::SelectHead, Message::HeadDragMoved).into_element()
+    }
+
+    /// `row`, outlined while a search result or a closing dialog points at it.
+    fn outlined<'a>(&self, row: Element<'a, Message>, which: DisplayRow, now: Instant) -> Element<'a, Message> {
+        reveal::outline(row, reveal::is_outlined(&self.highlight, which, now))
+    }
+
+    /// The rows of the screen the arrangement has selected: which screen
+    /// (with two or more), its scale, resolution, refresh rate and orientation
+    /// — and, for two identical screens, the swap.
+    fn screen_rows<'a>(&'a self, editor: &'a LayoutEditor, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'a, Message>> {
+        let heads = &editor.profile.heads;
+        let Some(selected) = editor.selected_head() else { return Vec::new() };
+        let diff = editor.diff();
+        let config = |line: String| -> Option<Element<'a, Message>> { names.then(|| config_line(line, scale).into()) };
+        let mut rows: Vec<Element<'a, Message>> = Vec::new();
+
+        if heads.len() > 1 {
+            let choices: Vec<HeadChoice> =
+                heads.iter().map(|h| HeadChoice { hint: h.connector_hint.clone(), label: screen_name(h, heads) }).collect();
+            let chosen = choices.iter().find(|c| Some(&c.hint) == editor.selected.as_ref()).cloned();
+            let mut row = SettingRow::new("Screen", scale)
+                .control(dropdown(choices, chosen, |c: HeadChoice| Message::SelectHead(c.hint), ControlWidth::M, scale));
+            if let Some(line) = config(selected.connector_hint.clone()) {
+                row = row.hint(line);
+            }
+            rows.push(row.into());
+        }
+
+        // Scale: the percentages this screen's mode can take.
+        let (scale_options, current) = scale_choices(selected.width, selected.height, &editor.field_scale);
+        let chosen = current.map(|percent| ScaleChoice { percent });
+        let mut row = SettingRow::new("Scale", scale)
+            .control(dropdown(
+                scale_options,
+                chosen,
+                |c: ScaleChoice| Message::FieldScale(format!("{:.4}", c.percent)),
+                ControlWidth::M,
                 scale,
+            ))
+            .waiting(diff.scale);
+        // A lone screen has no Screen row to carry its connector.
+        let mut scale_lines: Vec<Element<'a, Message>> = Vec::new();
+        if heads.len() == 1 {
+            scale_lines.extend(config(selected.connector_hint.clone()));
+        }
+        scale_lines.extend(config(format!("scale = {}", config_number(selected.scale))));
+        if !scale_lines.is_empty() {
+            row = row.hint(column(scale_lines).spacing(2.0));
+        }
+        rows.push(self.outlined(row.into(), DisplayRow::Scale, now));
+
+        // Resolution and refresh rate.
+        let typed = editor.types_its_mode();
+        let (resolution, refresh) = self.mode_controls(editor, typed, scale);
+        let mut resolution_row = SettingRow::new("Resolution", scale).control(resolution).waiting(diff.resolution);
+        if let Some(line) = config(format!("mode = {}x{}@{}", selected.width, selected.height, config_number(selected.refresh_mhz as f64 / 1000.0))) {
+            resolution_row = resolution_row.hint(line);
+        }
+        rows.push(self.outlined(resolution_row.into(), DisplayRow::Resolution, now));
+        rows.push(self.outlined(
+            SettingRow::new("Refresh rate", scale).control(refresh).waiting(diff.refresh).into(),
+            DisplayRow::RefreshRate,
+            now,
+        ));
+
+        // Orientation.
+        let stored_transform = editor.stored_head(&selected.connector_hint).map_or(selected.transform.as_str(), |h| h.transform.as_str());
+        let mut orientation_row = SettingRow::new("Orientation", scale)
+            .control(dropdown(
+                orientation_options(stored_transform),
+                Some(editor.field_transform.clone()),
+                Message::FieldTransform,
+                ControlWidth::M,
+                scale,
+            ))
+            .waiting(diff.orientation);
+        if let Some(line) = config(format!("transform = {}", selected.transform)) {
+            orientation_row = orientation_row.hint(line);
+        }
+        rows.push(self.outlined(orientation_row.into(), DisplayRow::Orientation, now));
+
+        // Two identical screens that got each other's settings.
+        if identical_pair(heads).is_some() {
+            let swapped = swap_set(&editor.profile.head_swaps) != swap_set(&editor.stored.head_swaps);
+            rows.push(
+                SettingRow::new(MIXED_UP, scale)
+                    .control(secondary_button("Swap them").on_press(Message::SwapThem))
+                    .waiting(swapped)
+                    .into(),
+            );
+        }
+        rows
+    }
+
+    /// The resolution and refresh rate controls: dropdowns of what the screen
+    /// reported — the stored mode always among them — or, when it could not
+    /// say, a width and a height and a typed rate.
+    fn mode_controls<'a>(&'a self, editor: &'a LayoutEditor, typed: bool, scale: FontScale) -> (Element<'a, Message>, Element<'a, Message>) {
+        if typed {
+            let resolution = field_pair(
+                text_field("1920", &editor.field_width, ControlWidth::S, scale).on_input(Message::FieldWidth),
+                text_field("1080", &editor.field_height, ControlWidth::S, scale).on_input(Message::FieldHeight),
+                scale,
+            );
+            let refresh = text_field("60", &editor.field_refresh, ControlWidth::S, scale).on_input(Message::FieldRefresh).into();
+            return (resolution, refresh);
+        }
+        let options = mode_options(editor);
+        (
+            dropdown_saying(options.resolutions, options.resolution, "Select a resolution", Message::ResolutionSelected, ControlWidth::M, scale),
+            dropdown_saying(options.refresh_rates, options.refresh, "Select a refresh rate", Message::RefreshSelected, ControlWidth::M, scale),
+        )
+    }
+
+    /// One saved layout: its name and its screens, "In use" on the one that
+    /// is, Use on every other, a chevron because pressing the row opens its
+    /// dialog. A refused Use or Forget is said on the row it was for.
+    fn layout_row<'a>(&'a self, p: &'a ProfileInfo, scale: FontScale, names: bool, now: Instant) -> Element<'a, Message> {
+        let current = self.current_profile_id.as_deref() == Some(p.id.as_str());
+        let mut lines: Vec<Element<'a, Message>> = Vec::new();
+        if let Some(screens) = &p.screens {
+            lines.push(hint_text(screens.clone(), scale).into());
+        }
+        if self.use_failed.as_deref() == Some(p.id.as_str()) {
+            lines.push(hint_text(format!("Couldn't switch to {}", p.name), scale).color(theme::warning()).into());
+        }
+        if self.forget_failed.as_deref() == Some(p.id.as_str()) {
+            lines.push(hint_text(format!("Couldn't forget {}", p.name), scale).color(theme::warning()).into());
+        }
+        if names {
+            lines.push(config_line(p.id.clone(), scale).into());
+        }
+        let mut link = LinkRow::new(p.name.clone(), Message::OpenLayout(p.id.clone()), scale);
+        if !lines.is_empty() {
+            link = link.hint(column(lines).spacing(2.0));
+        }
+        if current {
+            // A claim about what is in use: only while displayd is answering.
+            if self.service == Service::Running {
+                link = link.value(IN_USE);
+            }
+        } else {
+            link = link.trailing(secondary_button("Use").on_press_maybe(self.using.is_none().then(|| Message::Apply(p.id.clone()))));
+        }
+        self.outlined(link.into(), DisplayRow::Layout(p.id.clone()), now)
+    }
+
+    /// "When another screen is plugged in", for the layout in use: staged
+    /// into the draft with the rest of the layout.
+    fn policy_row<'a>(&'a self, editor: &'a LayoutEditor, scale: FontScale, now: Instant) -> Element<'a, Message> {
+        let held = editor.profile.extra_output_policy.clone();
+        let mut options: Vec<PolicyChoice> = POLICIES.iter().map(|(raw, label)| PolicyChoice { raw: (*raw).to_string(), label: (*label).to_string() }).collect();
+        // A policy written by hand that is not one of the three is shown as itself.
+        let chosen = match options.iter().find(|o| o.raw == held) {
+            Some(found) => found.clone(),
+            None => {
+                let own = PolicyChoice { raw: held.clone(), label: held.clone() };
+                options.insert(0, own.clone());
+                own
+            }
+        };
+        let row = SettingRow::new(ANOTHER_SCREEN, scale)
+            .control(dropdown(options, Some(chosen), |c: PolicyChoice| Message::PolicyChosen(c.raw), ControlWidth::M, scale))
+            .waiting(held != editor.stored.extra_output_policy);
+        self.outlined(row.into(), DisplayRow::Policy, now)
+    }
+
+    /// The dialog of the saved layout whose row was pressed: titled with its
+    /// name, one Name row, Cancel and Save, and Forget at the foot's left.
+    /// Save is not pressable for an empty name or another layout's, and says
+    /// why on the row. Rename acts at once (displayd renames), so it never
+    /// raises the bar, and a refusal stays inside the dialog.
+    pub(crate) fn dialog(&self, scale: FontScale, names: bool) -> Option<OpenDialog<'_, Message>> {
+        let form = self.renaming.as_ref()?;
+        let problem = name_problem(&form.name, &form.id, &self.profiles);
+        let mut name = SettingRow::new("Name", scale).control(
+            text_field("Name", &form.name, ControlWidth::M, scale)
+                .id(NAME_ID.clone())
+                .on_input(|text| Message::RenameInput(Typed(text))),
+        );
+        if let Some(problem) = problem.filter(|_| !form.busy) {
+            name = name.hint(hint_text(problem, scale).color(theme::warning()));
+        }
+        let mut card = FormDialog::new(form.title.clone(), Message::RenameCancelled).row(name);
+        card = if form.busy {
+            card.busy("Saving…")
+        } else {
+            card.verb("Save", problem.is_none().then_some(Message::RenameSubmit))
+        };
+        if let Some(why) = &form.refused {
+            card = card.error(COULDNT_RENAME);
+            // The library's words are the dim config line, above the sentence:
+            // the form has no place under it.
+            if names {
+                card = card.body(config_line(why.lines().next().unwrap_or_default().to_string(), scale));
+            }
+        }
+        // Forgetting acts at once; while a rename is on its way it is left alone.
+        if !form.busy {
+            card = card.remove("Forget", Message::ForgetNow);
+        }
+        Some(OpenDialog::new(card))
+    }
+
+    /// What the search can bring into view: the four rows of the screen in use
+    /// and the policy, tagged with the page that draws each. A row that is not
+    /// drawn is not offered, and each reports what is **stored**, as every
+    /// entry does.
+    pub(crate) fn placed_search_entries(&self) -> Vec<(Page, SearchEntry<Message>)> {
+        if !matches!(self.service, Service::Running | Service::NotAnswering) {
+            return Vec::new();
+        }
+        let Some(editor) = &self.editor else { return Vec::new() };
+        let Some(head) = editor.selected.as_deref().and_then(|c| editor.stored_head(c)).or(editor.stored.heads.first()) else {
+            return Vec::new();
+        };
+        let entry = |label: &'static str, shown: String, row: DisplayRow| SearchEntry {
+            label,
+            key: "",
+            value: Some(shown.clone()),
+            shown: Some(shown),
+            reveal: vec![Message::Highlight(row)],
+        };
+        let (options, _) = scale_choices(head.width, head.height, &format!("{:.4}", head.scale * 100.0));
+        let scale_words = options
+            .iter()
+            .find(|c| same_scale(c.percent / 100.0, head.scale) || (c.percent - head.scale * 100.0).abs() < 0.5)
+            .map_or_else(|| ScaleChoice { percent: head.scale * 100.0 }.to_string(), ToString::to_string);
+        let hz = ResolutionOption { width: head.width, height: head.height, preferred: false }.to_string();
+        vec![
+            (Page::Displays, entry("Scale", scale_words, DisplayRow::Scale)),
+            (Page::Displays, entry("Resolution", hz, DisplayRow::Resolution)),
+            (Page::Displays, entry("Refresh rate", RefreshOption { mhz: head.refresh_mhz }.to_string(), DisplayRow::RefreshRate)),
+            (Page::Displays, entry("Orientation", transform_to_label(&head.transform).to_string(), DisplayRow::Orientation)),
+            (
+                Page::SavedLayouts,
+                entry(
+                    ANOTHER_SCREEN,
+                    policy_label(&editor.stored.extra_output_policy),
+                    DisplayRow::Policy,
+                ),
             ),
         ]
-        .spacing(spacing::XS)
-        .width(Length::Fill);
-
-        container(
-            row![
-                info,
-                secondary_button("Edit").on_press(Message::EditLayout(p.id.clone())),
-                secondary_button("Rename")
-                    .on_press(Message::RenameStart(p.id.clone(), p.name.clone())),
-                danger_button("Delete", Message::DeleteStart(p.id.clone())),
-                primary_button("Apply").on_press(Message::Apply(p.id.clone())),
-            ]
-            .spacing(spacing::SM)
-            .align_y(iced::Alignment::Center),
-        )
-        .padding([spacing::SM, 0.0])
-        .into()
     }
 
+}
+
+/// What to do with a screen that is plugged in and that the layout in use
+/// does not cover: the raw policy and what it is called.
+const POLICIES: [(&str, &str); 3] = [
+    ("extend_right", "Put it beside the others"),
+    ("mirror", "Show the same picture"),
+    ("disable", "Leave it off"),
+];
+
+/// What a stored policy is called: its words, or itself when it is one a
+/// hand-written file holds.
+fn policy_label(raw: &str) -> String {
+    POLICIES.iter().find(|(r, _)| *r == raw).map_or_else(|| raw.to_string(), |(_, label)| (*label).to_string())
+}
+
+/// What the Resolution and Refresh rate dropdowns hold, and which entry is
+/// chosen in each.
+struct ModeOptions {
+    resolutions: Vec<ResolutionOption>,
+    resolution: Option<ResolutionOption>,
+    refresh_rates: Vec<RefreshOption>,
+    refresh: Option<RefreshOption>,
+}
+
+/// The selected screen's modes as two dropdowns: its resolutions, largest
+/// first with the preferred one marked, and **only the chosen resolution's**
+/// refresh rates, fastest first. The stored mode is always among them, even
+/// when the live list is not there, so there is never a bare text box on the
+/// common path.
+fn mode_options(editor: &LayoutEditor) -> ModeOptions {
+    let stored = editor.field_width.trim().parse::<i32>().ok().zip(editor.field_height.trim().parse::<i32>().ok());
+    let stored_refresh = editor.field_refresh.trim().parse::<f64>().map(|hz| (hz * 1000.0).round() as i32).ok();
+
+    let mut resolutions: Vec<ResolutionOption> = Vec::new();
+    for m in &editor.available_modes {
+        if let Some(existing) = resolutions.iter_mut().find(|r| r.width == m.width && r.height == m.height) {
+            existing.preferred |= m.preferred;
+        } else {
+            resolutions.push(ResolutionOption { width: m.width, height: m.height, preferred: m.preferred });
+        }
+    }
+    if let Some((w, h)) = stored {
+        if !resolutions.iter().any(|r| r.width == w && r.height == h) {
+            resolutions.push(ResolutionOption { width: w, height: h, preferred: false });
+        }
+    }
+    // Largest first — the order every other display panel uses.
+    resolutions.sort_by_key(|r| std::cmp::Reverse((r.width, r.height)));
+    let resolution = stored.map(|(w, h)| ResolutionOption {
+        width: w,
+        height: h,
+        preferred: resolutions.iter().any(|r| r.width == w && r.height == h && r.preferred),
+    });
+
+    let mut refresh_rates: Vec<RefreshOption> = editor
+        .available_modes
+        .iter()
+        .filter(|m| stored.is_none_or(|(w, h)| m.width == w && m.height == h))
+        .map(|m| RefreshOption { mhz: m.refresh_mhz })
+        .collect();
+    if let Some(mhz) = stored_refresh {
+        if !refresh_rates.iter().any(|r| r.mhz == mhz) {
+            refresh_rates.push(RefreshOption { mhz });
+        }
+    }
+    refresh_rates.sort_by_key(|r| std::cmp::Reverse(r.mhz));
+    refresh_rates.dedup();
+    let refresh = stored_refresh.map(|mhz| RefreshOption { mhz });
+    ModeOptions { resolutions, resolution, refresh_rates, refresh }
+}
+
+#[derive(Debug, Clone)]
+struct PolicyChoice {
+    raw: String,
+    label: String,
+}
+
+impl PartialEq for PolicyChoice {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl std::fmt::Display for PolicyChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// A number as config writes it: no trailing zeros, no trailing point.
+fn config_number(n: f64) -> String {
+    let text = format!("{n:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+impl SettingsModule for DisplaysModule {
+    type Message = Message;
+
+    /// A layout edited and not yet handed to the daemon, counted in the
+    /// things that differ. The same bar on Displays and on Saved layouts: one
+    /// draft, one Apply.
+    fn pending(&self) -> Option<crate::module::Pending<Message>> {
+        let editor = self.editor.as_ref().filter(|e| e.is_dirty())?;
+        Some(crate::module::Pending {
+            summary: pending_label(editor.change_count().max(1)),
+            preview: None,
+            apply: Message::ApplyEditor,
+            discard: Some(Message::DiscardEdits),
+        })
+    }
+
+    /// After a revert, and only then: "Went back to the old settings", with no
+    /// button, for as long as an Undo would have been on offer. **Never an
+    /// Undo, and nothing at all after Keep**: displayd's countdown is this
+    /// page's Undo, and a "Saved · Undo" after Keep would start a second
+    /// countdown for the one question already answered.
+    fn applied(&self) -> Option<Applied<Message>> {
+        self.went_back.map(|_| Applied { summary: WENT_BACK.to_string(), undo: None, why_not: None })
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Refresh => self.load(),
+            // An answer to a read that has since been asked again: dropped.
+            Message::Loaded(generation, _) if generation != self.load_gen => Task::none(),
+            Message::Loaded(generation, Ok(state)) => {
+                self.service = Service::Running;
+                self.settle_start(generation, true);
+                self.profiles = state.profiles;
+                self.current_fingerprint = state.current_fingerprint;
+                self.competing_monitor_rules = state.competing_monitor_rules;
+                // Only covers the exact-match case (profile id == connected
+                // fingerprint); superset/subset matches are only known once
+                // a ProfileApplied signal arrives. Never clobber an already
+                // -known current profile with "unknown" just because this
+                // particular load can't derive it.
+                if !state.current_profile.is_empty() {
+                    self.current_profile_id = Some(state.current_profile.clone());
+                } else if let Some(p) = self.profiles.iter().find(|p| p.id == self.current_fingerprint) {
+                    self.current_profile_id = Some(p.id.clone());
+                }
+                // A layout forgotten somewhere else takes its dialog with it:
+                // what is on the card is no longer there to be renamed.
+                if self.renaming.as_ref().is_some_and(|form| !self.profiles.iter().any(|p| p.id == form.id)) {
+                    self.renaming = None;
+                }
+                let follow = self.follow_current(false);
+                // The current layout may be a different one than last time
+                // (a dock, a hotplug); Home says what is on the desk.
+                let read = self.read_current_layout(false);
+                Task::batch([follow, read])
+            }
+            Message::Loaded(generation, Err(failure)) => {
+                self.settle_start(generation, false);
+                self.service = match failure.why {
+                    Why::NotRunning => Service::NotRunning,
+                    Why::NotAnswering => Service::NotAnswering,
+                    Why::Refused => Service::Unreadable(failure.text),
+                };
+                if self.service == Service::NotRunning {
+                    self.ask_unit()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Viewing(page) => {
+                // A dialog belongs to the page it opened on, and what was typed
+                // in it is not kept across a visit elsewhere.
+                if page != Some(Page::SavedLayouts) {
+                    self.renaming = None;
+                }
+                // Opening the page asks again: the person may have started the
+                // service, or plugged something in, since it last looked.
+                match page {
+                    Some(_) => self.load(),
+                    None => Task::none(),
+                }
+            }
+            // The shell opens it; nothing here.
+            Message::Open(_) => Task::none(),
+            Message::Apply(id) => {
+                // A second press while one runs does nothing.
+                if self.using.is_some() {
+                    return Task::none();
+                }
+                self.using = Some(id.clone());
+                self.use_failed = None;
+                self.went_back = None;
+                Task::perform(apply(id), |(id, result)| Message::Applied(id, result))
+            }
+            Message::Applied(id, Ok(())) => {
+                self.using = None;
+                self.use_failed = None;
+                self.current_profile_id = Some(id);
+                // The same profile re-applied after edits holds different
+                // monitors: read it again either way.
+                let read = self.read_current_layout(true);
+                let follow = self.follow_current(true);
+                Task::batch([self.load(), read, follow])
+            }
+            Message::Applied(id, Err(failure)) => {
+                tracing::debug!(why = ?failure.why, "displayd refused to apply a saved layout");
+                self.using = None;
+                self.use_failed = Some(id);
+                Task::none()
+            }
+            Message::OpenLayout(id) => {
+                // One dialog at a time: nothing beneath it can be pressed.
+                let Some(profile) = self.profiles.iter().find(|p| p.id == id) else { return Task::none() };
+                if self.renaming.is_some() {
+                    return Task::none();
+                }
+                self.renaming = Some(RenameForm {
+                    id,
+                    title: profile.name.clone(),
+                    name: profile.name.clone(),
+                    busy: false,
+                    refused: None,
+                });
+                self.closed_on = None;
+                Task::batch([iced::widget::operation::focus(NAME_ID.clone()), iced::widget::operation::select_all(NAME_ID.clone())])
+            }
+            Message::RenameInput(Typed(text)) => {
+                if let Some(form) = self.renaming.as_mut().filter(|f| !f.busy) {
+                    form.name = text;
+                    form.refused = None;
+                }
+                Task::none()
+            }
+            Message::RenameSubmit => {
+                let Some(form) = self.renaming.as_mut() else { return Task::none() };
+                // Enter reaches here only while the verb can be pressed; a
+                // message that arrives anyway renames nothing.
+                if form.busy || name_problem(&form.name, &form.id, &self.profiles).is_some() {
+                    return Task::none();
+                }
+                let (id, name) = (form.id.clone(), form.name.trim().to_string());
+                // The name it already has is not a change: nothing to ask displayd.
+                if self.profiles.iter().any(|p| p.id == id && p.name == name) {
+                    self.closed_on = Some(id);
+                    self.renaming = None;
+                    return Task::none();
+                }
+                form.busy = true;
+                form.refused = None;
+                Task::perform(rename(id, name), Message::Renamed)
+            }
+            Message::RenameCancelled => {
+                if let Some(form) = self.renaming.take() {
+                    self.closed_on = Some(form.id);
+                }
+                Task::none()
+            }
+            Message::Renamed(Ok(())) => {
+                if let Some(form) = self.renaming.take() {
+                    self.closed_on = Some(form.id);
+                }
+                self.load()
+            }
+            Message::Renamed(Err(failure)) => {
+                tracing::debug!(why = ?failure.why, "displayd refused to rename a saved layout");
+                // Stays where it is, with what was typed.
+                if let Some(form) = self.renaming.as_mut().filter(|f| f.busy) {
+                    form.busy = false;
+                    form.refused = Some(failure.text);
+                }
+                Task::none()
+            }
+            Message::ForgetNow => {
+                // Acts at once and asks nothing; not while a rename is on its way.
+                let Some(form) = self.renaming.take_if(|f| !f.busy) else { return Task::none() };
+                if self.forgetting.is_some() {
+                    self.renaming = Some(form);
+                    return Task::none();
+                }
+                self.forgetting = Some(form.id.clone());
+                self.forget_failed = None;
+                let id = form.id;
+                Task::perform(delete(id.clone()), move |result| Message::Forgotten(id.clone(), result))
+            }
+            Message::Forgotten(id, Ok(())) => {
+                self.forgetting = None;
+                self.forget_failed = None;
+                // The editor must not keep editing a layout that no longer
+                // exists: every write would fail with "no such profile".
+                if self.editor.as_ref().is_some_and(|e| e.profile.id == id) {
+                    self.editor = None;
+                }
+                // displayd learns the layout in use again the next time it
+                // settles; until then nothing says which is in use.
+                if self.current_profile_id.as_deref() == Some(id.as_str()) {
+                    self.current_profile_id = None;
+                    self.current_monitors = None;
+                }
+                self.load()
+            }
+            Message::Forgotten(id, Err(failure)) => {
+                tracing::debug!(why = ?failure.why, "displayd refused to forget a saved layout");
+                self.forgetting = None;
+                self.forget_failed = Some(id);
+                Task::none()
+            }
+            Message::CurrentLayoutRead(generation, id, result) => {
+                // Only the answer to the latest request, for the layout that
+                // is still current. Anything else describes a desk that is
+                // no longer there.
+                if generation != self.current_gen || self.current_profile_id.as_ref() != Some(&id) {
+                    return Task::none();
+                }
+                self.current_fetching = None;
+                match result {
+                    Ok(profile) => {
+                        self.current_silent = false;
+                        let on = profile
+                            .heads
+                            .iter()
+                            .filter(|h| h.enabled)
+                            .map(|h| crate::states::Monitor { connector: h.connector_hint.clone(), model: h.model.clone() })
+                            .collect();
+                        self.current_monitors = Some((id, on));
+                    }
+                    // Not shown on this page, which has its own way of
+                    // failing: Home just does not say.
+                    Err(_) => {
+                        self.current_silent = true;
+                        self.current_monitors = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::SignalReceived(kind) => {
+                let applied = matches!(kind, SignalKind::ProfileApplied { .. });
+                match kind {
+                    SignalKind::ProfileApplied { id, tier } => {
+                        self.current_profile_id = Some(id);
+                        self.last_event = Some(format!("applied a layout ({tier})"));
+                    }
+                    SignalKind::NewTopologySeen { summary } => self.last_event = Some(format!("new topology: {summary}")),
+                    SignalKind::RevertPending { seconds } => {
+                        self.revert_seconds_left = Some(seconds);
+                        self.revert_seconds_total = Some(seconds);
+                        self.revert_changes.clear();
+                        self.went_back = None;
+                        return Task::perform(pending_changes(), Message::RevertChanges);
+                    }
+                    SignalKind::RevertResolved { reverted } => {
+                        self.revert_seconds_left = None;
+                        self.revert_seconds_total = None;
+                        self.revert_changes.clear();
+                        // Going back says so, for as long as an Undo would have
+                        // been offered. Keeping says nothing: the prompt was the
+                        // question, and Keep is its answer.
+                        let mut tasks = Vec::new();
+                        if reverted {
+                            self.went_back_gen += 1;
+                            let generation = self.went_back_gen;
+                            self.went_back = Some(generation);
+                            tasks.push(Task::perform(
+                                async move {
+                                    tokio::time::sleep(UNDO_WINDOW).await;
+                                    generation
+                                },
+                                Message::WentBackExpired,
+                            ));
+                        } else {
+                            self.went_back = None;
+                        }
+                        self.last_event = Some(if reverted { "went back to the old layout" } else { "kept the layout" }.to_string());
+                        // A revert rolls the stored layout back too: the page
+                        // shows the old values, unless something is waiting.
+                        tasks.push(self.load());
+                        tasks.push(self.follow_current(true));
+                        // And what is on the desk is read again.
+                        tasks.push(self.read_current_layout(true));
+                        return Task::batch(tasks);
+                    }
+                }
+                let reload = self.load();
+                let read = self.read_current_layout(applied);
+                // A layout that was applied may have changed under the same
+                // id: read again, unless a draft waits.
+                let follow = self.follow_current(applied);
+                Task::batch([reload, read, follow])
+            }
+            Message::WentBackExpired(generation) => {
+                if self.went_back == Some(generation) {
+                    self.went_back = None;
+                }
+                Task::none()
+            }
+            Message::RevertTick => {
+                // Purely cosmetic: the daemon's timer is the one that counts.
+                // Floor at 1 rather than 0 so the prompt never reads "0s" for
+                // however long the round trip to the daemon takes.
+                if let Some(left) = self.revert_seconds_left {
+                    self.revert_seconds_left = Some(left.saturating_sub(1).max(1));
+                }
+                Task::none()
+            }
+            Message::RevertChanges(changes) => {
+                // Only while the prompt is up: an answer arriving after it
+                // was resolved describes a change that is no longer pending.
+                if self.revert_seconds_left.is_some() {
+                    self.revert_changes = changes;
+                }
+                Task::none()
+            }
+            Message::KeepLayout => {
+                self.revert_seconds_left = None;
+                self.revert_seconds_total = None;
+                self.revert_changes.clear();
+                self.went_back = None;
+                Task::perform(confirm_layout(), Message::RevertActionDone)
+            }
+            Message::RevertLayoutNow => {
+                self.revert_seconds_left = None;
+                self.revert_seconds_total = None;
+                self.revert_changes.clear();
+                Task::perform(revert_layout(), Message::RevertActionDone)
+            }
+            Message::RevertActionDone(Ok(())) => Task::none(),
+            Message::RevertActionDone(Err(failure)) => {
+                tracing::debug!(why = ?failure.why, "displayd refused to settle the countdown");
+                Task::none()
+            }
+            Message::LayoutLoaded(generation, result) => {
+                // Not the answer to the latest request — or a draft has been
+                // started since, which no read replaces.
+                if generation != self.editor_gen {
+                    return Task::none();
+                }
+                match result {
+                    Ok(profile) => {
+                        // The same screen stays selected through a reload.
+                        let keep = self
+                            .editor
+                            .as_ref()
+                            .and_then(|e| e.selected.clone())
+                            .filter(|hint| profile.heads.iter().any(|h| &h.connector_hint == hint));
+                        let mut editor = LayoutEditor::new(profile);
+                        if let Some(hint) = keep {
+                            editor.selected = Some(hint);
+                            editor.reseed();
+                        }
+                        let hint = editor.selected.clone();
+                        self.editor = Some(editor);
+                        match hint {
+                            Some(hint) => Self::fetch_modes_task(hint),
+                            None => Task::none(),
+                        }
+                    }
+                    // Said nowhere on this page: the rows stay as they were.
+                    Err(failure) => {
+                        tracing::debug!(why = ?failure.why, "couldn't read the layout in use");
+                        Task::none()
+                    }
+                }
+            }
+            Message::SelectHead(hint) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.selected = Some(hint.clone());
+                    editor.reseed();
+                    editor.available_modes = Vec::new();
+                    editor.modes_answered = false;
+                    return Self::fetch_modes_task(hint);
+                }
+                Task::none()
+            }
+            Message::ModesLoaded(hint, modes) => {
+                if let Some(editor) = &mut self.editor {
+                    // Discard if the user already selected a different
+                    // head before this (possibly slow) D-Bus round trip
+                    // returned.
+                    if editor.selected.as_deref() == Some(hint.as_str()) {
+                        editor.available_modes = modes
+                            .into_iter()
+                            .map(|(width, height, refresh_mhz, preferred)| ModeOption { width, height, refresh_mhz, preferred })
+                            .collect();
+                        editor.modes_answered = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::FieldTransform(label) => {
+                self.edit(|editor| editor.field_transform = label);
+                Task::none()
+            }
+            Message::HeadDragMoved(connector_hint, x, y) => {
+                if let Some(editor) = &mut self.editor {
+                    if let Some(head) = editor.profile.heads.iter_mut().find(|h| h.connector_hint == connector_hint) {
+                        head.x = x;
+                        head.y = y;
+                    }
+                    if editor.selected.as_deref() == Some(connector_hint.as_str()) {
+                        editor.field_x = x.to_string();
+                        editor.field_y = y.to_string();
+                    }
+                }
+                // Fires per frame while dragging, and none of them applies
+                // anything — the whole gesture is one edit, and Apply is what
+                // puts it on screen.
+                self.edited();
+                Task::none()
+            }
+            Message::FieldWidth(v) => {
+                self.edit(|editor| editor.field_width = v);
+                Task::none()
+            }
+            Message::FieldHeight(v) => {
+                self.edit(|editor| editor.field_height = v);
+                Task::none()
+            }
+            Message::FieldRefresh(v) => {
+                self.edit(|editor| editor.field_refresh = v);
+                Task::none()
+            }
+            Message::FieldScale(v) => {
+                self.edit(|editor| editor.field_scale = v);
+                Task::none()
+            }
+            Message::SwapThem => {
+                if let Some(editor) = &mut self.editor {
+                    if let Some((a, b)) = identical_pair(&editor.profile.heads) {
+                        let pair = normal_pair(&(a, b));
+                        // The pair is in the draft or it is not: pressing again
+                        // takes it back, and the layout is as it was.
+                        let mut swaps = swap_set(&editor.profile.head_swaps);
+                        match swaps.iter().position(|p| *p == pair) {
+                            Some(at) => {
+                                swaps.remove(at);
+                            }
+                            None => swaps.push(pair),
+                        }
+                        editor.profile.head_swaps = swaps;
+                    }
+                }
+                self.edited();
+                Task::none()
+            }
+            Message::PolicyChosen(policy) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.profile.extra_output_policy = policy;
+                }
+                self.edited();
+                Task::none()
+            }
+            Message::ApplyEditor => {
+                let Some(editor) = self.editor.as_ref().filter(|e| e.is_dirty()) else { return Task::none() };
+                // A second press while the first is on its way does nothing.
+                if self.applying.is_some() {
+                    return Task::none();
+                }
+                let is_current = self.current_profile_id.as_ref() == Some(&editor.profile.id);
+                let draft = editor.profile.clone();
+                self.applying = Some(draft.clone());
+                self.failure = None;
+                self.went_back = None;
+                Task::perform(save_geometry(draft, is_current), Message::LayoutSaved)
+            }
+            Message::DiscardEdits => {
+                // Back to what displayd stores, which is what the compositor
+                // is running — nothing to ask it.
+                if let Some(editor) = &mut self.editor {
+                    editor.profile = editor.stored.clone();
+                    editor.reseed();
+                }
+                self.edited();
+                Task::none()
+            }
+            Message::ResolutionSelected(res) => {
+                self.edit(|editor| {
+                    editor.field_width = res.width.to_string();
+                    editor.field_height = res.height.to_string();
+                    // The old refresh rate may not exist at the new
+                    // resolution; snap to the fastest one that does.
+                    if let Some(best) = editor
+                        .available_modes
+                        .iter()
+                        .filter(|m| m.width == res.width && m.height == res.height)
+                        .map(|m| m.refresh_mhz)
+                        .max()
+                    {
+                        let current = editor
+                            .field_refresh
+                            .trim()
+                            .parse::<f64>()
+                            .map(|hz| (hz * 1000.0).round() as i32)
+                            .unwrap_or(0);
+                        let still_valid = editor
+                            .available_modes
+                            .iter()
+                            .any(|m| m.width == res.width && m.height == res.height && m.refresh_mhz == current);
+                        if !still_valid {
+                            editor.field_refresh = format!("{:.3}", best as f64 / 1000.0);
+                        }
+                    }
+                    // Which scales are achievable depends on the resolution
+                    // — they're the divisors of its gcd — so one that was
+                    // valid a moment ago need not be at the new size. Same
+                    // reasoning as the refresh rate above.
+                    if let Ok(pct) = editor.field_scale.trim().parse::<f64>() {
+                        let snapped = nearest_valid_scale(res.width, res.height, pct / 100.0) * 100.0;
+                        editor.field_scale = format!("{snapped:.4}");
+                    }
+                });
+                Task::none()
+            }
+            Message::RefreshSelected(rate) => {
+                self.edit(|editor| editor.field_refresh = format!("{:.3}", rate.mhz as f64 / 1000.0));
+                Task::none()
+            }
+            Message::LayoutSaved(result) => {
+                let written = self.applying.take();
+                match result {
+                    Ok(()) => {
+                        self.failure = None;
+                        // What displayd stores is now what was sent; an edit
+                        // made while it was on its way stays waiting.
+                        if let (Some(editor), Some(written)) = (&mut self.editor, written) {
+                            editor.stored = written;
+                        }
+                        self.load()
+                    }
+                    Err(failure) => {
+                        // The draft is kept; displayd's words are config.
+                        tracing::debug!(why = ?failure.why, "displayd refused the layout");
+                        self.failure = Some(failure);
+                        Task::none()
+                    }
+                }
+            }
+            Message::StartService => {
+                // Drawn only for an installed unit, and a second press while
+                // the first runs does nothing.
+                if self.starting || self.unit_installed != Some(true) {
+                    return Task::none();
+                }
+                self.starting = true;
+                self.start_failed = false;
+                let units = Arc::clone(&self.units);
+                Task::perform(
+                    async move {
+                        match tokio::task::spawn_blocking(move || units.start(DISPLAYD_UNIT)).await {
+                            Ok(result) => result,
+                            Err(e) => Err(e.to_string()),
+                        }
+                    },
+                    Message::ServiceStarted,
+                )
+            }
+            Message::UnitChecked(installed) => {
+                self.unit_asking = false;
+                self.unit_installed = installed;
+                Task::none()
+            }
+            Message::ServiceStarted(Ok(())) => {
+                // `systemctl start` returns when the process is started, not
+                // when it has taken its name on the bus: look a moment later.
+                Task::perform(async { tokio::time::sleep(START_SETTLES_IN).await }, |()| Message::StartSettled)
+            }
+            Message::ServiceStarted(Err(_)) => {
+                // systemctl's words are not the page's.
+                self.starting = false;
+                self.start_failed = true;
+                Task::none()
+            }
+            Message::StartSettled => {
+                let task = self.load();
+                self.settling = Some(self.load_gen);
+                task
+            }
+            Message::ImportFromConfig => {
+                self.import_review = Some(ImportState::Running);
+                Task::perform(import_with_layout(), Message::ImportEvaluated)
+            }
+            Message::ImportEvaluated((result, live)) => {
+                let hyprforge_dir = hyprforge_core::paths::hypr_hyprforge_dir();
+                let monitors: Vec<ImportedMonitor> = result
+                    .calls
+                    .iter()
+                    // Hyprforge's own generated `monitors.lua` is
+                    // `require()`d from hyprland.lua too, so it gets
+                    // evaluated right along with the user's own —
+                    // excluded here, or the daemon's own fallback would
+                    // show up as something to review.
+                    .filter(|call| !call.source_path.starts_with(&hyprforge_dir))
+                    .filter_map(|call| parse_monitor_call(&call.kind, &call.args))
+                    .map(|mut m| {
+                        m.target = m.resolve(&live);
+                        // Pre-checked only when it can really be applied.
+                        m.checked = m.target.is_some() && m.geometry().is_some();
+                        m
+                    })
+                    .collect();
+                self.import_review = Some(ImportState::Ready(ImportSummary { monitors, failures: result.failures }));
+                Task::none()
+            }
+            Message::ImportToggle(i, checked) => {
+                if let Some(ImportState::Ready(review)) = &mut self.import_review {
+                    if let Some(m) = review.monitors.get_mut(i) {
+                        // Only an applicable entry can be ticked; the view
+                        // doesn't offer a checkbox for the others, and this
+                        // guards the message arriving anyway.
+                        if m.target.is_some() && m.geometry().is_some() {
+                            m.checked = checked;
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ImportApply => {
+                let Some(ImportState::Ready(review)) = &self.import_review else {
+                    return Task::none();
+                };
+                // The profile for what's connected right now. Auto-learn
+                // guarantees one exists — "nothing matches" is precisely the
+                // condition that creates it — so there is nothing to invent.
+                let Some(profile_id) = self.current_profile_id.clone().or_else(|| (!self.current_fingerprint.is_empty()).then(|| self.current_fingerprint.clone())) else {
+                    self.failure = Some(Failure::refused("no layout for the current screens yet"));
+                    return Task::none();
+                };
+                let edits: Vec<(String, ImportGeometry)> = review
+                    .importable()
+                    .filter(|(_, m)| m.checked)
+                    .filter_map(|(_, m)| Some((m.target.clone()?, m.geometry()?)))
+                    .collect();
+                if edits.is_empty() {
+                    return Task::none();
+                }
+                self.import_review = None;
+                Task::perform(apply_imported_geometry(profile_id, edits), Message::ImportApplied)
+            }
+            Message::ImportApplied(result) => {
+                self.failure = result.err();
+                // What an import wrote is what displayd now stores.
+                let follow = self.follow_current(true);
+                Task::batch([self.load(), follow])
+            }
+            Message::ImportClose => {
+                self.import_review = None;
+                Task::none()
+            }
+            Message::Highlight(row) => {
+                let row = if row == DisplayRow::Closed {
+                    match self.closed_on.take() {
+                        Some(id) => DisplayRow::Layout(id),
+                        None => return Task::none(),
+                    }
+                } else {
+                    row
+                };
+                reveal::start(&mut self.highlight, row, Message::HighlightEnded)
+            }
+            Message::HighlightEnded(at) => {
+                reveal::end(&mut self.highlight, at);
+                Task::none()
+            }
+        }
+    }
+
+    /// Both pages in one view, for whatever hosts a module without knowing
+    /// pages: the shell draws each page itself ([`DisplaysModule::displays_page`]).
+    fn view(&self, scale: FontScale) -> Element<'_, Message> {
+        self.displays_page(scale, false, false, Instant::now())
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        if !matches!(self.service, Service::Running | Service::NotAnswering) {
+            return Subscription::none();
+        }
+        let signals = Subscription::run(signal_stream);
+        match self.revert_seconds_left {
+            Some(_) => Subscription::batch([signals, iced::time::every(Duration::from_secs(1)).map(|_| Message::RevertTick)]),
+            None => signals,
+        }
+    }
+}
+
+impl DisplaysModule {
+    /// A read asked by [`Message::StartSettled`] has answered: Start it is
+    /// done with, and a service that still is not there says so.
+    fn settle_start(&mut self, generation: u64, running: bool) {
+        if self.settling == Some(generation) {
+            self.settling = None;
+            self.starting = false;
+            self.start_failed = !running;
+        } else if running {
+            // Something else started it, or it came up by itself.
+            self.starting = false;
+            self.start_failed = false;
+        }
+    }
+}
+
+/// How long after `systemctl start` returns the service is asked for: time to
+/// take its name on the bus. A service that is not there then is not coming.
+const START_SETTLES_IN: Duration = Duration::from_millis(1500);
+
+impl DisplaysModule {
     /// The "Import from config" flow's loading state and summary.
     ///
     /// Unlike Window Rules/Shortcuts' import, this is read-only — there's
@@ -1208,1282 +2859,6 @@ impl DisplaysModule {
 
         container(body).padding(spacing::LG).into()
     }
-
-    /// Unlike Window Rules/Shortcuts, this never blocks anything below it —
-    /// Displays works fully without it, since the daemon applies layouts
-    /// live regardless of whether Hyprland itself can also fall back to a
-    /// static snapshot. `None` once the fallback is already wired up, so
-    /// the banner doesn't linger after there's nothing left to do.
-    /// `Lua`-with-`setup_plan`-not-`AlreadyPresent` and `Missing` normally
-    /// never reach here — `new()` wires up the fallback (or creates a
-    /// minimal `hyprland.lua`) automatically — so seeing either means that
-    /// attempt failed; `setup_error` has why.
-    fn setup_notice(&self, scale: FontScale) -> Option<Element<'_, Message>> {
-        let body: Element<'_, Message> = match &self.config {
-            HyprConfig::Lua(_) if self.setup_plan == SetupPlan::AlreadyPresent => return None,
-            HyprConfig::Lua(_) | HyprConfig::Missing => {
-                let reason = self.setup_error.as_deref().unwrap_or("unknown error");
-                column![scaled_text(
-                    format!(
-                        "Hyprforge couldn't set up the display fallback automatically: {reason}"
-                    ),
-                    13.0,
-                    scale,
-                )]
-                .spacing(spacing::SM)
-                .into()
-            }
-            HyprConfig::ConfOnly(path) => column![
-                scaled_text(
-                    "You're using Hyprland's hyprland.conf format. The fallback \
-                     monitors.lua Hyprforge can keep up to date needs a hyprland.lua to \
-                     source it from, which only the Lua config supports — so this won't \
-                     modify your .conf.",
-                    13.0,
-                    scale,
-                ),
-                meta_text(path.display().to_string(), 12.0, scale),
-            ]
-            .spacing(spacing::SM)
-            .into(),
-        };
-        Some(section("Display fallback", scale, body))
-    }
-}
-
-impl SettingsModule for DisplaysModule {
-    type Message = Message;
-
-    /// A layout edited on the canvas and not yet handed to the daemon.
-    /// One change with no count, so the summary says what it is instead.
-    fn pending(&self) -> Option<crate::module::Pending<Message>> {
-        self.editor.as_ref().filter(|e| e.unapplied).map(|_| crate::module::Pending {
-            summary: "Layout not applied".into(),
-            preview: None,
-            apply: Message::ApplyEditor,
-            discard: Some(Message::DiscardEdits),
-        })
-    }
-
-    /// How many monitors, and — when there is more than one to arrange —
-    /// the mockup's "drag to arrange", because the canvas that says it
-    /// lost its titled card.
-    fn subtitle(&self) -> Option<String> {
-        if !self.connected {
-            return Some("hyprforge-displayd isn't running".into());
-        }
-        let heads = self.editor.as_ref()?.profile.heads.len();
-        Some(match heads {
-            1 => "1 connected".into(),
-            n => format!("{n} connected · drag to arrange"),
-        })
-    }
-
-
-    fn update(&mut self, message: Message) -> Task<Message> {
-        match message {
-            Message::Refresh => Task::perform(load(), Message::Loaded),
-            Message::Loaded(Ok(state)) => {
-                self.connected = true;
-                self.error = None;
-                self.profiles = state.profiles;
-                self.current_fingerprint = state.current_fingerprint;
-                self.competing_monitor_rules = state.competing_monitor_rules;
-                // Only covers the exact-match case (profile id == connected
-                // fingerprint); superset/subset matches are only known once
-                // a ProfileApplied signal arrives. Never clobber an already
-                // -known current profile with "unknown" just because this
-                // particular load can't derive it.
-                if !state.current_profile.is_empty() {
-                    self.current_profile_id = Some(state.current_profile.clone());
-                } else if let Some(p) = self
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == self.current_fingerprint)
-                {
-                    self.current_profile_id = Some(p.id.clone());
-                }
-                let autoload = self.maybe_autoload_editor();
-                // The current layout may be a different one than last time
-                // (a dock, a hotplug); Home says what is on the desk.
-                let read = self.read_current_layout(false);
-                Task::batch([autoload, read])
-            }
-            Message::CurrentLayoutRead(generation, id, result) => {
-                // Only the answer to the latest request, for the layout that
-                // is still current. Anything else describes a desk that is
-                // no longer there.
-                if generation != self.current_gen || self.current_profile_id.as_ref() != Some(&id) {
-                    return Task::none();
-                }
-                self.current_fetching = None;
-                match result {
-                    Ok(profile) => {
-                        self.current_silent = false;
-                        let on = profile
-                            .heads
-                            .iter()
-                            .filter(|h| h.enabled)
-                            .map(|h| crate::states::Monitor { connector: h.connector_hint.clone(), model: h.model.clone() })
-                            .collect();
-                        self.current_monitors = Some((id, on));
-                    }
-                    // Not shown on this page, which has its own way of
-                    // failing: Home just does not say.
-                    Err(_) => {
-                        self.current_silent = true;
-                        self.current_monitors = None;
-                    }
-                }
-                Task::none()
-            }
-            Message::Loaded(Err(e)) => {
-                self.connected = false;
-                self.error = Some(e);
-                Task::none()
-            }
-            Message::Apply(id) => Task::perform(apply(id), |(id, result)| Message::Applied(id, result)),
-            Message::Applied(id, Ok(())) => {
-                self.current_profile_id = Some(id);
-                // The same profile re-applied after edits holds different
-                // monitors: read it again either way.
-                let read = self.read_current_layout(true);
-                Task::batch([Task::perform(load(), Message::Loaded), read])
-            }
-            Message::Applied(_, Err(e)) => {
-                self.error = Some(e);
-                Task::none()
-            }
-            Message::ToggleOtherProfiles => {
-                self.show_other_profiles = !self.show_other_profiles;
-                Task::none()
-            }
-            Message::RenameStart(id, current) => {
-                self.renaming = Some((id, current));
-                Task::none()
-            }
-            Message::RenameInput(value) => {
-                if let Some((_, draft)) = &mut self.renaming {
-                    *draft = value;
-                }
-                Task::none()
-            }
-            Message::RenameSubmit => {
-                if let Some((id, draft)) = self.renaming.take() {
-                    Task::perform(rename(id, draft), Message::Renamed)
-                } else {
-                    Task::none()
-                }
-            }
-            Message::RenameCancelled => {
-                self.renaming = None;
-                Task::none()
-            }
-            Message::DeleteStart(id) => {
-                let name = self
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == id)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| id.clone());
-                // Deleting the profile for what's plugged in right now isn't
-                // permanent — auto-learn recreates one on the next topology
-                // settle. Say that plainly instead of implying it's gone for
-                // good (vision pillar #4: no faith required).
-                let is_current = self.current_profile_id.as_deref() == Some(id.as_str());
-                let body = if is_current {
-                    format!(
-                        "\"{name}\" is the profile for your current monitors. Deleting \
-                         it discards its saved arrangement; Hyprforge will learn a \
-                         fresh one from your live layout the next time your monitors \
-                         change. It won't stay deleted while this setup is plugged in."
-                    )
-                } else {
-                    format!(
-                        "\"{name}\" will be forgotten, along with its saved arrangement, \
-                         head swaps, and output policy. If you plug this set of monitors \
-                         back in, Hyprforge will learn them again from scratch."
-                    )
-                };
-                self.deleting = Some(PendingDelete {
-                    detail: format!("Profile: {name}\nID: {id}"),
-                    id,
-                    body,
-                });
-                Task::none()
-            }
-            Message::ToggleAdvanced => {
-                self.show_advanced = !self.show_advanced;
-                Task::none()
-            }
-            Message::DeleteCancel => {
-                self.deleting = None;
-                Task::none()
-            }
-            Message::DeleteConfirm => {
-                let Some(pending) = self.deleting.take() else {
-                    return Task::none();
-                };
-                // Drop the editor if it's showing what we just deleted, so
-                // the panel can't keep editing a profile that no longer
-                // exists (every save would fail with "no such profile").
-                if self
-                    .editor
-                    .as_ref()
-                    .is_some_and(|e| e.profile.id == pending.id)
-                {
-                    self.editor = None;
-                }
-                Task::perform(delete(pending.id), Message::Deleted)
-            }
-            Message::Deleted(Ok(())) => {
-                self.error = None;
-                Task::perform(load(), Message::Loaded)
-            }
-            Message::Deleted(Err(e)) => {
-                self.error = Some(e);
-                Task::none()
-            }
-            Message::Renamed(Ok(())) => Task::perform(load(), Message::Loaded),
-            Message::Renamed(Err(e)) => {
-                self.error = Some(e);
-                Task::none()
-            }
-            Message::SignalReceived(kind) => {
-                let applied = matches!(kind, SignalKind::ProfileApplied { .. });
-                self.last_event = Some(match kind {
-                    SignalKind::ProfileApplied { id, name, tier } => {
-                        self.current_profile_id = Some(id);
-                        format!("Applied '{name}' ({tier})")
-                    }
-                    SignalKind::NewTopologySeen { summary } => format!("New topology: {summary}"),
-                    SignalKind::RevertPending { seconds } => {
-                        self.revert_seconds_left = Some(seconds);
-                        self.revert_seconds_total = Some(seconds);
-                        self.revert_changes.clear();
-                        return Task::perform(pending_changes(), Message::RevertChanges);
-                    }
-                    SignalKind::RevertResolved { reverted } => {
-                        self.revert_seconds_left = None;
-                        self.revert_seconds_total = None;
-                        self.revert_changes.clear();
-                        let msg = if reverted {
-                            "Display change reverted."
-                        } else {
-                            "Display change kept."
-                        };
-                        self.last_event = Some(msg.to_string());
-                        // A revert rolls the stored profile back too, so the
-                        // editor's copy is stale either way.
-                        let reload = Task::perform(load(), Message::Loaded);
-                        let refresh_editor = match &self.editor {
-                            Some(e) => Task::perform(
-                                load_profile(e.profile.id.clone()),
-                                Message::LayoutLoaded,
-                            ),
-                            None => Task::none(),
-                        };
-                        // A revert rolls the layout back: what is on the desk
-                        // is read again.
-                        let read = self.read_current_layout(true);
-                        return Task::batch([reload, refresh_editor, read]);
-                    }
-                });
-                let reload = Task::perform(load(), Message::Loaded);
-                let read = self.read_current_layout(applied);
-                Task::batch([reload, self.maybe_autoload_editor(), read])
-            }
-            Message::RevertTick => {
-                // Purely cosmetic: the daemon's timer is the one that counts.
-                // Floor at 1 rather than 0 so the banner never reads "0s" for
-                // however long the round trip to the daemon takes.
-                if let Some(left) = self.revert_seconds_left {
-                    self.revert_seconds_left = Some(left.saturating_sub(1).max(1));
-                }
-                Task::none()
-            }
-            Message::RevertChanges(changes) => {
-                // Only while the prompt is up: an answer arriving after it
-                // was resolved describes a change that is no longer pending.
-                if self.revert_seconds_left.is_some() {
-                    self.revert_changes = changes;
-                }
-                Task::none()
-            }
-            Message::KeepLayout => {
-                self.revert_seconds_left = None;
-                self.revert_seconds_total = None;
-                self.revert_changes.clear();
-                Task::perform(confirm_layout(), Message::RevertActionDone)
-            }
-            Message::RevertLayoutNow => {
-                self.revert_seconds_left = None;
-                self.revert_seconds_total = None;
-                self.revert_changes.clear();
-                Task::perform(revert_layout(), Message::RevertActionDone)
-            }
-            Message::RevertActionDone(Ok(())) => Task::none(),
-            Message::RevertActionDone(Err(e)) => {
-                self.error = Some(e);
-                Task::none()
-            }
-            Message::EditLayout(id) => Task::perform(load_profile(id), Message::LayoutLoaded),
-            Message::LayoutLoaded(Ok(profile)) => {
-                let selected = profile.heads.first().map(|h| h.connector_hint.clone());
-                self.editor = Some(LayoutEditor::new(profile));
-                match selected {
-                    Some(hint) => Task::perform(fetch_modes(hint.clone()), move |modes| {
-                        Message::ModesLoaded(hint.clone(), modes)
-                    }),
-                    None => Task::none(),
-                }
-            }
-            Message::LayoutLoaded(Err(e)) => {
-                self.error = Some(e);
-                Task::none()
-            }
-            Message::SelectHead(hint) => {
-                if let Some(editor) = &mut self.editor {
-                    if let Some(h) = editor.profile.heads.iter().find(|h| h.connector_hint == hint) {
-                        let (x, y, w, ht, r, s, t) = fields_from_head(h);
-                        editor.field_x = x;
-                        editor.field_y = y;
-                        editor.field_width = w;
-                        editor.field_height = ht;
-                        editor.field_refresh = r;
-                        editor.field_scale = s;
-                        editor.field_transform = t;
-                    }
-                    editor.available_modes = Vec::new();
-                    editor.selected = Some(hint.clone());
-                    return Task::perform(fetch_modes(hint.clone()), move |modes| {
-                        Message::ModesLoaded(hint.clone(), modes)
-                    });
-                }
-                Task::none()
-            }
-            Message::ModesLoaded(hint, modes) => {
-                if let Some(editor) = &mut self.editor {
-                    // Discard if the user already selected a different
-                    // head before this (possibly slow) D-Bus round trip
-                    // returned.
-                    if editor.selected.as_deref() == Some(hint.as_str()) {
-                        editor.available_modes = modes
-                            .into_iter()
-                            .map(|(width, height, refresh_mhz, preferred)| ModeOption {
-                                width,
-                                height,
-                                refresh_mhz,
-                                preferred,
-                            })
-                            .collect();
-                    }
-                }
-                Task::none()
-            }
-            Message::FieldTransform(label) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.field_transform = label;
-                    commit_selected_head(editor);
-                }
-                self.mark_unapplied()
-            }
-            Message::HeadDragMoved(connector_hint, x, y) => {
-                if let Some(editor) = &mut self.editor {
-                    if let Some(head) = editor
-                        .profile
-                        .heads
-                        .iter_mut()
-                        .find(|h| h.connector_hint == connector_hint)
-                    {
-                        head.x = x;
-                        head.y = y;
-                    }
-                    if editor.selected.as_deref() == Some(connector_hint.as_str()) {
-                        editor.field_x = x.to_string();
-                        editor.field_y = y.to_string();
-                    }
-                }
-                // Fires per frame while dragging, and none of them
-                // applies anything — the whole gesture is one edit, and
-                // Save & Apply is what puts it on screen.
-                self.mark_unapplied()
-            }
-            Message::FieldX(v) => self.edit(|editor| editor.field_x = v),
-            Message::FieldY(v) => self.edit(|editor| editor.field_y = v),
-            Message::FieldWidth(v) => self.edit(|editor| editor.field_width = v),
-            Message::FieldHeight(v) => self.edit(|editor| editor.field_height = v),
-            Message::FieldRefresh(v) => self.edit(|editor| editor.field_refresh = v),
-            Message::FieldScale(v) => self.edit(|editor| editor.field_scale = v),
-            Message::SwapSelectA(hint) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.swap_a = Some(hint);
-                }
-                Task::none()
-            }
-            Message::SwapSelectB(hint) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.swap_b = Some(hint);
-                }
-                Task::none()
-            }
-            Message::ToggleSwap => {
-                let Some(editor) = &self.editor else {
-                    return Task::none();
-                };
-                let (Some(a), Some(b)) = (editor.swap_a.clone(), editor.swap_b.clone()) else {
-                    return Task::none();
-                };
-                if a == b {
-                    return Task::none();
-                }
-                Task::perform(toggle_swap(editor.profile.id.clone(), a, b), Message::SwapToggled)
-            }
-            Message::SwapToggled(Ok(profile)) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.profile = profile;
-                    editor.status = Some("Swap updated.".to_string());
-                    editor.error = None;
-                }
-                Task::none()
-            }
-            Message::SwapToggled(Err(e)) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.error = Some(e);
-                }
-                Task::none()
-            }
-            Message::SetPolicy(policy) => {
-                let Some(editor) = &self.editor else {
-                    return Task::none();
-                };
-                Task::perform(
-                    set_policy(editor.profile.id.clone(), policy),
-                    Message::PolicySet,
-                )
-            }
-            Message::PolicySet(Ok(profile)) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.profile = profile;
-                    editor.status = Some("Policy updated.".to_string());
-                    editor.error = None;
-                }
-                Task::none()
-            }
-            Message::PolicySet(Err(e)) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.error = Some(e);
-                }
-                Task::none()
-            }
-            Message::ApplyEditor => self.apply_editor(),
-            Message::DiscardEdits => {
-                // Back to what is on disk, which is what the compositor
-                // is running — reloading is the whole undo.
-                match self.editor.as_ref().map(|e| e.profile.id.clone()) {
-                    Some(id) => Task::perform(load_profile(id), Message::LayoutLoaded),
-                    None => Task::none(),
-                }
-            }
-            Message::ResolutionSelected(res) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.field_width = res.width.to_string();
-                    editor.field_height = res.height.to_string();
-                    // The old refresh rate may not exist at the new
-                    // resolution; snap to the fastest one that does.
-                    if let Some(best) = editor
-                        .available_modes
-                        .iter()
-                        .filter(|m| m.width == res.width && m.height == res.height)
-                        .map(|m| m.refresh_mhz)
-                        .max()
-                    {
-                        let current = editor
-                            .field_refresh
-                            .trim()
-                            .parse::<f64>()
-                            .map(|hz| (hz * 1000.0).round() as i32)
-                            .unwrap_or(0);
-                        let still_valid = editor.available_modes.iter().any(|m| {
-                            m.width == res.width
-                                && m.height == res.height
-                                && m.refresh_mhz == current
-                        });
-                        if !still_valid {
-                            editor.field_refresh = format!("{:.0}", best as f64 / 1000.0);
-                        }
-                    }
-                    // Which scales are achievable depends on the resolution
-                    // — they're the divisors of its gcd — so one that was
-                    // valid a moment ago need not be at the new size. Same
-                    // reasoning as the refresh rate above.
-                    if let Ok(pct) = editor.field_scale.trim().parse::<f64>() {
-                        let snapped =
-                            nearest_valid_scale(res.width, res.height, pct / 100.0) * 100.0;
-                        editor.field_scale = format!("{snapped:.4}");
-                    }
-                    commit_selected_head(editor);
-                }
-                self.mark_unapplied()
-            }
-            Message::RefreshSelected(rate) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.field_refresh = format!("{:.3}", rate.mhz as f64 / 1000.0);
-                    commit_selected_head(editor);
-                }
-                self.mark_unapplied()
-            }
-            Message::ToggleWarnings => {
-                self.show_warnings = !self.show_warnings;
-                Task::none()
-            }
-            Message::ImportFromConfig => {
-                self.import_review = Some(ImportState::Running);
-                Task::perform(import_with_layout(), Message::ImportEvaluated)
-            }
-            Message::ImportEvaluated((result, live)) => {
-                let hyprforge_dir = hyprforge_core::paths::hypr_hyprforge_dir();
-                let monitors: Vec<ImportedMonitor> = result
-                    .calls
-                    .iter()
-                    // Hyprforge's own generated `monitors.lua` is
-                    // `require()`d from hyprland.lua too, so it gets
-                    // evaluated right along with the user's own —
-                    // excluded here, or the daemon's own fallback would
-                    // show up as something to review.
-                    .filter(|call| !call.source_path.starts_with(&hyprforge_dir))
-                    .filter_map(|call| parse_monitor_call(&call.kind, &call.args))
-                    .map(|mut m| {
-                        m.target = m.resolve(&live);
-                        // Pre-checked only when it can really be applied.
-                        m.checked = m.target.is_some() && m.geometry().is_some();
-                        m
-                    })
-                    .collect();
-                self.import_review =
-                    Some(ImportState::Ready(ImportSummary { monitors, failures: result.failures }));
-                Task::none()
-            }
-            Message::ImportToggle(i, checked) => {
-                if let Some(ImportState::Ready(review)) = &mut self.import_review {
-                    if let Some(m) = review.monitors.get_mut(i) {
-                        // Only an applicable entry can be ticked; the view
-                        // doesn't offer a checkbox for the others, and this
-                        // guards the message arriving anyway.
-                        if m.target.is_some() && m.geometry().is_some() {
-                            m.checked = checked;
-                        }
-                    }
-                }
-                Task::none()
-            }
-            Message::ImportApply => {
-                let Some(ImportState::Ready(review)) = &self.import_review else {
-                    return Task::none();
-                };
-                // The profile for what's connected right now. Auto-learn
-                // guarantees one exists — "nothing matches" is precisely the
-                // condition that creates it — so there is nothing to invent.
-                let Some(profile_id) = self
-                    .current_profile_id
-                    .clone()
-                    .or_else(|| (!self.current_fingerprint.is_empty()).then(|| self.current_fingerprint.clone()))
-                else {
-                    self.error = Some(
-                        "No profile for the current displays yet — Hyprforge learns one \
-                         automatically a moment after it sees them."
-                            .to_string(),
-                    );
-                    return Task::none();
-                };
-                let edits: Vec<(String, ImportGeometry)> = review
-                    .importable()
-                    .filter(|(_, m)| m.checked)
-                    .filter_map(|(_, m)| Some((m.target.clone()?, m.geometry()?)))
-                    .collect();
-                if edits.is_empty() {
-                    return Task::none();
-                }
-                self.import_review = None;
-                Task::perform(apply_imported_geometry(profile_id, edits), Message::ImportApplied)
-            }
-            Message::ImportApplied(Ok(())) => {
-                self.error = None;
-                Task::perform(load(), Message::Loaded)
-            }
-            Message::ImportApplied(Err(e)) => {
-                self.error = Some(e);
-                Task::perform(load(), Message::Loaded)
-            }
-            Message::ImportClose => {
-                self.import_review = None;
-                Task::none()
-            }
-            Message::LayoutSaved(Ok(())) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.status = Some("Saved and applied.".to_string());
-                    editor.error = None;
-                    // What is on screen is now what is in the editor.
-                    editor.unapplied = false;
-                }
-                Task::perform(load(), Message::Loaded)
-            }
-            Message::LayoutSaved(Err(e)) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.error = Some(e);
-                }
-                Task::none()
-            }
-        }
-    }
-
-    fn view(&self, scale: FontScale) -> Element<'_, Message> {
-        if !self.connected {
-            return container(
-                column![
-                    scaled_text(
-                        self.error
-                            .clone()
-                            .unwrap_or_else(|| "hyprforge-displayd is not running.".to_string()),
-                        BASE_TEXT_SIZE,
-                        scale,
-                    ),
-                    meta_text(
-                        "Start it with: systemctl --user start hyprforge-displayd",
-                        13.0,
-                        scale,
-                    ),
-                    container(primary_button("Retry").on_press(Message::Refresh))
-                        .width(Length::Fill)
-                        .align_x(iced::alignment::Horizontal::Right),
-                ]
-                .spacing(spacing::SM),
-            )
-            .padding(spacing::LG)
-            .into();
-        }
-
-        if let Some(pending) = &self.deleting {
-            return container(confirm_dialog(
-                "Delete this display profile?",
-                &pending.body,
-                &pending.detail,
-                Message::DeleteConfirm,
-                Message::DeleteCancel,
-            ))
-            .center(Length::Fill)
-            .into();
-        }
-
-        if let Some(state) = &self.import_review {
-            return self.import_review_view(state, scale);
-        }
-
-        let mut content = column![].spacing(spacing::LG);
-
-        if let Some(notice) = self.setup_notice(scale) {
-            content = content.push(notice);
-        }
-
-        // The countdown lives in its own pinned, always-visible window (see
-        // `revert_popup_view` in main.rs) rather than here. A change that
-        // scrambles a display can leave this window unreadable or on a
-        // workspace the user can't see — which is exactly when the prompt
-        // matters most.
-
-
-        match &self.editor {
-            Some(editor) => content = content.push(self.editor_body(editor, scale)),
-            None => {
-                let msg = if self.current_profile_id.is_some() {
-                    "Loading current setup…"
-                } else {
-                    "Hyprforge hasn't matched a saved profile to this display setup yet — \
-                     it will learn one automatically."
-                };
-                content = content.push(section("Current Setup", scale, meta_text(msg, BASE_TEXT_SIZE, scale)));
-            }
-        }
-
-        // The fingerprint is a 64-char hash — diagnostic output, not
-        // something a user acts on, so it lives behind Advanced rather than
-        // sitting under the controls on every visit.
-        if self.show_advanced {
-            content = content.push(meta_text(
-                format!("Fingerprint: {}", self.current_fingerprint),
-                11.0,
-                scale,
-            ));
-        }
-        if let Some(event) = &self.last_event {
-            content = content.push(meta_text(event.clone(), 11.0, scale));
-        }
-
-        let profiles_button = secondary_button(if self.show_other_profiles {
-            "Hide other display profiles"
-        } else {
-            "Other display profiles"
-        })
-        .on_press(Message::ToggleOtherProfiles);
-
-        if self.show_other_profiles {
-            let mut list = column![].spacing(spacing::SM);
-            if self.profiles.is_empty() {
-                list = list.push(meta_text(
-                    "No profiles yet — connect a display configuration and Hyprforge will learn it.",
-                    BASE_TEXT_SIZE,
-                    scale,
-                ));
-            }
-            for (i, p) in self.profiles.iter().enumerate() {
-                if i > 0 {
-                    list = list.push(divider());
-                }
-                let is_current = Some(&p.id) == self.current_profile_id.as_ref();
-                let row_el: Element<'_, Message> = match &self.renaming {
-                    Some((id, draft)) if id == &p.id => row![
-                        text_field("Profile name", draft, ControlWidth::L, scale)
-                            .on_input(Message::RenameInput)
-                            .on_submit(Message::RenameSubmit),
-                        primary_button("Save").on_press(Message::RenameSubmit),
-                        secondary_button("Cancel").on_press(Message::RenameCancelled),
-                    ]
-                    .spacing(spacing::SM)
-                    .padding([spacing::SM, 0.0])
-                    .into(),
-                    _ => self.profile_row(p, scale, is_current),
-                };
-                list = list.push(row_el);
-            }
-            content = content.push(section(
-                "Other Display Profiles",
-                scale,
-                container(scrollable(list).width(Length::Fill).height(Length::Shrink))
-                .max_height(360.0),
-            ));
-        }
-
-        // A standing condition, not news: it's true on every visit until
-        // the user edits their own config, so it sits collapsed at the
-        // bottom instead of pushing the actual controls below the fold.
-        if !self.competing_monitor_rules.is_empty() {
-            let count = self.competing_monitor_rules.len();
-            let summary = row![
-                meta_text(
-                    format!(
-                        "{count} config file{} may override Hyprforge's layout.",
-                        if count == 1 { "" } else { "s" }
-                    ),
-                    12.0,
-                    scale,
-                ),
-                secondary_button(if self.show_warnings { "Hide" } else { "Details" })
-                    .on_press(Message::ToggleWarnings),
-            ]
-            .spacing(spacing::SM)
-            .align_y(iced::Alignment::Center);
-
-            let block: Element<'_, Message> = if self.show_warnings {
-                column![
-                    summary,
-                    scaled_text(
-                        format!(
-                            "hl.monitor() rules found in {} — these are re-applied on \
-                             every hyprctl reload and may override Hyprforge's \
-                             auto-applied layout. Hyprforge will never edit these files \
-                             for you.",
-                            self.competing_monitor_rules.join(", ")
-                        ),
-                        13.0,
-                        scale,
-                    ),
-                ]
-                .spacing(spacing::SM)
-                .into()
-            } else {
-                summary.into()
-            };
-            content = content.push(block);
-        }
-
-        // One footer row rather than two separately right-aligned buttons
-        // stacked on top of each other.
-        content = content.push(
-            container(
-                row![
-                    secondary_button("Import from config").on_press(Message::ImportFromConfig),
-                    profiles_button,
-                    secondary_button("Refresh").on_press(Message::Refresh),
-                ]
-                .spacing(spacing::SM),
-            )
-            .width(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Right),
-        );
-
-        container(content).padding(spacing::LG).into()
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        if !self.connected {
-            return Subscription::none();
-        }
-        let signals = Subscription::run(signal_stream);
-        match self.revert_seconds_left {
-            Some(_) => Subscription::batch([
-                signals,
-                iced::time::every(std::time::Duration::from_secs(1))
-                    .map(|_| Message::RevertTick),
-            ]),
-            None => signals,
-        }
-    }
-}
-
-impl DisplaysModule {
-    /// The canvas + property panel + policy/swap controls — the "editing a
-    /// profile" view, embedded directly in the Monitors screen rather than
-    /// behind a separate button (Windows-Display-Settings-style: land on
-    /// the diagram, not a summary card).
-    fn editor_body<'a>(&'a self, editor: &'a LayoutEditor, scale: FontScale) -> Element<'a, Message> {
-        let mut body = column![].spacing(spacing::LG);
-
-        if Some(&editor.profile.id) != self.current_profile_id.as_ref() {
-            let mut notice = row![meta_text(
-                format!(
-                    "Editing '{}' — not the currently-applied setup.",
-                    editor.profile.name
-                ),
-                12.0,
-                scale,
-            )]
-            .spacing(spacing::SM)
-            .align_y(iced::Alignment::Center);
-            if let Some(current_id) = &self.current_profile_id {
-                notice = notice
-                    .push(secondary_button("Back to current").on_press(Message::EditLayout(current_id.clone())));
-            }
-            body = body.push(notice);
-        }
-
-        // Above the canvas, not below it: this is the answer to "why is
-        // nothing happening", and an explanation that needs scrolling to
-        // is not one.
-        //
-        // The buttons are the shell's pending bar now (see `pending`); what
-        // stays here is the one thing that bar has no room to say.
-        if editor.unapplied {
-            body = body.push(meta_text(
-                "These changes are not on screen yet. Applying starts a countdown \
-                 that puts the old layout back if you do not confirm — so a setting \
-                 that blanks a monitor cannot strand you.",
-                BASE_TEXT_SIZE,
-                scale,
-            ));
-        }
-
-        let canvas_heads: Vec<CanvasHead> = editor
-            .profile
-            .heads
-            .iter()
-            .map(|h| {
-                // Logical, to match x/y — see `HeadDetail::logical_size`.
-                let (width, height) = h.logical_size();
-                CanvasHead {
-                    connector_hint: h.connector_hint.clone(),
-                    label: canvas_label(h, &editor.profile.heads),
-                    x: h.x,
-                    y: h.y,
-                    width,
-                    height,
-                    enabled: h.enabled,
-                }
-            })
-            .collect();
-
-        // The arrangement canvas only earns its space when there's an
-        // arrangement to make. With one display it's a 380px box holding a
-        // single rectangle you can't meaningfully drag — Windows, macOS and
-        // GNOME all hide the diagram entirely below two displays.
-        if canvas_heads.len() > 1 {
-            let canvas = LayoutCanvas::new(
-                canvas_heads,
-                editor.selected.clone(),
-                Message::SelectHead,
-                Message::HeadDragMoved,
-            )
-            .into_element();
-            // No card around it: the canvas is its own recessed plane, and
-            // "drag to arrange" is in the page's subtitle.
-            body = body.push(canvas);
-        }
-
-        let choices: Vec<HeadChoice> = editor.profile.heads.iter().map(HeadChoice::new).collect();
-        let selected_choice = editor
-            .selected
-            .as_ref()
-            .and_then(|hint| choices.iter().find(|c| &c.hint == hint).cloned());
-        // The selected monitor's name as the heading over its rows, and a
-        // picker row only when there is more than one to pick between.
-        let heading: Element<'_, Message> = match &selected_choice {
-            Some(c) => row![
-                scaled_text(c.label.clone(), 15.0, scale)
-                    .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT }),
-                config_line(c.hint.clone(), scale),
-            ]
-            .spacing(spacing::SM)
-            .align_y(iced::Alignment::Center)
-            .into(),
-            None => meta_text("No monitor selected.", 13.0, scale).into(),
-        };
-
-        let properties: Element<'_, Message> = if editor.selected_head().is_some() {
-            // The stored mode is always offered, even when the live mode
-            // list is unavailable, so there's never a bare text-box
-            // fallback on the common path.
-            let stored = editor
-                .field_width
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .zip(editor.field_height.trim().parse::<i32>().ok());
-            let stored_refresh = editor
-                .field_refresh
-                .trim()
-                .parse::<f64>()
-                .map(|hz| (hz * 1000.0).round() as i32)
-                .ok();
-
-            let mut resolutions: Vec<ResolutionOption> = Vec::new();
-            for m in &editor.available_modes {
-                if let Some(existing) = resolutions
-                    .iter_mut()
-                    .find(|r| r.width == m.width && r.height == m.height)
-                {
-                    existing.preferred |= m.preferred;
-                } else {
-                    resolutions.push(ResolutionOption {
-                        width: m.width,
-                        height: m.height,
-                        preferred: m.preferred,
-                    });
-                }
-            }
-            if let Some((w, h)) = stored {
-                if !resolutions.iter().any(|r| r.width == w && r.height == h) {
-                    resolutions.push(ResolutionOption {
-                        width: w,
-                        height: h,
-                        preferred: false,
-                    });
-                }
-            }
-            // Largest first — the order every other display panel uses.
-            resolutions.sort_by_key(|r| std::cmp::Reverse((r.width, r.height)));
-
-            let selected_resolution = stored.map(|(w, h)| ResolutionOption {
-                width: w,
-                height: h,
-                preferred: resolutions
-                    .iter()
-                    .any(|r| r.width == w && r.height == h && r.preferred),
-            });
-
-            let mut refresh_rates: Vec<RefreshOption> = editor
-                .available_modes
-                .iter()
-                .filter(|m| stored.is_none_or(|(w, h)| m.width == w && m.height == h))
-                .map(|m| RefreshOption { mhz: m.refresh_mhz })
-                .collect();
-            if let Some(mhz) = stored_refresh {
-                if !refresh_rates.iter().any(|r| r.mhz == mhz) {
-                    refresh_rates.push(RefreshOption { mhz });
-                }
-            }
-            refresh_rates.sort_by_key(|r| std::cmp::Reverse(r.mhz));
-            refresh_rates.dedup();
-            let selected_refresh = stored_refresh.map(|mhz| RefreshOption { mhz });
-
-            let (px_w, px_h) = editor
-                .selected_head()
-                .map(|h| (h.width, h.height))
-                .unwrap_or((1920, 1080));
-            let (scale_options, current_scale) = scale_choices(px_w, px_h, &editor.field_scale);
-
-            let mut rows: Vec<Element<'_, Message>> = Vec::new();
-            if choices.len() > 1 {
-                rows.push(setting_row(
-                    rows.len(),
-                    "Monitor",
-                    None,
-                    dropdown_saying(choices, selected_choice, "Select a monitor", |c: HeadChoice| {
-                        Message::SelectHead(c.hint)
-                    }, ControlWidth::M, scale),
-                    scale,
-                ));
-            }
-
-            // Scale first, then resolution, then orientation — the Windows
-            // ordering, and the rough order of how often each is touched.
-            //
-            // A slider over the scales this panel can actually take, and
-            // nothing between them: Hyprland refuses a scale that does not
-            // divide the mode evenly, so a continuous slider would offer
-            // values that bounce. `stepped_slider` slides over positions in
-            // the list, and there is no position between two of them.
-            let scale_index = current_scale
-                .and_then(|pct| scale_options.iter().position(|c| (c.percent - pct).abs() < 0.5))
-                .unwrap_or(0);
-            let scale_readout = current_scale
-                .map(|pct| format!("{:.2}×", pct / 100.0))
-                .unwrap_or_else(|| "—".into());
-            let scale_percents: Vec<f64> = scale_options.iter().map(|c| c.percent).collect();
-            rows.push(setting_row(
-                rows.len(),
-                "Scale",
-                None,
-                stepped_slider(
-                    scale_percents.len(),
-                    scale_index,
-                    // Keep the exact value: rounding to a whole percent here
-                    // is what made a valid scale invalid again.
-                    move |i| Message::FieldScale(format!("{:.4}", scale_percents[i])),
-                    None,
-                    scale_readout,
-                    scale,
-                ),
-                scale,
-            ));
-
-            rows.push(setting_row(
-                rows.len(),
-                "Resolution",
-                None,
-                dropdown_saying(
-                    resolutions,
-                    selected_resolution,
-                    "Select a resolution",
-                    Message::ResolutionSelected,
-                    ControlWidth::M,
-                    scale,
-                ),
-                scale,
-            ));
-
-            // A handful of rates side by side, as the mockup draws them;
-            // past four they no longer fit the row, and a list is honest.
-            let refresh: Element<'_, Message> = if refresh_rates.len() <= MAX_REFRESH_SEGMENTS {
-                segmented_choice(
-                    &refresh_rates,
-                    selected_refresh.as_ref(),
-                    |r| r.to_string(),
-                    Message::RefreshSelected,
-                    scale,
-                )
-            } else {
-                dropdown_saying(
-                    refresh_rates,
-                    selected_refresh,
-                    "Select a refresh rate",
-                    Message::RefreshSelected,
-                    ControlWidth::M,
-                    scale,
-                )
-            };
-            rows.push(setting_row(rows.len(), "Refresh rate", None, refresh, scale));
-
-            rows.push(setting_row(
-                rows.len(),
-                "Orientation",
-                None,
-                dropdown(
-                    TRANSFORM_LABELS.to_vec(),
-                    Some(editor.field_transform.as_str()),
-                    |label: &str| Message::FieldTransform(label.to_string()),
-                    ControlWidth::M,
-                    scale,
-                ),
-                scale,
-            ));
-
-            setting_list(rows).into()
-        } else {
-            meta_text("This profile has no heads.", 13.0, scale).into()
-        };
-        body = body.push(column![heading, properties].spacing(spacing::SM));
-
-
-        let swap_hints: Vec<String> = editor
-            .profile
-            .heads
-            .iter()
-            .map(|h| h.connector_hint.clone())
-            .collect();
-        let swap_row = row![
-            dropdown_saying(swap_hints.clone(), editor.swap_a.clone(), "Head A", Message::SwapSelectA, ControlWidth::M, scale),
-            dropdown_saying(swap_hints, editor.swap_b.clone(), "Head B", Message::SwapSelectB, ControlWidth::M, scale),
-            {
-                let ready = matches!(
-                    (&editor.swap_a, &editor.swap_b),
-                    (Some(a), Some(b)) if a != b
-                );
-                let btn = secondary_button("Toggle Swap");
-                if ready {
-                    btn.on_press(Message::ToggleSwap)
-                } else {
-                    btn
-                }
-            },
-        ]
-        .spacing(spacing::SM)
-        .align_y(iced::Alignment::Center);
-
-        let policy_button = |label: &'static str, value: &'static str| {
-            let active = editor.profile.extra_output_policy == value;
-            let btn = if active {
-                primary_button(label)
-            } else {
-                secondary_button(label)
-            };
-            btn.on_press(Message::SetPolicy(value.to_string()))
-        };
-        let policy_row = row![
-            policy_button("Extend Right", "extend_right"),
-            policy_button("Mirror", "mirror"),
-            policy_button("Disable", "disable"),
-        ]
-        .spacing(spacing::SM);
-
-        // Everything below is either rarely touched (numeric position —
-        // dragging the canvas is the real interaction, and Windows/macOS
-        // don't expose coordinates at all) or a fix for a specific problem
-        // you only reach after hitting it. Collapsed so the common path is
-        // scale/resolution/orientation and nothing else.
-        body = body.push(
-            container(
-                secondary_button(if self.show_advanced {
-                    "Hide advanced"
-                } else {
-                    "Show advanced"
-                })
-                .on_press(Message::ToggleAdvanced),
-            )
-            .width(Length::Fill),
-        );
-
-        if self.show_advanced {
-            if editor.available_modes.is_empty() && editor.selected_head().is_some() {
-                body = body.push(section(
-                    "Custom resolution",
-                    scale,
-                    column![
-                        // Deliberately doesn't assert *why*. The mode list is
-                        // empty when the head isn't plugged in, but also if
-                        // the daemon simply couldn't read it — claiming
-                        // "not connected" about a screen the user is looking
-                        // at is worse than saying nothing.
-                        meta_text(
-                            "Supported modes for this monitor couldn't be read, so \
-                             only its saved resolution is listed above. Set one \
-                             manually here if you need a different mode.",
-                            12.0,
-                            scale,
-                        ),
-                        row_field(
-                            "Width (px)",
-                            text_field("1920", &editor.field_width, ControlWidth::S, scale).on_input(Message::FieldWidth),
-                        ),
-                        row_field(
-                            "Height (px)",
-                            text_field("1080", &editor.field_height, ControlWidth::S, scale).on_input(Message::FieldHeight),
-                        ),
-                        row_field(
-                            "Refresh rate (Hz)",
-                            text_field("60", &editor.field_refresh, ControlWidth::S, scale).on_input(Message::FieldRefresh),
-                        ),
-                    ]
-                    .spacing(spacing::SM),
-                ));
-            }
-
-            if editor.selected_head().is_some() {
-                // The arrangement canvas is only on screen with 2+ heads, so
-                // don't point at something that isn't there.
-                let hint = if editor.profile.heads.len() > 1 {
-                    "Usually set by dragging on the arrangement above."
-                } else {
-                    "A single display sits at 0,0 — this only matters once a \
-                     second monitor is attached."
-                };
-                body = body.push(section(
-                    "Position",
-                    scale,
-                    column![
-                        meta_text(hint, 12.0, scale),
-                        row_field("X", text_field("0", &editor.field_x, ControlWidth::S, scale).on_input(Message::FieldX)),
-                        row_field("Y", text_field("0", &editor.field_y, ControlWidth::S, scale).on_input(Message::FieldY)),
-                    ]
-                    .spacing(spacing::SM),
-                ));
-            }
-
-            body = body.push(section(
-                "Monitors this profile doesn't cover",
-                scale,
-                column![
-                    meta_text(
-                        "What to do with a display that's plugged in but isn't part \
-                         of this profile.",
-                        12.0,
-                        scale,
-                    ),
-                    policy_row,
-                ]
-                .spacing(spacing::SM),
-            ));
-
-            // Only reachable — and only meaningful — with two or more heads.
-            if editor.profile.heads.len() > 1 {
-                body = body.push(section(
-                    "My monitors are swapped",
-                    scale,
-                    column![
-                        meta_text(
-                            "If two identical monitors got each other's settings, \
-                             Hyprforge can't tell them apart from their EDID alone. \
-                             Pick both and swap them.",
-                            12.0,
-                            scale,
-                        ),
-                        swap_row,
-                    ]
-                    .spacing(spacing::SM),
-                ));
-            }
-        }
-
-        if let Some(status) = &editor.status {
-            body = body.push(meta_text(status.clone(), 13.0, scale));
-        }
-        if let Some(err) = &editor.error {
-            body = body.push(scaled_text(format!("Error: {err}"), 13.0, scale));
-        }
-
-        // The Save & Apply bar is at the top of this body rather than
-        // here, and only when there is something unapplied — see
-        // `LayoutEditor::unapplied`.
-        //
-        // This page used to apply as you edited, on the GNOME HIG's
-        // reasoning that an instant-apply page needs no dismissal
-        // button, with the daemon's timed revert as the undo. The
-        // argument is sound and the result was not: arranging three
-        // monitors is drag, look, drag again, and having the screen
-        // rearrange itself between those is disorienting. The revert
-        // countdown stays — it is what makes applying safe — but it is
-        // a net for the apply you *asked* for, not a substitute for
-        // asking.
-        body.into()
-    }
 }
 
 /// How long any displayd query may take before the app gives up on it.
@@ -2507,23 +2882,25 @@ const CALL_TIMEOUT: Duration = hyprforge_core::command::TIMEOUT;
 /// means displayd is genuinely wedged rather than merely busy.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// Bounds one displayd call and turns whatever happened into a sentence.
+/// Bounds one displayd call and turns whatever happened into a [`Failure`].
 ///
-/// `what` names the call in the user's terms, since it is what they will
-/// read when the daemon doesn't answer.
+/// `what` names the call in the user's terms. The words are for the dim
+/// config line: a call that did not come back is
+/// [`Why::NotAnswering`], one nobody was there to take is
+/// [`Why::NotRunning`], and anything displayd answered is a refusal.
 async fn bounded<T>(
     what: &str,
     within: Duration,
     call: impl std::future::Future<Output = zbus::Result<T>>,
-) -> Result<T, String> {
+) -> Result<T, Failure> {
     match tokio::time::timeout(within, call).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!(
+        Ok(Err(e)) => Err(Failure::from_zbus(&e)),
+        Err(_) => Err(Failure::not_answering(format!(
             "{what} timed out after {}s — the display daemon isn't answering. \
              Check `systemctl --user status hyprforge-displayd`.",
             within.as_secs()
-        )),
+        ))),
     }
 }
 
@@ -2532,63 +2909,71 @@ async fn bounded<T>(
 /// Connecting can hang for the same reason a call can — a bus that
 /// accepts the socket and never replies — so the connection is no safer
 /// unbounded than the calls that follow it.
-async fn connect() -> Result<zbus::Connection, String> {
+async fn connect() -> Result<zbus::Connection, Failure> {
     match tokio::time::timeout(CALL_TIMEOUT, zbus::Connection::session()).await {
-        Ok(result) => result.map_err(|e| e.to_string()),
-        Err(_) => Err("the session bus isn't answering".to_string()),
+        Ok(result) => result.map_err(|e| Failure::from_zbus(&e)),
+        Err(_) => Err(Failure::not_answering("the session bus isn't answering")),
     }
 }
 
-async fn displayd(conn: &zbus::Connection) -> Result<DisplaydProxy<'_>, String> {
+async fn displayd(conn: &zbus::Connection) -> Result<DisplaydProxy<'_>, Failure> {
     bounded("connecting to the display daemon", CALL_TIMEOUT, DisplaydProxy::new(conn)).await
 }
 
-async fn load() -> Result<LoadedState, String> {
-    let conn = connect().await?;
-    let proxy = displayd(&conn).await?;
-    let profiles = bounded("listing display profiles", CALL_TIMEOUT, proxy.list_profiles())
-        .await?
-        .into_iter()
-        .map(|(id, name, head_count, last_used)| ProfileInfo {
-            id,
-            name,
-            head_count,
-            last_used,
-        })
-        .collect();
-    let current_fingerprint =
-        bounded("reading the current displays", CALL_TIMEOUT, proxy.get_current_fingerprint())
-            .await?;
-    let competing_monitor_rules = bounded(
-        "checking for competing monitor rules",
-        CALL_TIMEOUT,
-        proxy.competing_monitor_rules(),
-    )
-    .await?;
-    let current_profile =
-        bounded("reading the active profile", CALL_TIMEOUT, proxy.get_current_profile()).await?;
-    Ok(LoadedState {
-        profiles,
-        current_fingerprint,
-        competing_monitor_rules,
-        current_profile,
-    })
+/// One stored layout, parsed. What `GetProfile` sends that this page does not
+/// read is left out; what it fails to send is a refusal.
+async fn profile_of(proxy: &DisplaydProxy<'_>, id: &str) -> Result<ProfileDetail, Failure> {
+    let json = bounded("reading the layout", CALL_TIMEOUT, proxy.get_profile(id)).await?;
+    serde_json::from_str(&json).map_err(|e| Failure::refused(e.to_string()))
 }
 
-async fn apply(id: String) -> (String, Result<(), String>) {
+async fn read_layouts() -> Result<LoadedState, Failure> {
+    let conn = connect().await?;
+    let proxy = displayd(&conn).await?;
+    let mut profiles: Vec<ProfileInfo> = bounded("listing display profiles", CALL_TIMEOUT, proxy.list_profiles())
+        .await?
+        .into_iter()
+        .map(|(id, name, _head_count, _last_used)| ProfileInfo { id, name, screens: None })
+        .collect();
+    let current_fingerprint =
+        bounded("reading the current displays", CALL_TIMEOUT, proxy.get_current_fingerprint()).await?;
+    let competing_monitor_rules =
+        bounded("checking for competing monitor rules", CALL_TIMEOUT, proxy.competing_monitor_rules()).await?;
+    let current_profile = bounded("reading the active profile", CALL_TIMEOUT, proxy.get_current_profile()).await?;
+    // Each layout's screens, for the hint under its name. One that could not
+    // be read has no hint — never an empty layout — and once one has not
+    // answered the rest are not waited for: the list is not worth a wedged
+    // daemon's patience times the number of layouts.
+    for profile in &mut profiles {
+        match profile_of(&proxy, &profile.id).await {
+            Ok(detail) => {
+                let names: Vec<String> = detail
+                    .heads
+                    .iter()
+                    .filter(|h| h.enabled)
+                    .map(|h| screen_name(h, &detail.heads))
+                    .collect();
+                profile.screens = Some(screens_phrase(&names));
+            }
+            Err(failure) if failure.why == Why::NotAnswering => break,
+            Err(_) => {}
+        }
+    }
+    Ok(LoadedState { profiles, current_fingerprint, competing_monitor_rules, current_profile })
+}
+
+async fn apply(id: String) -> (String, Result<(), Failure>) {
     let result = apply_inner(&id).await;
     (id, result)
 }
 
 /// Always the reversible variant here: a GUI apply is exactly the case the
 /// confirm/revert window exists for. `ApplyProfile` stays immediate for
-/// scripted `displayctl` use, which has no banner to click.
-async fn apply_inner(id: &str) -> Result<(), String> {
+/// scripted `displayctl` use, which has no prompt to click.
+async fn apply_inner(id: &str) -> Result<(), Failure> {
     let conn = connect().await?;
     let proxy = displayd(&conn).await?;
-    bounded("applying the layout", APPLY_TIMEOUT, proxy.apply_profile_reversible(id))
-        .await
-        .map(|_seconds| ())
+    bounded("applying the layout", APPLY_TIMEOUT, proxy.apply_profile_reversible(id)).await.map(|_seconds| ())
 }
 
 /// What the pending change changed. Any failure — a daemon older than
@@ -2601,25 +2986,25 @@ async fn pending_changes() -> Vec<String> {
         let proxy = displayd(&conn).await?;
         bounded("describing the pending change", CALL_TIMEOUT, proxy.pending_changes()).await
     };
-    lines.await.unwrap_or_else(|e: String| {
-        tracing::debug!("the display daemon didn't describe the pending change: {e}");
+    lines.await.unwrap_or_else(|e: Failure| {
+        tracing::debug!(why = ?e.why, "the display daemon didn't describe the pending change");
         Vec::new()
     })
 }
 
-async fn confirm_layout() -> Result<(), String> {
+async fn confirm_layout() -> Result<(), Failure> {
     let conn = connect().await?;
     let proxy = displayd(&conn).await?;
     bounded("confirming the layout", CALL_TIMEOUT, proxy.confirm_layout()).await
 }
 
-async fn revert_layout() -> Result<(), String> {
+async fn revert_layout() -> Result<(), Failure> {
     let conn = connect().await?;
     let proxy = displayd(&conn).await?;
     bounded("reverting the layout", APPLY_TIMEOUT, proxy.revert_layout()).await
 }
 
-async fn rename(id: String, new_name: String) -> Result<(), String> {
+async fn rename(id: String, new_name: String) -> Result<(), Failure> {
     let conn = connect().await?;
     let proxy = displayd(&conn).await?;
     bounded("renaming the profile", CALL_TIMEOUT, proxy.rename_profile(&id, &new_name)).await
@@ -2642,13 +3027,10 @@ async fn rename(id: String, new_name: String) -> Result<(), String> {
 async fn apply_imported_geometry(
     profile_id: String,
     edits: Vec<(String, ImportGeometry)>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let conn = connect().await?;
     let proxy = displayd(&conn).await?;
-    let detail: ProfileDetail = serde_json::from_str(
-        &bounded("reading the profile", CALL_TIMEOUT, proxy.get_profile(&profile_id)).await?,
-    )
-    .map_err(|e| e.to_string())?;
+    let detail = profile_of(&proxy, &profile_id).await?;
 
     for (connector, geometry) in edits {
         // The stored head to write into. `connector_hint` is the connector
@@ -2679,77 +3061,58 @@ async fn apply_imported_geometry(
     Ok(())
 }
 
-async fn delete(id: String) -> Result<(), String> {
+async fn delete(id: String) -> Result<(), Failure> {
     let conn = connect().await?;
     let proxy = displayd(&conn).await?;
     bounded("deleting the profile", CALL_TIMEOUT, proxy.delete_profile(&id)).await
 }
 
-async fn load_profile(id: String) -> Result<ProfileDetail, String> {
+async fn load_profile(id: String) -> Result<ProfileDetail, Failure> {
     let conn = connect().await?;
     let proxy = displayd(&conn).await?;
-    let json = bounded("reading the profile", CALL_TIMEOUT, proxy.get_profile(&id)).await?;
-    serde_json::from_str(&json).map_err(|e| e.to_string())
-}
-
-async fn toggle_swap(profile_id: String, a: String, b: String) -> Result<ProfileDetail, String> {
-    let conn = connect().await?;
-    let proxy = displayd(&conn).await?;
-    bounded("swapping the displays", CALL_TIMEOUT, proxy.swap_heads(&profile_id, &a, &b)).await?;
-    load_profile(profile_id).await
-}
-
-async fn set_policy(profile_id: String, policy: String) -> Result<ProfileDetail, String> {
-    let conn = connect().await?;
-    let proxy = displayd(&conn).await?;
-    bounded(
-        "saving the extra-display policy",
-        CALL_TIMEOUT,
-        proxy.set_extra_output_policy(&profile_id, &policy),
-    )
-    .await?;
-    load_profile(profile_id).await
+    profile_of(&proxy, &id).await
 }
 
 /// `(connector_hint, x, y, width, height, refresh_mhz, scale, transform)`.
 type HeadGeometry = (String, i32, i32, i32, i32, i32, f64, String);
 
-/// Persists head geometry, and — only when `apply` — makes it live.
+/// Hands `draft` to displayd: its policy and swap differences, then every
+/// head's geometry, then — only when `apply` — the reversible apply that
+/// starts the countdown. Editing a layout that isn't the one in use must
+/// never switch the user's displays out from under them just because they
+/// touched a dropdown: those edits are saved and take effect the next time
+/// that setup is plugged in.
 ///
-/// Editing a profile that isn't the active one must never switch the user's
-/// displays out from under them just because they touched a dropdown. Those
-/// edits are saved and take effect the next time that setup is plugged in.
-async fn save_geometry(
-    profile_id: String,
-    heads: Vec<HeadGeometry>,
-    apply: bool,
-) -> Result<(), String> {
+/// What displayd stores is read **first**, here, and the plan is made from
+/// that and not from what the page remembers: a swap is a toggle, and a page
+/// that retried after a half-finished Apply from a stale memory would turn
+/// the swap back.
+async fn save_geometry(draft: ProfileDetail, apply: bool) -> Result<(), Failure> {
     let conn = connect().await?;
     let proxy = displayd(&conn).await?;
-    for (connector_hint, x, y, width, height, refresh_mhz, scale, transform) in heads {
-        bounded(
-            "saving the display position",
-            CALL_TIMEOUT,
-            proxy.set_head_geometry(
-                &profile_id,
-                &connector_hint,
-                x,
-                y,
-                width,
-                height,
-                refresh_mhz,
-                scale,
-                &transform,
-            ),
-        )
-        .await?;
+    let stored = profile_of(&proxy, &draft.id).await?;
+    for call in apply_plan(&draft, &stored, apply) {
+        match call {
+            Call::SetPolicy { profile, policy } => {
+                bounded("saving the extra-display policy", CALL_TIMEOUT, proxy.set_extra_output_policy(&profile, &policy)).await?;
+            }
+            Call::SwapHeads { profile, a, b } => {
+                bounded("swapping the displays", CALL_TIMEOUT, proxy.swap_heads(&profile, &a, &b)).await?;
+            }
+            Call::SetGeometry { profile, head: (connector_hint, x, y, width, height, refresh_mhz, scale, transform) } => {
+                bounded(
+                    "saving the display position",
+                    CALL_TIMEOUT,
+                    proxy.set_head_geometry(&profile, &connector_hint, x, y, width, height, refresh_mhz, scale, &transform),
+                )
+                .await?;
+            }
+            Call::ApplyReversible { profile } => {
+                bounded("applying the layout", APPLY_TIMEOUT, proxy.apply_profile_reversible(&profile)).await?;
+            }
+        }
     }
-    if !apply {
-        return Ok(());
-    }
-    bounded("applying the layout", APPLY_TIMEOUT, proxy.apply_profile_reversible(&profile_id))
-        .await
-        .map(|_seconds| ())
+    Ok(())
 }
 
 async fn fetch_modes(connector_hint: String) -> Vec<(i32, i32, i32, bool)> {
@@ -2763,6 +3126,7 @@ async fn fetch_modes(connector_hint: String) -> Vec<(i32, i32, i32, bool)> {
         .await
         .unwrap_or_default()
 }
+
 
 
 /// `None` if this isn't a `monitor` call, or it has no `output` at all
@@ -2883,7 +3247,6 @@ async fn forward_signals(
                 let _ = output
                     .send(Message::SignalReceived(SignalKind::ProfileApplied {
                         id: args.id.clone(),
-                        name: args.name.clone(),
                         tier: args.tier.clone(),
                     }))
                     .await;
@@ -2902,6 +3265,224 @@ async fn forward_signals(
     Ok(())
 }
 
+// --- what the offscreen render draws ----------------------------------------
+
+/// The states the offscreen render draws Displays and Saved layouts in.
+/// Invented: nothing here is read from this machine, and nothing asks displayd.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplaysFixture {
+    /// The laptop alone: one screen, and two layouts remembered.
+    OneScreen,
+    /// Docked: the Dell and the built-in screen.
+    TwoScreens,
+    /// Docked, with the Dell's scale changed to 150% and not applied.
+    TwoScreensDraft,
+    /// Docked, the built-in screen selected.
+    BuiltInSelected,
+    /// Two screens that report one name, so the swap is offered.
+    Identical,
+    /// ... and the swap pressed, waiting.
+    IdenticalSwapped,
+    /// The display service is not running, and its unit is installed.
+    NotRunning,
+    /// ... and nothing says its unit is installed.
+    NotRunningNoUnit,
+    /// ... and starting it did not bring it up.
+    StartFailed,
+    /// The page has not heard from displayd yet.
+    NotYetKnown,
+    /// displayd answers, and has not matched a layout to these screens yet.
+    NoLayoutYet,
+    /// displayd did not answer the last read: the rows stay.
+    NotAnswering,
+    /// displayd cannot read its own settings.
+    Unreadable,
+    /// The built-in screen's modes could not be read.
+    ModesUnreadable,
+    /// The person's own Hyprland config also sets screens.
+    ConfigAlsoSets,
+    /// Apply was refused, and the draft is kept.
+    ApplyRefused,
+    /// The prompt ran out: "Went back to the old settings".
+    WentBack,
+    /// The built-in screen is mirrored by a hand-written config.
+    Mirrored,
+    /// Saved layouts, nothing waiting.
+    SavedLayouts,
+    /// Saved layouts with a Use that was refused.
+    UseRefused,
+    /// A layout's dialog, its name as it is.
+    RenameOpen,
+    /// ... with a name that is another layout's.
+    RenameDuplicate,
+    /// ... with nothing typed.
+    RenameEmpty,
+    /// ... a new name that displayd refused.
+    RenameRefused,
+    /// Saved layouts with the policy changed and waiting.
+    PolicyDraft,
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_head(model: &str, connector: &str, (x, y): (i32, i32), (w, h): (i32, i32), mhz: i32, scale: f64) -> serde_json::Value {
+    serde_json::json!({
+        "make": "Fixture Maker", "model": model, "serial": "0", "connector_hint": connector,
+        "x": x, "y": y, "width": w, "height": h, "refresh_mhz": mhz,
+        "scale": scale, "transform": "Normal", "enabled": true,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_profile(id: &str, name: &str, heads: Vec<serde_json::Value>) -> ProfileDetail {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "name": name, "extra_output_policy": "extend_right", "head_swaps": [], "head": heads,
+    }))
+    .expect("the fixture is a profile")
+}
+
+#[cfg(test)]
+impl DisplaysModule {
+    /// A module in a given state, built by feeding `update` what displayd
+    /// would have answered — the tasks it returns are dropped, so nothing
+    /// asks displayd, runs `systemctl`, or touches this machine.
+    pub(crate) fn render_fixture(&mut self, fixture: DisplaysFixture) {
+        use super::user_service::fake::FakeUnits;
+        use DisplaysFixture as F;
+        let units = match fixture {
+            F::NotRunning | F::StartFailed => FakeUnits::new(Some(true), Ok(())),
+            _ => FakeUnits::new(Some(false), Ok(())),
+        };
+        *self = DisplaysModule::fresh(Arc::new(units), HyprConfig::Lua(std::path::PathBuf::new()), None);
+        let dell = || fixture_head("Dell U2723QE", "DP-1", (0, 0), (3840, 2160), 60000, 1.0);
+        let built_in = |at: (i32, i32)| fixture_head("0x0BC9", "eDP-1", at, (2560, 1600), 165000, 1.6);
+        let home = fixture_profile("home", "Home desk", vec![dell(), built_in((3840, 1160))]);
+        let laptop = fixture_profile("laptop", "Laptop only", vec![built_in((0, 0))]);
+        let twins = fixture_profile(
+            "twins",
+            "Home desk",
+            vec![
+                fixture_head("Dell U2723QE", "DP-1", (0, 0), (2560, 1440), 60000, 1.0),
+                fixture_head("Dell U2723QE", "DP-2", (2560, 0), (2560, 1440), 60000, 1.0),
+            ],
+        );
+        let (in_use, others): (ProfileDetail, Vec<ProfileDetail>) = match fixture {
+            F::OneScreen => (laptop.clone(), vec![home.clone()]),
+            F::Identical | F::IdenticalSwapped => (twins.clone(), vec![laptop.clone()]),
+            _ => (home.clone(), vec![laptop.clone()]),
+        };
+        let info = |p: &ProfileDetail| ProfileInfo {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            screens: Some(screens_phrase(&p.heads.iter().map(|h| screen_name(h, &p.heads)).collect::<Vec<_>>())),
+        };
+        let mut listed: Vec<ProfileInfo> = std::iter::once(&in_use).chain(others.iter()).map(info).collect();
+        // Home desk first, as displayd lists by what was used last.
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        let loaded = |m: &mut DisplaysModule| {
+            let state = LoadedState {
+                profiles: listed.clone(),
+                current_fingerprint: "0000000000000000".to_string(),
+                competing_monitor_rules: if fixture == F::ConfigAlsoSets { vec!["hyprland.lua".to_string()] } else { Vec::new() },
+                current_profile: in_use.id.clone(),
+            };
+            let _ = m.update(Message::Loaded(m.load_gen, Ok(state)));
+        };
+        match fixture {
+            F::NotRunning | F::NotRunningNoUnit | F::StartFailed => {
+                let _ = self.update(Message::Loaded(self.load_gen, Err(Failure { why: Why::NotRunning, text: "no one owns the name".into() })));
+                let _ = self.update(Message::UnitChecked(self.units.installed(DISPLAYD_UNIT)));
+                if fixture == F::StartFailed {
+                    self.starting = true;
+                    let _ = self.update(Message::ServiceStarted(Err("exit status 5".into())));
+                }
+                return;
+            }
+            F::NotYetKnown => return,
+            F::Unreadable => {
+                let _ = self.update(Message::Loaded(self.load_gen, Err(Failure::refused("profiles.toml: expected a table"))));
+                return;
+            }
+            _ => {}
+        }
+        loaded(self);
+        if fixture == F::NoLayoutYet {
+            self.current_profile_id = None;
+            self.editor = None;
+            return;
+        }
+        // The layout in use, read for the editor, and the screen's modes.
+        let _ = self.update(Message::LayoutLoaded(self.editor_gen, Ok(in_use.clone())));
+        let _ = self.update(Message::CurrentLayoutRead(self.current_gen, in_use.id.clone(), Ok(in_use.clone())));
+        let modes_dell = vec![(3840, 2160, 60000, true), (3840, 2160, 30000, false), (2560, 1440, 60000, false), (1920, 1080, 60000, false)];
+        let modes_built_in = vec![(2560, 1600, 165000, true), (2560, 1600, 60000, false), (1920, 1200, 60000, false)];
+        let selected = self.editor.as_ref().and_then(|e| e.selected.clone()).unwrap_or_default();
+        let _ = self.update(Message::ModesLoaded(selected.clone(), if selected == "eDP-1" { modes_built_in.clone() } else { modes_dell }));
+        match fixture {
+            F::BuiltInSelected => {
+                let _ = self.update(Message::SelectHead("eDP-1".into()));
+                let _ = self.update(Message::ModesLoaded("eDP-1".into(), modes_built_in));
+            }
+            F::ModesUnreadable => {
+                let _ = self.update(Message::SelectHead("eDP-1".into()));
+                let _ = self.update(Message::ModesLoaded("eDP-1".into(), Vec::new()));
+            }
+            F::TwoScreensDraft | F::ApplyRefused => {
+                let _ = self.update(Message::FieldScale("150.0000".into()));
+                if fixture == F::ApplyRefused {
+                    let _ = self.update(Message::ApplyEditor);
+                    let _ = self.update(Message::LayoutSaved(Err(Failure::refused("the compositor refused the mode"))));
+                }
+            }
+            F::IdenticalSwapped => {
+                let _ = self.update(Message::SwapThem);
+            }
+            F::WentBack => {
+                let _ = self.update(Message::SignalReceived(SignalKind::RevertResolved { reverted: true }));
+            }
+            F::Mirrored => {
+                if let Some(editor) = &mut self.editor {
+                    for head in editor.profile.heads.iter_mut().chain(editor.stored.heads.iter_mut()) {
+                        if head.connector_hint == "eDP-1" {
+                            head.transform = "Flipped".to_string();
+                        }
+                    }
+                }
+                let _ = self.update(Message::SelectHead("eDP-1".into()));
+                let _ = self.update(Message::ModesLoaded("eDP-1".into(), modes_built_in));
+            }
+            F::UseRefused => {
+                let _ = self.update(Message::Apply("laptop".into()));
+                let _ = self.update(Message::Applied("laptop".into(), Err(Failure::refused("no such mode"))));
+            }
+            F::RenameOpen | F::RenameDuplicate | F::RenameEmpty | F::RenameRefused => {
+                let _ = self.update(Message::OpenLayout("home".into()));
+                match fixture {
+                    F::RenameDuplicate => {
+                        let _ = self.update(Message::RenameInput(Typed("Laptop only".into())));
+                    }
+                    F::RenameEmpty => {
+                        let _ = self.update(Message::RenameInput(Typed(String::new())));
+                    }
+                    F::RenameRefused => {
+                        let _ = self.update(Message::RenameInput(Typed("Office".into())));
+                        let _ = self.update(Message::RenameSubmit);
+                        let _ = self.update(Message::Renamed(Err(Failure::refused("no such profile"))));
+                    }
+                    _ => {}
+                }
+            }
+            F::PolicyDraft => {
+                let _ = self.update(Message::PolicyChosen("mirror".into()));
+            }
+            F::NotAnswering => {
+                let _ = self.update(Message::Loaded(self.load_gen, Err(Failure::not_answering("listing display profiles timed out"))));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod call_bounds {
     use super::*;
@@ -2914,7 +3495,7 @@ mod call_bounds {
     async fn a_daemon_that_never_answers_becomes_an_error_not_a_wait() {
         let never = std::future::pending::<zbus::Result<()>>();
         let result = bounded("applying the layout", APPLY_TIMEOUT, never).await;
-        let message = result.expect_err("a call that never returns must not resolve to Ok");
+        let message = result.expect_err("a call that never returns must not resolve to Ok").to_string();
         assert!(message.contains("applying the layout"), "{message}");
         assert!(message.contains("isn't answering"), "{message}");
     }
@@ -2941,37 +3522,10 @@ mod call_bounds {
         assert!(bounded("listing display profiles", CALL_TIMEOUT, never).await.is_err());
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Choosing a resolution in the editor's dropdown sends that resolution.
-    #[test]
-    fn choosing_a_resolution_from_the_displays_dropdown_sends_it() {
-        hyprforge_ui::density::init(hyprforge_ui::density::Density::Comfortable);
-        crate::modules::with_temp_env(|_dir| {
-            let (mut m, _) = DisplaysModule::new();
-            m.render_fixture(true);
-            let mut sim = iced_test::Simulator::with_size(
-                iced::Settings::default(),
-                iced::Size::new(1100.0, 3200.0),
-                m.view(FontScale(1.0)),
-            );
-            let y = crate::modules::testing::row_y(&mut sim, "Resolution");
-            // The dropdown is the row's control, at its end less the page's
-            // padding and the row's own.
-            let x = 1100.0 - spacing::LG - 4.0 - 60.0;
-            crate::modules::testing::press_at(&mut sim, iced::Point::new(x, y));
-            // The list opens under the field, 36 an option: the first.
-            crate::modules::testing::press_at(&mut sim, iced::Point::new(x, y + 18.0 + 18.0));
-            let sent: Vec<Message> = sim.into_messages().collect();
-            assert!(
-                matches!(sent.as_slice(), [Message::ResolutionSelected(_)]),
-                "one resolution chosen, nothing else: {sent:?}"
-            );
-        });
-    }
 
     /// A verbatim `GetProfile` payload, captured from the daemon running
     /// against its mock backend. Kept literal so a rename on the daemon side
@@ -3029,7 +3583,7 @@ mod tests {
         crate::modules::with_temp_env(|_dir| {
             let (mut m, _) = DisplaysModule::new();
             assert_eq!(m.reading(), Reading::Pending, "nothing answered yet");
-            m.connected = true;
+            m.service = Service::Running;
             m.current_profile_id = Some("clamshell".into());
             let _ = m.read_current_layout(false);
             assert_eq!(m.current_fetching.as_deref(), Some("clamshell"), "the module asks for the current layout");
@@ -3039,7 +3593,7 @@ mod tests {
 
             // Edit on another saved profile replaces the editor, and not
             // what is on the desk: the snapshot is not written by it.
-            let _ = m.update(Message::LayoutLoaded(Ok(profile(
+            let _ = m.update(Message::LayoutLoaded(m.editor_gen, Ok(profile(
                 "desk",
                 &[("eDP-1", "Built-in", true), ("DP-2", "A", true), ("DP-3", "B", true)],
             ))));
@@ -3059,11 +3613,11 @@ mod tests {
             _ => None,
         };
         let applied = |id: &str| {
-            Message::SignalReceived(SignalKind::ProfileApplied { id: id.into(), name: id.into(), tier: "exact".into() })
+            Message::SignalReceived(SignalKind::ProfileApplied { id: id.into(), tier: "exact".into() })
         };
         crate::modules::with_temp_env(|_dir| {
             let (mut m, _) = DisplaysModule::new();
-            m.connected = true;
+            m.service = Service::Running;
             m.current_profile_id = Some("desk".into());
             let _ = m.read_current_layout(false);
             let _ = m.update(Message::CurrentLayoutRead(
@@ -3153,7 +3707,7 @@ mod tests {
         };
         crate::modules::with_temp_env(|_dir| {
             let (mut m, _) = DisplaysModule::new();
-            m.connected = true;
+            m.service = Service::Running;
             m.current_profile_id = Some("desk".into());
             let _ = m.read_current_layout(false);
             let older = m.current_gen;
@@ -3197,48 +3751,9 @@ mod tests {
         h
     }
 
-    /// Two monitors that report the same EDID are told apart by their
-    /// connector — the one thing that differs, and the one printed on
-    /// the socket the cable goes into.
-    #[test]
-    fn identical_monitors_are_told_apart_on_the_canvas() {
-        let heads = vec![
-            head("DP-11", "AOC", "2475W"),
-            head("DP-12", "AOC", "2475W"),
-            head("HDMI-A-1", "DELL", "U2720Q"),
-        ];
-        assert_eq!(canvas_label(&heads[0], &heads), "AOC 2475W (DP-11)");
-        assert_eq!(canvas_label(&heads[1], &heads), "AOC 2475W (DP-12)");
-        assert_eq!(
-            canvas_label(&heads[2], &heads),
-            "DELL U2720Q",
-            "a name nothing shares is left alone — the tiles are small"
-        );
-    }
 
-    /// One monitor is never ambiguous with itself.
-    #[test]
-    fn a_single_monitor_keeps_its_plain_name() {
-        let heads = vec![head("DP-4", "DELL", "U2720Q")];
-        assert_eq!(canvas_label(&heads[0], &heads), "DELL U2720Q");
-    }
 
-    /// Two built-in panels would both be "Built-in display" — rare, but
-    /// the rule is about the name being shared, not about EDIDs.
-    #[test]
-    fn two_built_in_panels_are_told_apart_too() {
-        let heads = vec![head("eDP-1", "BOE", "0x0BC9"), head("eDP-2", "AUO", "0x1234")];
-        assert_eq!(canvas_label(&heads[0], &heads), "Built-in display (eDP-1)");
-    }
 
-    #[test]
-    fn internal_panels_get_a_generic_friendly_name() {
-        // Their EDID model is a part number, so it's no more useful than
-        // the connector it replaces.
-        assert_eq!(head("eDP-2", "BOE", "0x0BC9").display_name(), "Built-in display");
-        assert_eq!(head("LVDS-1", "", "").display_name(), "Built-in display");
-        assert_eq!(head("DSI-1", "", "").display_name(), "Built-in display");
-    }
 
     #[test]
     fn canvas_geometry_is_logical_so_scaled_panels_draw_at_their_real_size() {
@@ -3291,31 +3806,8 @@ mod tests {
         assert_eq!(h.logical_size(), (1920, 1080));
     }
 
-    #[test]
-    fn external_monitors_are_named_from_their_edid() {
-        assert_eq!(head("DP-4", "DELL", "U2720Q").display_name(), "DELL U2720Q");
-        assert_eq!(head("DP-4", "", "U2720Q").display_name(), "U2720Q");
-    }
 
-    #[test]
-    fn a_blank_edid_falls_back_to_the_connector() {
-        // Blank EDID is normal, not a bug — showing an empty name would be
-        // worse than showing DP-4.
-        assert_eq!(head("DP-4", "", "").display_name(), "DP-4");
-        assert_eq!(head("HDMI-A-1", "SOMEMAKE", "").display_name(), "HDMI-A-1");
-    }
 
-    #[test]
-    fn the_picker_keeps_the_connector_to_disambiguate_identical_monitors() {
-        // Two of the same model must not render as two identical entries.
-        let choice = HeadChoice::new(&head("DP-4", "DELL", "U2720Q"));
-        assert_eq!(choice.to_string(), "DELL U2720Q (DP-4)");
-        assert_eq!(choice.hint, "DP-4", "the connector stays the identity");
-
-        // No point repeating it when the name already *is* the connector.
-        let bare = HeadChoice::new(&head("DP-4", "", ""));
-        assert_eq!(bare.to_string(), "DP-4");
-    }
 
     #[test]
     fn refresh_rates_render_without_losing_fractional_values() {
@@ -3654,4 +4146,845 @@ mod tests {
         assert_eq!(live[0].description, "Dell U2720Q (DP-1)");
     }
 
+    // --- the pictures' pages, asked what they say --------------------------
+
+    use super::super::user_service::fake::FakeUnits;
+    use hyprforge_ui::density::{self, Density};
+    use std::sync::atomic::Ordering;
+
+    fn module(fixture: DisplaysFixture) -> DisplaysModule {
+        let mut m = DisplaysModule::fresh(Arc::new(FakeUnits::new(None, Ok(()))), HyprConfig::Lua(std::path::PathBuf::new()), None);
+        m.render_fixture(fixture);
+        m
+    }
+
+    fn simulator(element: Element<'_, Message>) -> iced_test::Simulator<'_, Message> {
+        density::init(Density::Comfortable);
+        iced_test::Simulator::with_size(iced::Settings::default(), iced::Size::new(1100.0, 2400.0), element)
+    }
+
+    fn page(m: &DisplaysModule, names: bool) -> Element<'_, Message> {
+        m.displays_page(FontScale::default(), names, false, Instant::now())
+    }
+
+    fn layouts(m: &DisplaysModule, names: bool) -> Element<'_, Message> {
+        m.saved_layouts_page(FontScale::default(), names, Instant::now())
+    }
+
+    fn says(element: Element<'_, Message>, text: &str) -> bool {
+        simulator(element).find(text).is_ok()
+    }
+
+    fn pressing(element: Element<'_, Message>, text: &str) -> Vec<Message> {
+        let mut sim = simulator(element);
+        sim.click(text).unwrap_or_else(|_| panic!("a row or button saying {text:?}"));
+        sim.into_messages().collect()
+    }
+
+    fn card_says(m: &DisplaysModule, text: &str) -> bool {
+        let scale = FontScale::default();
+        says(m.dialog(scale, false).expect("the dialog is open").card.view(1100.0, scale), text)
+    }
+
+    fn can_press_save(m: &DisplaysModule) -> bool {
+        m.dialog(FontScale::default(), false).expect("the dialog is open").card.confirm_message().is_some()
+    }
+
+    /// Whether `task` has anything for the runtime to do. **Never run**: what
+    /// a Displays task does is ask displayd, and no test does that.
+    fn does_something(task: Task<Message>) -> bool {
+        task.units() > 0
+    }
+
+    fn named(connector: &str, make: &str, model: &str) -> HeadDetail {
+        let mut h = detail().heads.remove(0);
+        h.connector_hint = connector.to_string();
+        h.make = make.to_string();
+        h.model = model.to_string();
+        h
+    }
+
+    // --- how a screen is named ---------------------------------------------
+
+    #[test]
+    fn a_screen_is_named_by_its_model_and_the_laptop_panel_is_the_built_in_screen_everywhere() {
+        let heads = vec![named("DP-1", "Dell Inc.", "Dell U2723QE"), named("eDP-1", "BOE", "0x0BC9")];
+        assert_eq!(screen_name(&heads[0], &heads), "Dell U2723QE", "the model, not the make and model");
+        assert_eq!(screen_name(&heads[1], &heads), "Built-in screen", "whatever its EDID says");
+        for connector in ["LVDS-1", "DSI-1", "eDP-2"] {
+            let panel = vec![named(connector, "", "")];
+            assert_eq!(screen_name(&panel[0], &panel), "Built-in screen", "{connector}");
+        }
+        // The make when there is no model; "Screen N" when it says nothing.
+        let make_only = vec![named("DP-1", "Maker", "")];
+        assert_eq!(screen_name(&make_only[0], &make_only), "Maker");
+        let nameless = vec![named("HDMI-A-1", "", ""), named("DP-4", "", "")];
+        assert_eq!(screen_name(&nameless[1], &nameless), "Screen 1", "counted in connector order");
+        assert_eq!(screen_name(&nameless[0], &nameless), "Screen 2");
+
+        // "everywhere": Home says the same two words for the same panel.
+        let home = crate::states::displays_phrase(&[crate::states::Monitor { connector: "eDP-1".into(), model: "0x0BC9".into() }]);
+        assert_eq!(home.as_deref(), Some(screen_name(&heads[1], &heads).as_str()));
+    }
+
+    #[test]
+    fn two_identical_screens_are_numbered_and_never_named_by_their_socket() {
+        // Listed the other way round: the connector decides which is which.
+        let heads = vec![named("DP-2", "Dell Inc.", "Dell U2723QE"), named("DP-1", "Dell Inc.", "Dell U2723QE")];
+        assert_eq!(screen_name(&heads[1], &heads), "Dell U2723QE 1");
+        assert_eq!(screen_name(&heads[0], &heads), "Dell U2723QE 2");
+        let m = module(DisplaysFixture::Identical);
+        assert!(!says(page(&m, false), "DP-1") && !says(page(&m, false), "DP-2"), "no socket without config names");
+        assert!(says(page(&m, true), "DP-1"), "with them, the selected one's");
+        // Three of a kind are numbered the same way, and an unlike one is left alone.
+        let mixed = vec![named("DP-3", "A", "Same"), named("DP-1", "A", "Same"), named("DP-2", "A", "Same"), named("HDMI-A-1", "B", "Other")];
+        let said: Vec<String> = mixed.iter().map(|h| screen_name(h, &mixed)).collect();
+        assert_eq!(said, ["Same 3", "Same 1", "Same 2", "Other"]);
+    }
+
+    #[test]
+    fn the_connector_appears_only_while_config_names_are_shown() {
+        let m = module(DisplaysFixture::TwoScreens);
+        assert!(!says(page(&m, false), "DP-1"));
+        assert!(says(page(&m, true), "DP-1"), "the selected screen's connector, on the dim line");
+        let one = module(DisplaysFixture::OneScreen);
+        assert!(!says(page(&one, false), "eDP-1"));
+        assert!(says(page(&one, true), "eDP-1"), "a lone screen has no Screen row, so its Scale row carries it");
+        // And the fingerprint and the files, nowhere else.
+        let competing = module(DisplaysFixture::ConfigAlsoSets);
+        assert!(!says(page(&competing, false), "hyprland.lua") && !says(page(&competing, false), "fingerprint 0000000000000000"));
+        assert!(says(page(&competing, true), "hyprland.lua"));
+        assert!(says(page(&competing, true), "fingerprint 0000000000000000"));
+    }
+
+    // --- the rows ----------------------------------------------------------
+
+    #[test]
+    fn one_screen_shows_scale_resolution_refresh_and_orientation_and_no_arrangement() {
+        let m = module(DisplaysFixture::OneScreen);
+        for label in ["Scale", "Resolution", "Refresh rate", "Orientation"] {
+            assert!(says(page(&m, false), label), "{label}");
+        }
+        assert!(!m.editor.as_ref().unwrap().shows_arrangement(), "nothing to arrange with one screen");
+        assert!(!says(page(&m, false), "Screen"), "and nothing to pick between");
+        assert!(!says(page(&m, false), "Use this screen"), "that is D3's, and waits for displayd's SetHeadEnabled");
+    }
+
+    #[test]
+    fn two_screens_add_the_arrangement_and_the_screen_picker() {
+        let m = module(DisplaysFixture::TwoScreens);
+        assert!(m.editor.as_ref().unwrap().shows_arrangement());
+        assert!(says(page(&m, false), "Screen"));
+        for label in ["Scale", "Resolution", "Refresh rate", "Orientation"] {
+            assert!(says(page(&m, false), label), "{label}");
+        }
+    }
+
+    #[test]
+    fn scale_is_offered_as_the_percentages_hyprland_takes_and_a_stored_value_off_the_list_is_shown_as_itself() {
+        // 2560 × 1600: 150% is not a scale it can take, so 160% is what is offered.
+        let (options, _) = scale_choices(2560, 1600, "100");
+        let words: Vec<String> = options.iter().map(ToString::to_string).collect();
+        assert!(words.contains(&"160%".to_string()) && !words.contains(&"150%".to_string()), "{words:?}");
+        // No "(recommended)" on any: the design says percentages and nothing else.
+        assert!(words.iter().all(|w| w.ends_with('%') && !w.contains('(')), "{words:?}");
+        // A stored 5/3 is a percentage of its own, to two places.
+        let (options, current) = scale_choices(2560, 1600, &format!("{:.4}", 500.0 / 3.0));
+        let current = current.expect("a stored scale is read");
+        assert_eq!(ScaleChoice { percent: current }.to_string(), "166.67%");
+        assert!(options.iter().any(|c| c.to_string() == "166.67%"), "listed, so it can be seen and kept");
+        // Dell at 100%: whole percentages are written whole.
+        assert_eq!(ScaleChoice { percent: 100.0 }.to_string(), "100%");
+        assert_eq!(ScaleChoice { percent: 125.0000001 }.to_string(), "125%");
+    }
+
+    #[test]
+    fn refresh_rate_is_a_dropdown_fastest_first_with_only_the_chosen_resolutions_rates() {
+        let m = module(DisplaysFixture::TwoScreens);
+        let options = mode_options(m.editor.as_ref().unwrap());
+        let hz: Vec<String> = options.refresh_rates.iter().map(ToString::to_string).collect();
+        // The Dell at 3840 × 2160 has 60 and 30; its 2560 × 1440 and 1920 × 1080 modes are not offered here.
+        assert_eq!(hz, ["60 Hz", "30 Hz"]);
+        let res: Vec<String> = options.resolutions.iter().map(ToString::to_string).collect();
+        assert_eq!(res, ["3840 × 2160 (recommended)", "2560 × 1440", "1920 × 1080"], "largest first, the preferred mode marked");
+        // Choosing another resolution changes the rates it offers — and never raises anything not asked for.
+        let mut m = m;
+        let _ = m.update(Message::ResolutionSelected(ResolutionOption { width: 1920, height: 1080, preferred: false }));
+        let hz: Vec<String> = mode_options(m.editor.as_ref().unwrap()).refresh_rates.iter().map(ToString::to_string).collect();
+        assert_eq!(hz, ["60 Hz"]);
+        // Always a dropdown: with four rates and with one, the row has the same control.
+        assert!(says(page(&m, false), "Refresh rate"));
+    }
+
+    #[test]
+    fn orientation_reads_in_words_and_a_mirrored_one_set_elsewhere_is_shown_not_offered() {
+        assert_eq!(orientation_options("Normal"), ["Landscape", "Portrait", "Landscape, upside down", "Portrait, upside down"]);
+        // A mirrored one is a hand-written config's: offered only while it is what is stored.
+        let kept = orientation_options("Flipped");
+        assert_eq!(kept.len(), 5);
+        assert_eq!(kept.last().map(String::as_str), Some("Landscape, mirrored"));
+        assert!(!orientation_options("Rotate90").iter().any(|o| o.contains("mirrored")));
+        for (raw, label) in TRANSFORM_RAW.iter().zip(TRANSFORM_LABELS) {
+            assert_eq!(transform_to_label(raw), label);
+            assert_eq!(label_to_transform(label), *raw, "a label picked maps back to what is written");
+        }
+        assert!(TRANSFORM_LABELS.iter().all(|l| !l.contains('°') && !l.contains('(')), "no degrees, no parentheses");
+        // Shown as itself: the box holds the mirrored one while it is what is stored.
+        let m = module(DisplaysFixture::Mirrored);
+        let editor = m.editor.as_ref().unwrap();
+        assert_eq!(editor.field_transform, "Landscape, mirrored");
+        assert!(orientation_options(&editor.stored_head("eDP-1").unwrap().transform).contains(&editor.field_transform));
+    }
+
+    #[test]
+    fn swapping_is_offered_only_for_two_screens_of_one_name_and_waits_for_apply() {
+        let mixed = module(DisplaysFixture::Identical);
+        assert!(says(page(&mixed, false), MIXED_UP) && says(page(&mixed, false), "Swap them"));
+        for fixture in [DisplaysFixture::TwoScreens, DisplaysFixture::OneScreen] {
+            assert!(!says(page(&module(fixture), false), MIXED_UP), "{fixture:?}");
+        }
+        let mut m = mixed;
+        assert!(m.pending().is_none());
+        // Pressing sends the shell's message, and the message calls nobody.
+        assert!(matches!(pressing(page(&m, false), "Swap them").as_slice(), [Message::SwapThem]));
+        assert!(!does_something(m.update(Message::SwapThem)), "no displayd call until Apply");
+        assert!(m.pending().is_some(), "it is the layout's draft");
+        let editor = m.editor.as_ref().unwrap();
+        let plan = apply_plan(&editor.profile, &editor.stored, true);
+        assert!(matches!(plan.first(), Some(Call::SwapHeads { a, b, .. }) if a == "DP-1" && b == "DP-2"), "{plan:?}");
+        // And again: there and back leaves nothing waiting.
+        let _ = m.update(Message::SwapThem);
+        assert!(m.pending().is_none() && !m.editor.as_ref().unwrap().is_dirty());
+    }
+
+    #[test]
+    fn the_extra_screen_choice_waits_for_apply_with_the_layout() {
+        let mut m = module(DisplaysFixture::SavedLayouts);
+        assert!(says(layouts(&m, false), ANOTHER_SCREEN));
+        assert_eq!(policy_label(&m.editor.as_ref().unwrap().profile.extra_output_policy), "Put it beside the others");
+        assert!(!does_something(m.update(Message::PolicyChosen("mirror".into()))), "nothing is sent");
+        assert!(m.pending().is_some() && m.saved_layouts_has_changes(), "one bar, and the dot on the link to this page");
+        let editor = m.editor.as_ref().unwrap();
+        assert!(matches!(apply_plan(&editor.profile, &editor.stored, true).first(), Some(Call::SetPolicy { policy, .. }) if policy == "mirror"));
+        let _ = m.update(Message::PolicyChosen("extend_right".into()));
+        assert!(m.pending().is_none(), "back to what is stored");
+        // The three words, and a hand-written policy shown as itself.
+        assert_eq!(policy_label("mirror"), "Show the same picture");
+        assert_eq!(policy_label("disable"), "Leave it off");
+        assert_eq!(policy_label("wibble"), "wibble");
+    }
+
+    #[test]
+    fn there_and_back_leaves_nothing_waiting() {
+        let mut m = module(DisplaysFixture::TwoScreens);
+        assert!(m.pending().is_none());
+        // A dropdown returned to its stored value.
+        let _ = m.update(Message::FieldScale("150.0000".into()));
+        assert!(m.pending().is_some());
+        let _ = m.update(Message::FieldScale("100.0000".into()));
+        assert!(m.pending().is_none(), "scale back");
+        let _ = m.update(Message::FieldTransform("Portrait".into()));
+        assert!(m.pending().is_some());
+        let _ = m.update(Message::FieldTransform("Landscape".into()));
+        assert!(m.pending().is_none(), "orientation back");
+        // A screen dragged away and back.
+        let _ = m.update(Message::HeadDragMoved("eDP-1".into(), 100, 100));
+        assert!(m.pending().is_some());
+        let _ = m.update(Message::HeadDragMoved("eDP-1".into(), 3840, 1160));
+        assert!(m.pending().is_none(), "dragged back");
+        // And what Discard does.
+        let _ = m.update(Message::FieldScale("150.0000".into()));
+        let _ = m.update(Message::DiscardEdits);
+        assert!(m.pending().is_none());
+    }
+
+    #[test]
+    fn nothing_is_sent_to_displayd_until_apply() {
+        let mut m = module(DisplaysFixture::TwoScreens);
+        let edits = [
+            Message::FieldScale("150.0000".into()),
+            Message::FieldTransform("Portrait".into()),
+            Message::HeadDragMoved("eDP-1".into(), 10, 10),
+            Message::ResolutionSelected(ResolutionOption { width: 1920, height: 1080, preferred: false }),
+            Message::RefreshSelected(RefreshOption { mhz: 60000 }),
+            Message::FieldRefresh("30".into()),
+            Message::FieldWidth("1920".into()),
+            Message::FieldHeight("1080".into()),
+            Message::PolicyChosen("disable".into()),
+            Message::DiscardEdits,
+        ];
+        for edit in edits {
+            let shown = format!("{edit:?}");
+            assert!(!does_something(m.update(edit)), "{shown} sent something");
+        }
+        // Apply is the one press that does: and a second while it runs does not.
+        let _ = m.update(Message::FieldScale("150.0000".into()));
+        assert!(does_something(m.update(Message::ApplyEditor)));
+        assert!(!does_something(m.update(Message::ApplyEditor)), "a second press waits for the first");
+        // One bar for all of it.
+        let summary = m.pending().expect("waiting").summary;
+        assert_eq!(summary, "1 pending change");
+    }
+
+    #[test]
+    fn applying_sends_policy_and_swap_before_the_geometry_and_then_asks_for_the_countdown() {
+        let stored = fixture_profile("home", "Home desk", vec![
+            fixture_head("Dell U2723QE", "DP-1", (0, 0), (3840, 2160), 60000, 1.0),
+            fixture_head("Dell U2723QE", "DP-2", (3840, 0), (3840, 2160), 60000, 1.0),
+        ]);
+        let mut draft = stored.clone();
+        draft.extra_output_policy = "mirror".into();
+        draft.head_swaps = vec![("DP-2".into(), "DP-1".into())];
+        draft.heads[0].scale = 1.5;
+        draft.heads[1].x = 2560;
+        let plan = apply_plan(&draft, &stored, true);
+        let kinds: Vec<&str> = plan
+            .iter()
+            .map(|c| match c {
+                Call::SetPolicy { .. } => "policy",
+                Call::SwapHeads { .. } => "swap",
+                Call::SetGeometry { .. } => "geometry",
+                Call::ApplyReversible { .. } => "apply",
+            })
+            .collect();
+        assert_eq!(kinds, ["policy", "swap", "geometry", "geometry", "apply"], "{plan:?}");
+        // Every head's geometry, as this page always sent it.
+        assert!(matches!(&plan[2], Call::SetGeometry { head, .. } if head.0 == "DP-1" && head.6 == 1.5));
+        assert!(matches!(&plan[3], Call::SetGeometry { head, .. } if head.0 == "DP-2" && head.1 == 2560));
+        // The swap is one toggle, in either order of the pair.
+        assert!(matches!(&plan[1], Call::SwapHeads { a, b, .. } if (a.as_str(), b.as_str()) == ("DP-1", "DP-2")));
+        // Another saved layout is written and never put on the screens.
+        let saved_only = apply_plan(&draft, &stored, false);
+        assert!(!saved_only.iter().any(|c| matches!(c, Call::ApplyReversible { .. })));
+        // A layout with nothing else to say is geometry and the countdown alone.
+        let plain = apply_plan(&stored, &stored, true);
+        assert!(matches!(plain.as_slice(), [Call::SetGeometry { .. }, Call::SetGeometry { .. }, Call::ApplyReversible { .. }]));
+        // A swap already stored and still wanted is not toggled off again.
+        let mut both = stored.clone();
+        both.head_swaps = vec![("DP-1".into(), "DP-2".into())];
+        assert!(!apply_plan(&both, &both, true).iter().any(|c| matches!(c, Call::SwapHeads { .. })));
+        // A swap stored and no longer wanted is one toggle.
+        assert_eq!(apply_plan(&stored, &both, true).iter().filter(|c| matches!(c, Call::SwapHeads { .. })).count(), 1);
+    }
+
+    // --- displayd: not there, not answering, answering no -------------------
+
+    #[test]
+    fn the_display_service_not_running_is_one_plain_row_that_names_no_program_or_command() {
+        let m = module(DisplaysFixture::NotRunning);
+        for names in [false, true] {
+            assert!(says(page(&m, names), NOT_RUNNING));
+            for row in ["Scale", "Resolution", "Refresh rate", "Orientation", "Screen"] {
+                assert!(!says(page(&m, names), row), "{row} stays while there is nothing to change");
+            }
+        }
+        for forbidden in ["hyprforge-displayd", "displayd", "systemctl", "`", "daemon"] {
+            assert!(!NOT_RUNNING.contains(forbidden), "{forbidden:?} in the sentence");
+        }
+        // Night light does not need displayd: its link stays.
+        assert!(says(page(&m, false), "Night light"));
+        assert!(!says(page(&m, false), "Saved layouts"), "nothing is known about layouts");
+        assert_eq!(m.reading(), crate::states::Reading::NotRunning);
+    }
+
+    #[test]
+    fn start_it_is_offered_only_when_the_service_is_installed_and_a_second_press_waits() {
+        let installed = Arc::new(FakeUnits::new(Some(true), Ok(())));
+        let mut m = module(DisplaysFixture::NotRunning);
+        m.units = installed.clone();
+        assert_eq!(m.unit_installed, Some(true));
+        assert!(says(page(&m, false), "Start it"));
+        assert!(matches!(pressing(page(&m, false), "Start it").as_slice(), [Message::StartService]));
+        assert!(does_something(m.update(Message::StartService)), "asks systemctl, on the blocking pool");
+        assert!(!does_something(m.update(Message::StartService)), "a second press while one runs does nothing");
+        // Not run: the fake was never asked to start anything.
+        assert_eq!(installed.started.load(Ordering::SeqCst), 0);
+        // Not installed, and not known: no button, and a stray press does nothing either.
+        for unit in [Some(false), None] {
+            let mut m = module(DisplaysFixture::NotRunning);
+            let _ = m.update(Message::UnitChecked(unit));
+            assert!(!says(page(&m, false), "Start it"), "{unit:?}");
+            assert!(!does_something(m.update(Message::StartService)), "{unit:?}");
+        }
+        // The unit is asked once per time it is found not running, not on every read.
+        let mut m = module(DisplaysFixture::NotYetKnown);
+        let asked = Arc::new(FakeUnits::new(Some(true), Ok(())));
+        m.units = asked.clone();
+        assert!(does_something(m.update(Message::Loaded(m.load_gen, Err(Failure { why: Why::NotRunning, text: String::new() })))));
+        assert!(!does_something(m.update(Message::Loaded(m.load_gen, Err(Failure { why: Why::NotRunning, text: String::new() })))), "already asking");
+    }
+
+    #[test]
+    fn a_failed_start_says_couldnt_start_it_on_its_row() {
+        let m = module(DisplaysFixture::StartFailed);
+        assert!(says(page(&m, false), COULDNT_START));
+        assert!(says(page(&m, false), "Start it"), "and it can be pressed again");
+        assert!(!m.starting);
+        // A start that worked and a service that did not come up is the same failure.
+        let mut m = module(DisplaysFixture::NotRunning);
+        let _ = m.update(Message::StartService);
+        let _ = m.update(Message::ServiceStarted(Ok(())));
+        assert!(m.starting && !m.start_failed, "still waiting for it to take its name");
+        let _ = m.update(Message::StartSettled);
+        let asked = m.load_gen;
+        let _ = m.update(Message::Loaded(asked, Err(Failure { why: Why::NotRunning, text: String::new() })));
+        assert!(!m.starting && m.start_failed);
+        assert!(says(page(&m, false), COULDNT_START));
+        // One that did come up clears it.
+        let _ = m.update(Message::StartService);
+        let _ = m.update(Message::StartSettled);
+        let asked = m.load_gen;
+        let _ = m.update(Message::Loaded(asked, Ok(LoadedState { profiles: Vec::new(), current_fingerprint: String::new(), competing_monitor_rules: Vec::new(), current_profile: String::new() })));
+        assert!(!m.starting && !m.start_failed);
+        // systemctl's own words are never the page's.
+        assert!(!says(page(&module(DisplaysFixture::StartFailed), true), "exit status 5"));
+    }
+
+    #[test]
+    fn not_yet_known_draws_the_title_alone() {
+        let m = module(DisplaysFixture::NotYetKnown);
+        for text in ["Scale", "Resolution", NOT_RUNNING, UNREADABLE, "Loading current setup…", "Loading…"] {
+            assert!(!says(page(&m, false), text), "{text:?}");
+        }
+        assert_eq!(m.reading(), crate::states::Reading::Pending);
+        // And a layout that has not been matched yet is the same: nothing is invented.
+        let unmatched = module(DisplaysFixture::NoLayoutYet);
+        assert!(!says(page(&unmatched, false), "Scale"));
+        assert!(!says(page(&unmatched, false), "Hyprforge hasn't matched"));
+    }
+
+    #[test]
+    fn modes_that_cannot_be_read_turn_resolution_into_two_fields_with_no_paragraph() {
+        let m = module(DisplaysFixture::ModesUnreadable);
+        let editor = m.editor.as_ref().unwrap();
+        assert!(editor.types_its_mode());
+        for words in ["Supported modes", "couldn't be read", "Custom resolution", "Width (px)"] {
+            assert!(!says(page(&m, false), words), "{words:?}");
+        }
+        assert!(says(page(&m, false), "Resolution") && says(page(&m, false), "Refresh rate"));
+        // Typing a width reaches the draft, and still nothing is sent.
+        let mut m = m;
+        assert!(!does_something(m.update(Message::FieldWidth("1920".into()))));
+        assert_eq!(m.editor.as_ref().unwrap().profile.heads.iter().find(|h| h.connector_hint == "eDP-1").unwrap().width, 1920);
+        // Until displayd has answered, the stored mode is offered and nothing is typed.
+        let mut waiting = module(DisplaysFixture::TwoScreens);
+        let _ = waiting.update(Message::SelectHead("eDP-1".into()));
+        assert!(!waiting.editor.as_ref().unwrap().types_its_mode());
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_screens_and_claims_no_values() {
+        let mut m = module(DisplaysFixture::TwoScreens);
+        assert!(says(layouts(&m, false), IN_USE));
+        assert!(says(page(&m, false), "Home desk"), "the link says which is in use");
+        let _ = &mut m;
+        let m = module(DisplaysFixture::NotAnswering);
+        assert!(says(page(&m, false), "Scale") && says(page(&m, false), "Resolution"), "the rows stay");
+        assert!(says(page(&m, false), "Saved layouts"), "so does the link");
+        assert!(!says(page(&m, false), "Home desk"), "but not what it claims is in use");
+        assert!(!says(layouts(&m, false), IN_USE), "no claim about which is in use");
+        assert!(!says(page(&m, false), NOT_RUNNING) && !says(page(&m, false), UNREADABLE), "and no words of its own for not answering");
+        assert_eq!(m.reading(), crate::states::Reading::Silent, "Home says nothing");
+        assert!(m.editor.is_some());
+        // The rows come back with the next answer.
+        let mut m = m;
+        let ok = LoadedState { profiles: m.profiles.clone(), current_fingerprint: String::new(), competing_monitor_rules: Vec::new(), current_profile: "home".into() };
+        let _ = m.update(Message::Loaded(m.load_gen, Ok(ok)));
+        assert_eq!(m.service, Service::Running);
+        let _ = &mut m;
+    }
+
+    #[test]
+    fn displayd_not_running_not_answering_and_saying_no_are_three_different_things() {
+        for (name, why) in [
+            ("org.freedesktop.DBus.Error.ServiceUnknown", Why::NotRunning),
+            ("org.freedesktop.DBus.Error.NameHasNoOwner", Why::NotRunning),
+            ("org.freedesktop.DBus.Error.NoReply", Why::NotAnswering),
+            ("org.freedesktop.DBus.Error.Failed", Why::Refused),
+            ("dev.hyprforge.Displayd1.Error.NoSuchProfile", Why::Refused),
+        ] {
+            assert_eq!(why_of_error_name(name), why, "{name}");
+        }
+        let mut m = module(DisplaysFixture::TwoScreens);
+        let asked = |m: &mut DisplaysModule, why: Why| {
+            m.load_gen += 1;
+            let _ = m.update(Message::Loaded(m.load_gen, Err(Failure { why, text: "why".into() })));
+            m.service.clone()
+        };
+        assert_eq!(asked(&mut m, Why::NotRunning), Service::NotRunning);
+        assert_eq!(asked(&mut m, Why::NotAnswering), Service::NotAnswering);
+        assert_eq!(asked(&mut m, Why::Refused), Service::Unreadable("why".into()));
+        assert!(says(page(&m, false), UNREADABLE));
+        assert!(!says(page(&m, false), "Scale"), "nothing is applied over what could not be read");
+        assert!(!says(page(&m, false), "why") && says(page(&m, true), "why"), "the reason is the dim line");
+    }
+
+    #[test]
+    fn your_config_also_sets_screens_is_one_row_and_names_files_only_with_config_names() {
+        let m = module(DisplaysFixture::ConfigAlsoSets);
+        assert!(says(page(&m, false), CONFIG_ALSO_SETS) && says(page(&m, false), MAY_UNDO));
+        assert!(!says(page(&module(DisplaysFixture::TwoScreens), false), CONFIG_ALSO_SETS), "only when there is something");
+        assert!(!says(page(&m, false), "hyprland.lua") && says(page(&m, true), "hyprland.lua"));
+    }
+
+    // --- the layouts ---------------------------------------------------------
+
+    #[test]
+    fn saved_layouts_is_linked_only_with_two_or_more_and_says_the_one_in_use() {
+        let mut m = module(DisplaysFixture::TwoScreens);
+        assert!(says(page(&m, false), "Saved layouts") && says(page(&m, false), "Home desk"));
+        m.profiles.truncate(1);
+        assert!(!says(page(&m, false), "Saved layouts"), "one layout is nothing to choose between");
+        let one = module(DisplaysFixture::OneScreen);
+        assert!(says(page(&one, false), "Laptop only"), "the laptop alone, in use");
+    }
+
+    #[test]
+    fn the_saved_layouts_link_is_the_first_row_under_the_title() {
+        let m = module(DisplaysFixture::TwoScreens);
+        let mut sim = simulator(page(&m, false));
+        let y = |sim: &mut iced_test::Simulator<'_, Message>, text: &str| sim.find(text).unwrap_or_else(|_| panic!("{text}")).bounds().y;
+        let (saved, night, scale) = (y(&mut sim, "Saved layouts"), y(&mut sim, "Night light"), y(&mut sim, "Scale"));
+        assert!(saved < night && night < scale, "links first: Saved layouts {saved}, Night light {night}, Scale {scale}");
+        assert!(saved < 80.0, "directly under the title");
+    }
+
+    #[test]
+    fn use_is_absent_on_the_layout_in_use_and_starts_the_countdown_elsewhere() {
+        let mut m = module(DisplaysFixture::SavedLayouts);
+        assert!(says(layouts(&m, false), IN_USE));
+        // One Use, on the layout that is not in use.
+        assert!(matches!(pressing(layouts(&m, false), "Use").as_slice(), [Message::Apply(id)] if id == "laptop"));
+        assert!(does_something(m.update(Message::Apply("laptop".into()))), "asks displayd for the reversible apply");
+        assert!(!does_something(m.update(Message::Apply("laptop".into()))), "a second press while one runs does nothing");
+        // A refusal puts it back and says so on its own row.
+        let _ = m.update(Message::Applied("laptop".into(), Err(Failure::refused("no mode"))));
+        assert!(says(layouts(&m, false), "Couldn't switch to Laptop only"));
+        assert!(!says(layouts(&m, false), "no mode"), "displayd's words are not the page's");
+        assert!(m.pending().is_none(), "never a bar for a verb");
+        // Pressing again clears it, and success makes it the one in use.
+        let _ = m.update(Message::Apply("laptop".into()));
+        assert!(!says(layouts(&m, false), "Couldn't switch to Laptop only"));
+        let _ = m.update(Message::Applied("laptop".into(), Ok(())));
+        assert_eq!(m.current_profile_id.as_deref(), Some("laptop"));
+    }
+
+    #[test]
+    fn forget_acts_at_once_and_asks_nothing() {
+        let mut m = module(DisplaysFixture::SavedLayouts);
+        let _ = m.update(Message::OpenLayout("laptop".into()));
+        assert!(card_says(&m, "Forget"));
+        assert!(does_something(m.update(Message::ForgetNow)), "asks displayd, with no question first");
+        assert!(!m.dialog_open(), "and the card is gone");
+        assert!(!does_something(m.update(Message::ForgetNow)), "nothing is open to forget twice");
+        assert!(m.pending().is_none(), "a verb, never a bar");
+        // Refused: said on its row.
+        let _ = m.update(Message::Forgotten("laptop".into(), Err(Failure::refused("no"))));
+        assert!(says(layouts(&m, false), "Couldn't forget Laptop only"));
+        // Forgetting the layout in use empties the editor rather than editing what is gone.
+        let _ = m.update(Message::OpenLayout("home".into()));
+        let _ = m.update(Message::ForgetNow);
+        let _ = m.update(Message::Forgotten("home".into(), Ok(())));
+        assert!(m.editor.is_none() && m.current_profile_id.is_none());
+    }
+
+    #[test]
+    fn pressing_a_layout_opens_its_dialog_titled_with_its_name_and_save_renames_at_once() {
+        let mut m = module(DisplaysFixture::SavedLayouts);
+        assert!(!m.dialog_open());
+        // The row opens it, along its whole width.
+        assert!(matches!(pressing(layouts(&m, false), "Home desk").as_slice(), [Message::OpenLayout(id)] if id == "home"));
+        assert!(does_something(m.update(Message::OpenLayout("home".into()))), "focuses the field and selects the name");
+        assert!(m.dialog_open());
+        for text in ["Home desk", "Name", "Save", "Cancel", "Forget"] {
+            assert!(card_says(&m, text), "{text:?}");
+        }
+        assert!(can_press_save(&m), "its own name is not another layout's");
+        // Opening a second while one is up does nothing.
+        assert!(!does_something(m.update(Message::OpenLayout("laptop".into()))));
+        let _ = m.update(Message::RenameInput(Typed("Office".into())));
+        assert!(card_says(&m, "Home desk"), "titled as it was when the card opened");
+        assert!(does_something(m.update(Message::RenameSubmit)), "displayd renames at once");
+        assert!(m.pending().is_none(), "and it never raises the bar");
+        assert!(!does_something(m.update(Message::RenameSubmit)), "a second press while it runs does nothing");
+        // It worked: the dialog closes, the layouts are read again, the row is outlined.
+        assert!(does_something(m.update(Message::Renamed(Ok(())))));
+        assert!(!m.dialog_open());
+        let _ = m.update(Message::Highlight(DisplayRow::Closed));
+        assert!(reveal::is_outlined(&m.highlight, DisplayRow::Layout("home".into()), Instant::now()));
+        // The same name again asks displayd nothing.
+        let mut m = module(DisplaysFixture::RenameOpen);
+        assert!(!does_something(m.update(Message::RenameSubmit)));
+        assert!(!m.dialog_open());
+    }
+
+    #[test]
+    fn a_refused_rename_stays_in_its_dialog_and_says_so() {
+        let m = module(DisplaysFixture::RenameRefused);
+        assert!(m.dialog_open(), "it stays where it is");
+        assert!(card_says(&m, COULDNT_RENAME));
+        assert!(!card_says(&m, "no such profile"), "displayd's words are the dim line");
+        let scale = FontScale::default();
+        assert!(says(m.dialog(scale, true).unwrap().card.view(1100.0, scale), "no such profile"));
+        assert!(can_press_save(&m), "what was typed stays, and can be tried again");
+        assert_eq!(m.renaming.as_ref().unwrap().name, "Office");
+        assert!(m.pending().is_none());
+        let mut m = m;
+        let _ = m.update(Message::RenameInput(Typed("Office 2".into())));
+        assert!(!card_says(&m, COULDNT_RENAME), "typing again clears it");
+    }
+
+    #[test]
+    fn a_name_that_is_empty_or_another_layouts_cannot_be_saved_and_says_why() {
+        let empty = module(DisplaysFixture::RenameEmpty);
+        assert!(!can_press_save(&empty) && card_says(&empty, NEEDS_A_NAME));
+        let taken = module(DisplaysFixture::RenameDuplicate);
+        assert!(!can_press_save(&taken) && card_says(&taken, NAME_TAKEN));
+        // A message that arrives anyway renames nothing.
+        let (mut empty, mut taken) = (empty, taken);
+        assert!(!does_something(empty.update(Message::RenameSubmit)) && !does_something(taken.update(Message::RenameSubmit)));
+        let profiles = taken.profiles.clone();
+        for (typed, expected) in [
+            ("", Some(NEEDS_A_NAME)),
+            ("   ", Some(NEEDS_A_NAME)),
+            ("Laptop only", Some(NAME_TAKEN)),
+            ("  laptop ONLY ", Some(NAME_TAKEN)),
+            ("Home desk", None),
+            ("Office", None),
+        ] {
+            assert_eq!(name_problem(typed, "home", &profiles), expected, "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_survives_a_reload_and_goes_when_its_layout_is_gone_or_the_page_is_left() {
+        let mut m = module(DisplaysFixture::RenameOpen);
+        let state = |profiles: Vec<ProfileInfo>| LoadedState { profiles, current_fingerprint: String::new(), competing_monitor_rules: Vec::new(), current_profile: "home".into() };
+        let _ = m.update(Message::RenameInput(Typed("Offi".into())));
+        // A reload that still has the layout: the card and what was typed stay.
+        let all = m.profiles.clone();
+        m.load_gen += 1;
+        let _ = m.update(Message::Loaded(m.load_gen, Ok(state(all.clone()))));
+        assert!(m.dialog_open() && m.renaming.as_ref().unwrap().name == "Offi");
+        // One that no longer has it: the card closes.
+        let rest: Vec<ProfileInfo> = all.iter().filter(|p| p.id != "home").cloned().collect();
+        m.load_gen += 1;
+        let _ = m.update(Message::Loaded(m.load_gen, Ok(state(rest))));
+        assert!(!m.dialog_open());
+        // There and back leaves nothing waiting: leaving the page drops the card.
+        let mut m = module(DisplaysFixture::RenameOpen);
+        let _ = m.update(Message::Viewing(Some(Page::SavedLayouts)));
+        assert!(m.dialog_open(), "still on the page it opened on");
+        let _ = m.update(Message::Viewing(Some(Page::Displays)));
+        assert!(!m.dialog_open());
+        let mut m = module(DisplaysFixture::RenameOpen);
+        let _ = m.update(Message::Viewing(None));
+        assert!(!m.dialog_open() && m.pending().is_none());
+    }
+
+    #[test]
+    fn nothing_typed_is_ever_printed() {
+        let m = module(DisplaysFixture::RenameOpen);
+        let mut m = m;
+        let _ = m.update(Message::RenameInput(Typed("Voldemort's lair".into())));
+        let said = format!("{:?} {:?}", m.renaming, Message::RenameInput(Typed("Voldemort's lair".into())));
+        assert!(!said.contains("Voldemort"), "{said}");
+        assert!(said.contains("16 chars"));
+        // Nor is a layout's name, which a person typed once.
+        let named = format!("{:?} {:?}", m.editor.as_ref().unwrap().profile, m.profiles);
+        assert!(!format!("{:?}", m.editor.as_ref().unwrap().profile).contains("Home desk"), "{named}");
+        let loaded = format!("{:?}", LoadedState { profiles: m.profiles.clone(), current_fingerprint: String::new(), competing_monitor_rules: Vec::new(), current_profile: String::new() });
+        assert!(!loaded.contains("Home desk") && !loaded.contains("Laptop only"), "{loaded}");
+    }
+
+    // --- Apply, the countdown, and what the bar says -------------------------
+
+    #[test]
+    fn a_refused_apply_keeps_the_draft_and_says_couldnt_change_the_screens() {
+        let m = module(DisplaysFixture::ApplyRefused);
+        assert!(m.pending().is_some(), "the draft is kept");
+        assert!(says(page(&m, false), COULDNT_CHANGE));
+        assert!(!says(page(&m, false), "the compositor refused the mode") && says(page(&m, true), "the compositor refused the mode"));
+        assert!(m.applying.is_none(), "and it can be pressed again");
+        // The next edit says nothing of it.
+        let mut m = m;
+        let _ = m.update(Message::FieldScale("125.0000".into()));
+        assert!(!says(page(&m, false), COULDNT_CHANGE));
+        // A write that works: what is stored is what was sent; an edit made while it ran stays waiting.
+        let mut m = module(DisplaysFixture::TwoScreensDraft);
+        let _ = m.update(Message::ApplyEditor);
+        let _ = m.update(Message::FieldTransform("Portrait".into()));
+        let _ = m.update(Message::LayoutSaved(Ok(())));
+        let editor = m.editor.as_ref().unwrap();
+        assert_eq!(editor.stored.heads[0].scale, 1.5, "the sent scale is stored now");
+        assert!(editor.is_dirty(), "the orientation made meanwhile is still waiting");
+    }
+
+    #[test]
+    fn going_back_says_so_for_ten_seconds_with_no_button_and_keep_says_nothing() {
+        let mut m = module(DisplaysFixture::WentBack);
+        let applied = m.applied().expect("the note is up");
+        assert_eq!(applied.summary, "Went back to the old settings");
+        assert!(applied.undo.is_none() && applied.why_not.is_none(), "no button, no excuse");
+        assert_eq!(UNDO_WINDOW, Duration::from_secs(10));
+        // An older note's timer takes down nothing of a newer one; its own does.
+        let shown = m.went_back.unwrap();
+        let _ = m.update(Message::WentBackExpired(shown - 1));
+        assert!(m.applied().is_some());
+        let _ = m.update(Message::WentBackExpired(shown));
+        assert!(m.applied().is_none());
+        // The old values are shown: the editor was asked for again, and nothing waits.
+        assert!(m.pending().is_none());
+        // Keep says nothing.
+        let mut kept = module(DisplaysFixture::TwoScreens);
+        let _ = kept.update(Message::SignalReceived(SignalKind::RevertPending { seconds: 12 }));
+        let _ = kept.update(Message::KeepLayout);
+        let _ = kept.update(Message::SignalReceived(SignalKind::RevertResolved { reverted: false }));
+        assert!(kept.applied().is_none());
+        // And an edit takes the note away.
+        let mut m = module(DisplaysFixture::WentBack);
+        let _ = m.update(Message::FieldScale("125.0000".into()));
+        assert!(m.applied().is_none());
+    }
+
+    #[test]
+    fn displays_never_shows_saved_undo_after_keep() {
+        // Every state the page has been drawn in: no Undo, ever — displayd's
+        // countdown is the Undo, and a second one would start a second countdown.
+        use DisplaysFixture::*;
+        for fixture in [OneScreen, TwoScreens, TwoScreensDraft, ApplyRefused, WentBack, SavedLayouts, RenameOpen, NotAnswering] {
+            let m = module(fixture);
+            assert!(m.applied().is_none_or(|a| a.undo.is_none()), "{fixture:?}");
+        }
+        // The whole Apply and Keep: sent, the prompt runs, kept.
+        let mut m = module(TwoScreensDraft);
+        let _ = m.update(Message::ApplyEditor);
+        let _ = m.update(Message::LayoutSaved(Ok(())));
+        assert!(m.pending().is_none() && m.applied().is_none(), "while the prompt runs: the new values and no bar");
+        let _ = m.update(Message::SignalReceived(SignalKind::RevertPending { seconds: 12 }));
+        assert!(m.revert_seconds_left().is_some() && m.applied().is_none());
+        let _ = m.update(Message::KeepLayout);
+        let _ = m.update(Message::SignalReceived(SignalKind::RevertResolved { reverted: false }));
+        assert!(m.applied().is_none() && m.pending().is_none(), "kept: no bar at all");
+        // Went back: a note, still no Undo.
+        let _ = m.update(Message::SignalReceived(SignalKind::RevertPending { seconds: 12 }));
+        let _ = m.update(Message::SignalReceived(SignalKind::RevertResolved { reverted: true }));
+        assert!(m.applied().is_some_and(|a| a.undo.is_none()));
+    }
+
+    // --- layouts that change under a draft, and answers that come late ------
+
+    #[test]
+    fn a_layout_change_arriving_under_a_waiting_draft_keeps_the_draft_and_applies_nothing() {
+        let mut m = module(DisplaysFixture::TwoScreensDraft);
+        let laptop = fixture_profile("laptop", "Laptop only", vec![fixture_head("0x0BC9", "eDP-1", (0, 0), (2560, 1600), 165000, 1.6)]);
+        // displayd says another layout is now in use (a screen unplugged).
+        let task = m.update(Message::SignalReceived(SignalKind::ProfileApplied { id: "laptop".into(), tier: "exact".into() }));
+        assert_eq!(m.current_profile_id.as_deref(), Some("laptop"));
+        assert!(does_something(task), "it reads again, which is not the same as replacing");
+        // The answer that reads the new layout for the editor is not taken over a draft.
+        let _ = m.update(Message::LayoutLoaded(m.editor_gen, Ok(laptop.clone())));
+        let editor = m.editor.as_ref().unwrap();
+        assert_eq!(editor.profile.id, "home", "the draft is where it was");
+        assert!(editor.is_dirty() && m.pending().is_some(), "and still waiting");
+        // Nothing applied it: Apply still has to be pressed, and for the layout
+        // that is no longer in use it saves and does not start the countdown.
+        assert!(m.applying.is_none());
+        let plan = apply_plan(&editor.profile, &editor.stored, m.current_profile_id.as_ref() == Some(&editor.profile.id));
+        assert!(!plan.iter().any(|c| matches!(c, Call::ApplyReversible { .. })));
+        // Without a draft the page follows the layout in use.
+        let mut free = module(DisplaysFixture::TwoScreens);
+        let _ = free.update(Message::SignalReceived(SignalKind::ProfileApplied { id: "laptop".into(), tier: "exact".into() }));
+        let _ = free.update(Message::LayoutLoaded(free.editor_gen, Ok(laptop)));
+        assert_eq!(free.editor.as_ref().unwrap().profile.id, "laptop");
+    }
+
+    #[test]
+    fn a_late_read_never_replaces_a_newer_one_or_a_draft() {
+        let mut m = module(DisplaysFixture::TwoScreens);
+        let laptop = fixture_profile("laptop", "Laptop only", vec![fixture_head("0x0BC9", "eDP-1", (0, 0), (2560, 1600), 165000, 1.6)]);
+        let home = m.editor.as_ref().unwrap().profile.clone();
+        // Two requests: the older answers last and is dropped.
+        let _ = m.request_editor("laptop".into());
+        let older = m.editor_gen;
+        let _ = m.request_editor("home".into());
+        let newer = m.editor_gen;
+        let _ = m.update(Message::LayoutLoaded(newer, Ok(home)));
+        let _ = m.update(Message::LayoutLoaded(older, Ok(laptop.clone())));
+        assert_eq!(m.editor.as_ref().unwrap().profile.id, "home", "the older answer is dropped");
+        // An edit made while a read is on its way: the read is older than the edit.
+        let _ = m.request_editor("laptop".into());
+        let asked = m.editor_gen;
+        let _ = m.update(Message::FieldScale("150.0000".into()));
+        let _ = m.update(Message::LayoutLoaded(asked, Ok(laptop)));
+        assert_eq!(m.editor.as_ref().unwrap().profile.id, "home");
+        assert!(m.pending().is_some());
+        // A read of the layouts asked again is the same: only the latest counts.
+        let _ = m.load();
+        let first = m.load_gen;
+        let _ = m.load();
+        let _ = m.update(Message::Loaded(first, Err(Failure { why: Why::NotRunning, text: String::new() })));
+        assert_eq!(m.service, Service::Running, "an answer to a read asked since is not believed");
+    }
+
+    // --- the shell's questions -------------------------------------------------
+
+    #[test]
+    fn one_draft_is_one_bar_on_both_pages_and_the_policy_lights_its_own_link() {
+        let mut m = module(DisplaysFixture::TwoScreensDraft);
+        assert!(m.has_pending() && !m.saved_layouts_has_changes(), "a scale is on Displays, not on Saved layouts");
+        let _ = m.update(Message::DiscardEdits);
+        let _ = m.update(Message::PolicyChosen("disable".into()));
+        assert!(m.has_pending() && m.saved_layouts_has_changes());
+        assert!(says(page(&m, false), "Saved layouts"));
+    }
+
+    #[test]
+    fn scale_resolution_and_orientation_are_found_by_search_and_outlined_when_opened() {
+        let m = module(DisplaysFixture::TwoScreens);
+        let entries = m.placed_search_entries();
+        let found: Vec<(Page, &str, Option<&str>)> = entries.iter().map(|(p, e)| (*p, e.label, e.shown.as_deref())).collect();
+        assert_eq!(
+            found,
+            [
+                (Page::Displays, "Scale", Some("100%")),
+                (Page::Displays, "Resolution", Some("3840 × 2160")),
+                (Page::Displays, "Refresh rate", Some("60 Hz")),
+                (Page::Displays, "Orientation", Some("Landscape")),
+                (Page::SavedLayouts, ANOTHER_SCREEN, Some("Put it beside the others")),
+            ]
+        );
+        // They report what is stored, not what is waiting.
+        let mut m = module(DisplaysFixture::TwoScreensDraft);
+        assert_eq!(m.placed_search_entries()[0].1.shown.as_deref(), Some("100%"));
+        // Opening one outlines its row, for a moment, and the timer takes it down.
+        let reveal = m.placed_search_entries()[0].1.reveal.clone();
+        let mut timer = Task::none();
+        for message in reveal {
+            timer = m.update(message);
+        }
+        assert!(does_something(timer));
+        assert!(reveal::is_outlined(&m.highlight, DisplayRow::Scale, Instant::now()));
+        assert!(!reveal::is_outlined(&m.highlight, DisplayRow::Resolution, Instant::now()));
+        // Nothing is offered that is not drawn.
+        assert!(module(DisplaysFixture::NotRunning).placed_search_entries().is_empty());
+        assert!(module(DisplaysFixture::NotYetKnown).placed_search_entries().is_empty());
+    }
+
+    #[test]
+    fn choosing_a_resolution_from_the_displays_dropdown_sends_it() {
+        let m = module(DisplaysFixture::TwoScreens);
+        let mut sim = simulator(page(&m, false));
+        let y = crate::modules::testing::row_y(&mut sim, "Resolution");
+        // The dropdown is the row's control, at its end less the row's own.
+        let x = 1100.0 - 40.0 - 60.0;
+        crate::modules::testing::press_at(&mut sim, iced::Point::new(x, y));
+        // The list opens under the field, 36 an option: the first.
+        crate::modules::testing::press_at(&mut sim, iced::Point::new(x, y + 18.0 + 18.0));
+        let sent: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            matches!(sent.as_slice(), [Message::ResolutionSelected(_)]),
+            "one resolution chosen, nothing else: {sent:?}"
+        );
+    }
 }

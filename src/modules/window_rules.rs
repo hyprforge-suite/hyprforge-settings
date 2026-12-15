@@ -227,6 +227,9 @@ impl RuleDraft {
             suppress_event: non_empty(self.suppress_event),
             group: non_empty(self.group),
             no_close_for: self.no_close_for.trim().parse().ok(),
+            // Not on this form: Sharing's list of hidden apps edits it.
+            // Carried through, so editing a rule here never drops it.
+            no_screen_share: self.stored_effects.no_screen_share,
         };
         (matcher, effects)
     }
@@ -456,6 +459,23 @@ impl MonitorChoice {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    // --- Hidden when sharing: drawn on Sharing, stored as window rules.
+    /// Sharing's "Manage": the dialog opens over the list as it stands and
+    /// the open windows are read.
+    OpenHide,
+    HideClientsLoaded(Result<Vec<Client>, String>),
+    /// An open app chosen in the dialog: it joins the dialog's list.
+    HideChosen(OpenApp),
+    /// An app's Remove in the dialog: it leaves the dialog's list.
+    Unhide(String),
+    /// Cancel: the dialog's changes are dropped.
+    HideCancel,
+    /// Done: the dialog's list becomes Sharing's, waiting for Apply.
+    HideConfirm,
+    /// Sharing's Apply, for this list.
+    ApplyHidden,
+    /// Sharing's Discard, for this list.
+    DiscardHidden,
     Add,
     Edit(usize),
     /// Arms the confirm on a row; the delete itself is [`Message::DeleteConfirm`].
@@ -631,6 +651,14 @@ struct ImportReview {
 
 pub struct WindowRulesModule {
     rules: Vec<Rule>,
+    /// Sharing's list of apps hidden when sharing, changed and not applied:
+    /// their classes, in order. `None` while it is what the rules say.
+    hide_draft: Option<Vec<String>>,
+    /// Sharing's "Add an app" dialog, while it is open.
+    hide_dialog: Option<HideDialog>,
+    /// Why the last Apply of that list could not be saved: said on Sharing,
+    /// where it was pressed, not only in this page's banner.
+    hide_failed: Option<String>,
     /// Workspace→monitor pins. Held beside `rules` rather than inside a
     /// `storage::Rules` so the list operations below can keep indexing one
     /// flat Vec; the two are recombined on save.
@@ -769,6 +797,28 @@ fn dropped_keys_note<'a>(dropped: &[String], scale: FontScale) -> Element<'a, Me
 }
 
 /// Where the window picker is in its one-shot load.
+/// An open app offered in Sharing's "Add an app" dialog: its class, and
+/// what it is called — the installed app's name when one is known, else
+/// its window's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenApp {
+    pub class: String,
+    pub label: String,
+}
+
+impl std::fmt::Display for OpenApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// Sharing's "Apps hidden when sharing" dialog: its own copy of the list,
+/// so Cancel can drop what was done in it, and the open apps to add from.
+struct HideDialog {
+    picker: PickerState,
+    list: Vec<String>,
+}
+
 enum PickerState {
     Loading,
     Loaded(Vec<Client>),
@@ -860,6 +910,9 @@ impl WindowRulesModule {
                 drag: None,
                 apps: Default::default(),
                 known: Default::default(),
+                hide_draft: None,
+                hide_dialog: None,
+                hide_failed: None,
             },
             Task::batch([
                 // Read the monitors up front: the workspace-pin dropdown
@@ -1076,6 +1129,202 @@ impl WindowRulesModule {
     }
 }
 
+/// The class of a rule that only hides an app when sharing — matched on its
+/// class alone, and doing nothing else — which is what Sharing's list
+/// holds. A rule that hides a window *and* does something more is the
+/// Window rules page's, and not listed: removing it from here would take
+/// the rest of it too.
+fn hide_only_class(rule: &Rule) -> Option<&str> {
+    let only_class = Matcher { class: rule.matcher.class.clone(), ..Matcher::default() };
+    let only_hide = Effects { no_screen_share: Some(true), ..Effects::default() };
+    (rule.enabled && rule.matcher == only_class && rule.effects == only_hide)
+        .then_some(rule.matcher.class.as_deref())
+        .flatten()
+}
+
+/// Sharing's "Hidden when sharing" list: apps whose windows a screen share
+/// or a recording shows as black, kept as window rules
+/// (`no_screen_share`). Changes wait for Sharing's Apply.
+impl WindowRulesModule {
+    /// The classes of the apps hidden, as the rules on disk say.
+    fn stored_hidden(&self) -> Vec<String> {
+        self.rules.iter().filter_map(hide_only_class).map(str::to_string).collect()
+    }
+
+    /// The classes of the apps hidden, as the page shows them.
+    pub(crate) fn hidden_apps(&self) -> Vec<String> {
+        self.hide_draft.clone().unwrap_or_else(|| self.stored_hidden())
+    }
+
+    fn set_hidden(&mut self, list: Vec<String>) {
+        self.hide_draft = (list != self.stored_hidden()).then_some(list);
+    }
+
+    /// How many apps were added or taken off and not applied.
+    pub(crate) fn hidden_change_count(&self) -> usize {
+        let Some(draft) = &self.hide_draft else { return 0 };
+        let stored = self.stored_hidden();
+        draft.iter().filter(|c| !stored.contains(c)).count() + stored.iter().filter(|c| !draft.contains(c)).count()
+    }
+
+    /// What an app is called: the installed app's name, else its class's
+    /// last part with its first letter raised — `org.keepassxc.KeePassXC`
+    /// is "KeePassXC", `signal` is "Signal".
+    fn app_label(&self, class: &str) -> String {
+        self.apps.app_for_window(class).map(|app| app.name.clone()).unwrap_or_else(|| class_label(class))
+    }
+
+    /// Sharing's one row: what is hidden, and Manage. One row whatever the
+    /// list holds, so adding an app never pushes the rows under it down —
+    /// the list itself is in the dialog. Over an unreadable
+    /// `window-rules.toml` it says so instead: "None" there would claim no
+    /// app is hidden.
+    pub(crate) fn hidden_row(&self, scale: FontScale) -> Element<'_, Message> {
+        if self.store_unreadable.is_some() {
+            return hyprforge_ui::widgets::SettingRow::new(HIDE_UNREADABLE_RULES, scale)
+                .hint(meta_text("Nothing here can be changed until it reads again", 13.0, scale))
+                .into();
+        }
+        let names: Vec<String> = self.hidden_apps().iter().map(|class| self.app_label(class)).collect();
+        // A refused save is said where the list is, and the list still waits.
+        let hint = match &self.hide_failed {
+            Some(why) => format!("Couldn't save: {why}"),
+            None => hidden_summary(&names),
+        };
+        hyprforge_ui::widgets::SettingRow::new(HIDE_LABEL, scale)
+            .hint(meta_text(hint, 13.0, scale))
+            .waiting(self.hidden_change_count() > 0)
+            .control(secondary_button(if names.is_empty() { "Add an app" } else { "Manage" }).on_press(Message::OpenHide))
+            .into()
+    }
+
+    pub(crate) fn hide_dialog_open(&self) -> bool {
+        self.hide_dialog.is_some()
+    }
+
+    /// "Apps hidden when sharing": the dropdown that adds an open app first,
+    /// then the list with a Remove on each. The dropdown is above the list,
+    /// so an app added lands at the list's end and nothing moves under the
+    /// pointer. Done takes the list to Sharing, still waiting for Apply.
+    pub(crate) fn hide_dialog(&self, scale: FontScale) -> Option<crate::dialog::OpenDialog<'_, Message>> {
+        let dialog = self.hide_dialog.as_ref()?;
+        let mut card = hyprforge_ui::widgets::FormDialog::new(HIDE_DIALOG_TITLE, Message::HideCancel);
+        let add: Element<'_, Message> = match &dialog.picker {
+            PickerState::Loading => meta_text("Reading the open windows\u{2026}", 13.0, scale).into(),
+            PickerState::Unavailable(_) => meta_text(HIDE_UNREADABLE, 13.0, scale).into(),
+            PickerState::Loaded(clients) => {
+                let apps = self.addable(clients, &dialog.list);
+                if apps.is_empty() {
+                    meta_text(HIDE_NOTHING_OPEN, 13.0, scale).into()
+                } else {
+                    hyprforge_ui::widgets::dropdown_saying(
+                        apps,
+                        None::<OpenApp>,
+                        "Choose an open app",
+                        Message::HideChosen,
+                        ControlWidth::L,
+                        scale,
+                    )
+                }
+            }
+        };
+        card = card.row(
+            hyprforge_ui::widgets::SettingRow::new("Add an app", scale)
+                .hint(meta_text(HIDE_NOTE, 13.0, scale))
+                .control(add),
+        );
+        if dialog.list.is_empty() {
+            card = card.row(hyprforge_ui::widgets::SettingRow::new("No apps are hidden", scale));
+        }
+        let stored = self.stored_hidden();
+        for class in &dialog.list {
+            card = card.row(
+                hyprforge_ui::widgets::SettingRow::new(self.app_label(class), scale)
+                    .waiting(!stored.contains(class))
+                    .control(secondary_button("Remove").on_press(Message::Unhide(class.clone()))),
+            );
+        }
+        let changed = dialog.list != self.hidden_apps();
+        card = card.verb("Done", changed.then_some(Message::HideConfirm));
+        Some(crate::dialog::OpenDialog::new(card))
+    }
+
+    /// The open apps the dialog offers: one per class, by name, none
+    /// already on `list`.
+    fn addable(&self, clients: &[Client], list: &[String]) -> Vec<OpenApp> {
+        let mut apps: Vec<OpenApp> = Vec::new();
+        for client in clients {
+            let class = client.class.trim();
+            if class.is_empty() || list.iter().any(|c| c == class) || apps.iter().any(|a| a.class == class) {
+                continue;
+            }
+            apps.push(OpenApp { class: class.to_string(), label: self.app_label(class) });
+        }
+        apps.sort_by_key(|a| a.label.to_lowercase());
+        apps
+    }
+}
+
+/// What Sharing's row says is hidden: "None", the names, or the first
+/// three and how many more — never so long it wraps to a second line.
+fn hidden_summary(names: &[String]) -> String {
+    match names {
+        [] => "None".to_string(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b} and {c}"),
+        [a, b, c, rest @ ..] => format!("{a}, {b}, {c} and {} more", rest.len()),
+    }
+}
+
+/// A class as a name, for an app the installed apps do not name.
+fn class_label(class: &str) -> String {
+    let last = class.rsplit('.').next().unwrap_or(class);
+    let mut chars = last.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => class.to_string(),
+    }
+}
+
+/// Sharing's row and its dialog, and what hiding does.
+const HIDE_LABEL: &str = "Apps hidden when sharing";
+const HIDE_UNREADABLE_RULES: &str = "Couldn't read your window rules";
+const HIDE_NOTE: &str = "Its windows show as black to the people watching";
+const HIDE_DIALOG_TITLE: &str = "Apps hidden when sharing";
+const HIDE_NOTHING_OPEN: &str = "Open the app first, then add it here.";
+const HIDE_UNREADABLE: &str = "Couldn't read the open windows. Open the app, then try again.";
+
+#[cfg(test)]
+impl WindowRulesModule {
+    /// Two apps hidden when sharing, for Sharing's pictures.
+    pub(crate) fn render_fixture_hidden(&mut self) {
+        let hide = |class: &str| Rule {
+            name: format!("hide-{class}"),
+            enabled: true,
+            matcher: Matcher { class: Some(class.into()), ..Matcher::default() },
+            effects: Effects { no_screen_share: Some(true), ..Effects::default() },
+        };
+        self.rules = vec![hide("org.keepassxc.KeePassXC"), hide("signal")];
+        self.hide_draft = None;
+        self.hide_dialog = None;
+    }
+
+    /// The same, with the dialog open and Discord just added in it.
+    pub(crate) fn render_fixture_hide_dialog(&mut self) {
+        self.render_fixture_hidden();
+        let open = |class: &str, title: &str| Client { class: class.into(), title: title.into(), mapped: true, ..Default::default() };
+        self.hide_dialog = Some(HideDialog {
+            picker: PickerState::Loaded(vec![
+                open("discord", "Discord"),
+                open("com.mitchellh.ghostty", "~"),
+                open("org.keepassxc.KeePassXC", "Passwords"),
+            ]),
+            list: vec!["org.keepassxc.KeePassXC".into(), "signal".into(), "discord".into()],
+        });
+    }
+}
+
 impl WindowRulesModule {
     /// What the machine knows about the app behind `class`, cached.
     ///
@@ -1234,6 +1483,82 @@ impl SettingsModule for WindowRulesModule {
             Message::DraftSuppressEvent(v) => self.edit_draft(|d| d.suppress_event = v),
             Message::DraftGroup(v) => self.edit_draft(|d| d.group = v),
             Message::DraftNoCloseFor(v) => self.edit_draft(|d| d.no_close_for = v),
+            Message::OpenHide => {
+                self.hide_dialog = Some(HideDialog { picker: PickerState::Loading, list: self.hidden_apps() });
+                Task::perform(load_clients(), Message::HideClientsLoaded)
+            }
+            Message::HideClientsLoaded(result) => {
+                // Dropped if the dialog closed while the call was out.
+                if let Some(dialog) = &mut self.hide_dialog {
+                    dialog.picker = match result {
+                        Ok(clients) => PickerState::Loaded(clients),
+                        Err(e) => PickerState::Unavailable(e),
+                    };
+                }
+                Task::none()
+            }
+            Message::HideChosen(app) => {
+                if let Some(dialog) = &mut self.hide_dialog {
+                    if !dialog.list.contains(&app.class) {
+                        dialog.list.push(app.class);
+                    }
+                }
+                Task::none()
+            }
+            Message::Unhide(class) => {
+                if let Some(dialog) = &mut self.hide_dialog {
+                    dialog.list.retain(|c| *c != class);
+                }
+                Task::none()
+            }
+            Message::HideCancel => {
+                self.hide_dialog = None;
+                Task::none()
+            }
+            Message::HideConfirm => {
+                // Nothing changed: Done cannot be pressed, and Enter does
+                // nothing rather than closing the dialog as if it had.
+                let current = self.hidden_apps();
+                let Some(dialog) = self.hide_dialog.take_if(|d| d.list != current) else {
+                    return Task::none();
+                };
+                self.set_hidden(dialog.list);
+                Task::none()
+            }
+            Message::DiscardHidden => {
+                self.hide_draft = None;
+                Task::none()
+            }
+            Message::ApplyHidden => {
+                let Some(wanted) = self.hide_draft.clone() else {
+                    return Task::none();
+                };
+                let before = self.rules.clone();
+                let stored = self.stored_hidden();
+                // An app taken off the list loses its rule; the others are
+                // left where they are, so no rule moves (order decides).
+                self.rules.retain(|rule| !hide_only_class(rule).is_some_and(|class| !wanted.contains(&class.to_string())));
+                for class in wanted.iter().filter(|c| !stored.contains(c)) {
+                    let existing: Vec<String> = self.rules.iter().map(|r| r.name.clone()).collect();
+                    self.rules.push(Rule {
+                        name: generate_rule_name(&format!("hide {class}"), &existing),
+                        enabled: true,
+                        matcher: Matcher { class: Some(class.clone()), ..Matcher::default() },
+                        effects: Effects { no_screen_share: Some(true), ..Effects::default() },
+                    });
+                }
+                // Saved first, so a refusal (an unreadable file, a disk that
+                // will not take it) puts the rules back and keeps the list
+                // waiting, said on Sharing.
+                if let Err(why) = self.persist() {
+                    self.rules = before;
+                    self.hide_failed = Some(why);
+                    return Task::none();
+                }
+                self.hide_failed = None;
+                self.hide_draft = None;
+                self.save_and_maybe_reload()
+            }
             Message::OpenPicker => {
                 self.picker = Some(PickerState::Loading);
                 Task::perform(load_clients(), Message::ClientsLoaded)
@@ -2589,6 +2914,7 @@ mod tests {
                 suppress_event: Some("maximize".to_string()),
                 group: Some("deny".to_string()),
                 no_close_for: Some(5),
+                no_screen_share: Some(true),
             },
         }
     }
@@ -2970,6 +3296,157 @@ mod tests {
             mapped: true,
             ..Default::default()
         }
+    }
+
+    /// Sharing's "Apps hidden when sharing": the dialog offers the open
+    /// apps by name and not one already on its list, Done waits for a
+    /// change, the list waits for Apply, and Apply writes a rule that only
+    /// hides.
+    #[test]
+    fn an_app_added_in_the_dialog_waits_for_apply_and_apply_writes_a_rule_that_only_hides_it() {
+        crate::modules::with_temp_env(|_| {
+            let mut m = WindowRulesModule::new().0;
+            let _ = m.update(Message::OpenHide);
+            assert!(m.hide_dialog_open());
+            let _ = m.update(Message::HideClientsLoaded(Ok(vec![
+                client("org.keepassxc.KeePassXC", "Passwords"),
+                client("org.keepassxc.KeePassXC", "Another window"),
+                client("com.mitchellh.ghostty", "hyprforge"),
+            ])));
+            let offered: Vec<String> = match &m.hide_dialog.as_ref().unwrap().picker {
+                PickerState::Loaded(clients) => m.addable(clients, &[]).into_iter().map(|a| a.class).collect(),
+                _ => Vec::new(),
+            };
+            assert_eq!(offered, ["com.mitchellh.ghostty", "org.keepassxc.KeePassXC"], "one per app, by name");
+            let _ = m.update(Message::HideConfirm);
+            assert!(m.hide_dialog_open(), "Done waits for a change");
+            let keepass = OpenApp { class: "org.keepassxc.KeePassXC".into(), label: "Passwords".into() };
+            let _ = m.update(Message::HideChosen(keepass));
+            assert!(m.hidden_apps().is_empty(), "the dialog's list, not Sharing's, until Done");
+            let _ = m.update(Message::HideConfirm);
+            assert!(!m.hide_dialog_open());
+            assert_eq!(m.hidden_apps(), ["org.keepassxc.KeePassXC"]);
+            assert_eq!(m.hidden_change_count(), 1);
+            let path = hyprforge_core::paths::window_rules_toml_path();
+            assert!(!path.exists(), "nothing written before Apply");
+
+            let _ = m.update(Message::ApplyHidden);
+            assert_eq!(m.hidden_change_count(), 0);
+            let stored = hyprforge_windowrules::storage::load(&path).unwrap();
+            assert_eq!(stored.rules.len(), 1);
+            let rule = &stored.rules[0];
+            assert_eq!(rule.matcher, Matcher { class: Some("org.keepassxc.KeePassXC".into()), ..Matcher::default() });
+            assert_eq!(rule.effects, Effects { no_screen_share: Some(true), ..Effects::default() });
+            let lua = hyprforge_windowrules::codegen::generate(&stored.rules, &[]);
+            assert!(lua.contains("no_screen_share = true"), "{lua}");
+
+            // Offered again? No: it is on the list already.
+            let _ = m.update(Message::OpenHide);
+            let _ = m.update(Message::HideClientsLoaded(Ok(vec![client("org.keepassxc.KeePassXC", "Passwords")])));
+            let card = m.hide_dialog(FontScale::default()).unwrap().card.view(900.0, FontScale::default());
+            let shown = iced_test::simulator(card).find(HIDE_NOTHING_OPEN).is_ok();
+            assert!(shown, "the only open app is hidden already, so there is nothing to offer");
+        });
+    }
+
+    /// Cancel drops what was done in the dialog: Sharing's list and its
+    /// bar are as they were.
+    #[test]
+    fn cancel_drops_the_dialogs_changes_and_sharing_is_as_it_was() {
+        crate::modules::with_temp_env(|_| {
+            let mut m = WindowRulesModule::new().0;
+            m.render_fixture_hidden();
+            let _ = m.update(Message::OpenHide);
+            let _ = m.update(Message::Unhide("signal".into()));
+            let _ = m.update(Message::HideChosen(OpenApp { class: "discord".into(), label: "Discord".into() }));
+            let _ = m.update(Message::HideCancel);
+            assert_eq!(m.hidden_apps(), ["org.keepassxc.KeePassXC", "signal"]);
+            assert_eq!(m.hidden_change_count(), 0);
+        });
+    }
+
+    /// Sharing shows one row however many apps are hidden — the point of
+    /// the dialog — and the row names them without wrapping.
+    #[test]
+    fn sharing_shows_one_row_however_many_apps_are_hidden() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(hidden_summary(&[]), "None");
+        assert_eq!(hidden_summary(&names(&["KeePassXC"])), "KeePassXC");
+        assert_eq!(hidden_summary(&names(&["KeePassXC", "Signal"])), "KeePassXC and Signal");
+        assert_eq!(hidden_summary(&names(&["A", "B", "C"])), "A, B and C");
+        assert_eq!(hidden_summary(&names(&["A", "B", "C", "D", "E"])), "A, B, C and 2 more");
+        crate::modules::with_temp_env(|_| {
+            let mut m = WindowRulesModule::new().0;
+            let rule = |class: &str| Rule {
+                name: class.into(),
+                enabled: true,
+                matcher: Matcher { class: Some(class.into()), ..Matcher::default() },
+                effects: Effects { no_screen_share: Some(true), ..Effects::default() },
+            };
+            m.rules = ["a", "b", "c", "d", "e", "f"].into_iter().map(rule).collect();
+            let mut ui = iced_test::simulator(m.hidden_row(FontScale::default()));
+            assert!(ui.find("A, B, C and 3 more").is_ok());
+            assert!(ui.find("Manage").is_ok());
+        });
+    }
+
+    /// Removing an app takes only its rule, after Apply, and leaves every
+    /// other rule where it was — including one that hides a window *and*
+    /// does more, which is the Window rules page's and never listed here.
+    #[test]
+    fn removing_an_app_takes_only_its_own_rule_and_a_rule_that_does_more_is_not_listed() {
+        crate::modules::with_temp_env(|_| {
+            let mut m = WindowRulesModule::new().0;
+            let hide = |name: &str, class: &str| Rule {
+                name: name.into(),
+                enabled: true,
+                matcher: Matcher { class: Some(class.into()), ..Matcher::default() },
+                effects: Effects { no_screen_share: Some(true), ..Effects::default() },
+            };
+            let mut more = hide("more", "discord");
+            more.effects.float = Some(true);
+            m.rules = vec![hide("a", "signal"), more, hide("b", "keepassxc")];
+            assert_eq!(m.hidden_apps(), ["signal", "keepassxc"]);
+            let remove_signal = |m: &mut WindowRulesModule| {
+                let _ = m.update(Message::OpenHide);
+                let _ = m.update(Message::Unhide("signal".into()));
+                let _ = m.update(Message::HideConfirm);
+            };
+
+            remove_signal(&mut m);
+            assert_eq!(m.hidden_apps(), ["keepassxc"]);
+            assert_eq!(m.rules.len(), 3, "nothing is removed before Apply");
+            let _ = m.update(Message::DiscardHidden);
+            assert_eq!(m.hidden_apps(), ["signal", "keepassxc"], "Discard puts it back");
+
+            remove_signal(&mut m);
+            let _ = m.update(Message::ApplyHidden);
+            let names: Vec<&str> = m.rules.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, ["more", "b"], "only its rule went, and nothing moved");
+        });
+    }
+
+    #[test]
+    fn an_app_nobody_names_is_called_by_its_class_last_part_raised() {
+        assert_eq!(class_label("org.keepassxc.KeePassXC"), "KeePassXC");
+        assert_eq!(class_label("signal"), "Signal");
+        assert_eq!(class_label("com.mitchellh.ghostty"), "Ghostty");
+        assert_eq!(class_label(""), "");
+    }
+
+    /// An unreadable `window-rules.toml` is one row on Sharing, not an
+    /// empty list claiming nothing is hidden.
+    #[test]
+    fn an_unreadable_rules_file_says_so_on_sharing_and_offers_nothing() {
+        crate::modules::with_temp_env(|_| {
+            let path = hyprforge_core::paths::window_rules_toml_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "rules = [not toml\n").unwrap();
+            let m = WindowRulesModule::new().0;
+            let mut ui = iced_test::simulator(m.hidden_row(FontScale::default()));
+            assert!(ui.find(HIDE_UNREADABLE_RULES).is_ok());
+            assert!(ui.find("Manage").is_err() && ui.find("Add an app").is_err(), "nothing to press");
+        });
     }
 
     /// Opens a draft and shows the picker with two windows, one of which

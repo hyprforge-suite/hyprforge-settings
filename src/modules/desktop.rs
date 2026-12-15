@@ -23,12 +23,11 @@ use hyprforge_ui::theme::{spacing, FontScale};
 use hyprforge_ui::widgets::{
     config_line, divider, dropdown, hero_card, hint_text,
     text_field, meta_text, primary_button, scaled_text, secondary_button, section,
-    section_label, setting_list, setting_row, toggle, LinkRow, SettingRow, Tint,
+    section_label, setting_list, setting_row, toggle, SettingRow, Tint,
 };
 use crate::module::{SearchEntry, SettingsModule};
 use crate::modules::lists::{stacked, warning_hint};
 use crate::modules::reveal;
-use crate::places::Page;
 use hyprforge_ecosystem::apply::{self, Applied};
 use hyprforge_ecosystem::{idle, import, portal, sunset, wallpaper};
 use iced::widget::{checkbox, column, container, row, Space};
@@ -90,12 +89,6 @@ impl Field {
             | Field::ForceShm
             | Field::CursorMode => Tab::ScreenSharing,
         }
-    }
-
-    /// Whether this Sharing field is drawn on More sharing settings rather
-    /// than on Sharing: the dot and the page a draft belongs to.
-    fn on_more_sharing(self) -> bool {
-        matches!(self, Field::MaxFps | Field::PickerBinary | Field::ForceShm)
     }
 }
 
@@ -267,8 +260,6 @@ pub enum Message {
     PortalRestarted(Result<(), String>),
     /// Take back what Sharing's rows were changed to, before Apply.
     DiscardSharing,
-    /// Open More sharing settings: what [`opens`] tells the shell to go to.
-    OpenMore,
     /// Outline a row for a moment: what a search result for it sends.
     Highlight(Row),
     /// The timer for the outline drawn at this moment ran out.
@@ -302,7 +293,8 @@ pub(crate) enum SharingFixture {
     Plain,
     /// A switch changed and not applied: the Apply bar, the dot.
     Draft,
-    /// A row on More sharing settings changed and not applied.
+    /// A row in Sharing's second list (frame rate, picker, slower capture)
+    /// changed and not applied.
     MoreDraft,
     /// Applied; the portal still runs on the old settings.
     AfterApply,
@@ -625,11 +617,10 @@ impl DesktopModule {
         self.drafts.keys().any(|(_, field)| field.tab() == tab)
     }
 
-    /// Whether Sharing (`more`: More sharing settings) has a row changed and
-    /// not applied. By the fields on each page, so a Wallpaper draft is never
-    /// Sharing's dot and a frame rate draft is More sharing settings' own.
-    pub(crate) fn sharing_pending(&self, more: bool) -> bool {
-        self.drafts.keys().any(|(_, field)| field.tab() == Tab::ScreenSharing && field.on_more_sharing() == more)
+    /// Whether Sharing has a row changed and not applied. By field, so a
+    /// Wallpaper draft in the same map is never Sharing's dot.
+    pub(crate) fn sharing_pending(&self) -> bool {
+        self.drafts.keys().any(|(_, field)| field.tab() == Tab::ScreenSharing)
     }
 
     /// One picture on every screen, or a picture per screen — nothing when
@@ -1404,7 +1395,6 @@ impl SettingsModule for DesktopModule {
                 }
                 Task::none()
             }
-            Message::OpenMore => Task::none(),
             Message::Highlight(row) => reveal::start(&mut self.highlight, row, Message::OutlineEnded),
             Message::OutlineEnded(at) => {
                 reveal::end(&mut self.highlight, at);
@@ -1628,8 +1618,8 @@ impl SettingsModule for DesktopModule {
             Tab::Wallpaper => content.push(self.wallpaper_view(scale)),
             Tab::NightLight => content.push(self.sunset_view(scale)),
             Tab::Idle => self.idle_view(content, scale),
-            // Drawn by the shell's two Sharing pages (`sharing_page`,
-            // `more_sharing_page`), never by this whole-module view.
+            // Drawn by the shell's Sharing page (`sharing_page`), never by
+            // this whole-module view.
             Tab::ScreenSharing => content,
         };
 
@@ -1841,8 +1831,8 @@ impl DesktopModule {
 
     // --- Sharing ---------------------------------------------------------
     //
-    // Two pages of the shell's own, Sharing and More sharing settings, drawn
-    // from this module's rows. Every row on both waits for Apply — they are
+    // A page of the shell's own, Sharing, drawn from this module's rows.
+    // Every row on it waits for Apply — they are
     // drafts in the one map the other pages' drafts are in, told apart by
     // their field — and the one Apply bar applies them with whatever else is
     // waiting. Applying never restarts screen sharing: a restart ends a share
@@ -1941,11 +1931,10 @@ impl DesktopModule {
         reveal::outline(line.into(), reveal::is_outlined(&self.highlight, row, now))
     }
 
-    /// Sharing's two everyday choices.
-    pub(crate) fn sharing_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
-        let remember = toggle(self.flag(Field::AllowToken), scale)
-            .on_toggle(|on| Message::PortalToggled(Field::AllowToken, on))
-            .into();
+    /// Sharing's "What others see": whether the pointer shows, and the
+    /// frame rate. The shell puts Window rules' apps hidden when sharing
+    /// first, the reason most people open the page.
+    pub(crate) fn seen_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
         let pointer = dropdown(
             Pointer::ALL,
             Some(self.pointer()),
@@ -1953,15 +1942,6 @@ impl DesktopModule {
             ControlWidth::M,
             scale,
         );
-        vec![
-            self.sharing_row(Row::AllowToken, ALLOW_TOKEN, None, KEY_ALLOW_TOKEN, remember, scale, names, now),
-            self.sharing_row(Row::Pointer, POINTER, None, KEY_POINTER, pointer, scale, names, now),
-        ]
-    }
-
-    /// What More sharing settings holds: the frame rate, the program that
-    /// asks what to share, and the slower capture path.
-    pub(crate) fn more_sharing_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
         let frame = dropdown(
             FrameRate::choices(self.frame_rate()),
             Some(self.frame_rate()),
@@ -1969,6 +1949,19 @@ impl DesktopModule {
             ControlWidth::M,
             scale,
         );
+        vec![
+            self.sharing_row(Row::Pointer, POINTER, None, KEY_POINTER, pointer, scale, names, now),
+            self.sharing_row(Row::FrameRate, FRAME_RATE, None, KEY_FRAME_RATE, frame, scale, names, now),
+        ]
+    }
+
+    /// Sharing's "When an app asks to share": whether the answer is
+    /// remembered, and the program that asks. The two rows are about one
+    /// moment, so they are one list (until 2026-12-15 they were in two).
+    pub(crate) fn asking_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
+        let remember = toggle(self.flag(Field::AllowToken), scale)
+            .on_toggle(|on| Message::PortalToggled(Field::AllowToken, on))
+            .into();
         // The placeholder is the program the portal runs when nothing is
         // named: an empty field is a real choice, and says what it means.
         let picker = text_field(
@@ -1979,14 +1972,20 @@ impl DesktopModule {
         )
         .on_input(|typed| Message::PortalChanged(Field::PickerBinary, typed))
         .into();
+        vec![
+            self.sharing_row(Row::AllowToken, ALLOW_TOKEN, None, KEY_ALLOW_TOKEN, remember, scale, names, now),
+            self.sharing_row(Row::Picker, PICKER, None, KEY_PICKER, picker, scale, names, now),
+        ]
+    }
+
+    /// Sharing's fixes: the slower capture path, the first of the rows to
+    /// try when a share misbehaves. The shell puts Advanced's 8-bit capture
+    /// under it, in the same list.
+    pub(crate) fn fix_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
         let slow = toggle(self.flag(Field::ForceShm), scale)
             .on_toggle(|on| Message::PortalToggled(Field::ForceShm, on))
             .into();
-        vec![
-            self.sharing_row(Row::FrameRate, FRAME_RATE, None, KEY_FRAME_RATE, frame, scale, names, now),
-            self.sharing_row(Row::Picker, PICKER, None, KEY_PICKER, picker, scale, names, now),
-            self.sharing_row(Row::SlowCapture, SLOW_CAPTURE, Some(SLOW_CAPTURE_NOTE), KEY_SLOW_CAPTURE, slow, scale, names, now),
-        ]
+        vec![self.sharing_row(Row::SlowCapture, SLOW_CAPTURE, Some(SLOW_CAPTURE_NOTE), KEY_SLOW_CAPTURE, slow, scale, names, now)]
     }
 
     /// "Screen sharing is still using the old settings", while it is — and
@@ -2072,45 +2071,54 @@ impl DesktopModule {
         drawn.then(|| block.into())
     }
 
-    /// Sharing: the link to the rest at the top, the two everyday choices,
-    /// and after an Apply the row that restarts screen sharing — each its own
-    /// list, a gap apart.
-    pub(crate) fn sharing_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
-        let mut blocks: Vec<Element<'_, Message>> = Vec::new();
+    /// Sharing's own pieces, for the shell to lay out among other modules'
+    /// rows: what goes above the lists, the lists, and what goes below.
+    /// Over an unreadable file `head` is that one row and the lists are
+    /// empty: nothing of this file's can be shown or applied.
+    pub(crate) fn sharing_parts(&self, scale: FontScale, names: bool, now: Instant) -> SharingParts<'_> {
         if let Some(unreadable) = self.unreadable_row(scale) {
-            blocks.push(unreadable);
-            return stacked_lists(blocks, scale);
+            return SharingParts { head: vec![unreadable], ..SharingParts::default() };
         }
-        blocks.extend(self.save_failed_row(scale, names));
-        blocks.push(
-            setting_list(vec![LinkRow::new(Page::MoreSharingSettings.title(), Message::OpenMore, scale)
-                .waiting(self.sharing_pending(true))
-                .into()])
-            .into(),
-        );
-        blocks.push(setting_list(self.sharing_rows(scale, names, now)).into());
+        let mut tail = Vec::new();
         if let Some(restart) = self.restart_row(scale, names) {
-            blocks.push(setting_list(vec![restart]).into());
+            tail.push(setting_list(vec![restart]).into());
         }
-        blocks.extend(self.import_block(scale));
+        tail.extend(self.import_block(scale));
+        SharingParts {
+            head: self.save_failed_row(scale, names).into_iter().collect(),
+            seen: self.seen_rows(scale, names, now),
+            asking: self.asking_rows(scale, names, now),
+            fixes: self.fix_rows(scale, names, now),
+            tail,
+        }
+    }
+
+    /// Sharing with this module's rows alone: the pointer and frame rate,
+    /// then remembering and the picker, then the slower capture path,
+    /// and after an Apply the row that restarts screen sharing — each its
+    /// own list, a gap apart. The shell draws the page from
+    /// [`sharing_parts`](Self::sharing_parts) with other modules' rows
+    /// among these; this is the same page without them.
+    #[cfg(test)]
+    pub(crate) fn sharing_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
+        let parts = self.sharing_parts(scale, names, now);
+        let mut blocks = parts.head;
+        for list in [parts.seen, parts.asking, parts.fixes] {
+            if !list.is_empty() {
+                blocks.push(setting_list(list).into());
+            }
+        }
+        blocks.extend(parts.tail);
         stacked_lists(blocks, scale)
     }
 
-    /// More sharing settings: the frame rate, the picker and the slower
-    /// capture path, under the same failed-save row and the same restart row
-    /// as Sharing — an Apply from either page is owed the same restart.
-    pub(crate) fn more_sharing_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
-        let mut blocks: Vec<Element<'_, Message>> = Vec::new();
-        if let Some(unreadable) = self.unreadable_row(scale) {
-            blocks.push(unreadable);
-            return stacked_lists(blocks, scale);
+    /// How many of Sharing's own rows wait for Apply: the shell adds the
+    /// other modules' rows on the page to it for the one bar.
+    pub(crate) fn sharing_change_count(&self) -> usize {
+        if self.sharing_unreadable.is_some() {
+            return 0;
         }
-        blocks.extend(self.save_failed_row(scale, names));
-        blocks.push(setting_list(self.more_sharing_rows(scale, names, now)).into());
-        if let Some(restart) = self.restart_row(scale, names) {
-            blocks.push(setting_list(vec![restart]).into());
-        }
-        stacked_lists(blocks, scale)
+        self.drafts.keys().filter(|(_, field)| field.tab() == Tab::ScreenSharing).count()
     }
 
     /// What the search can bring into view on Sharing. Nothing while the file
@@ -2120,6 +2128,7 @@ impl DesktopModule {
             return Vec::new();
         }
         let on_off = |on: bool| (if on { "On" } else { "Off" }).to_string();
+        let picker = self.portal.custom_picker_binary.trim();
         vec![
             SearchEntry {
                 label: ALLOW_TOKEN,
@@ -2135,16 +2144,6 @@ impl DesktopModule {
                 shown: Some(self.pointer().to_string()),
                 reveal: vec![Message::Highlight(Row::Pointer)],
             },
-        ]
-    }
-
-    /// What the search can bring into view on More sharing settings.
-    pub(crate) fn more_sharing_search_entries(&self) -> Vec<SearchEntry<Message>> {
-        if self.sharing_unreadable.is_some() {
-            return Vec::new();
-        }
-        let picker = self.portal.custom_picker_binary.trim();
-        vec![
             SearchEntry {
                 label: FRAME_RATE,
                 key: KEY_FRAME_RATE,
@@ -2532,15 +2531,22 @@ fn on_off_word(on: bool) -> String {
     (if on { "On" } else { "Off" }).to_string()
 }
 
-/// Lists one under another, a gap apart: the gap sits between two lists, so
-/// a page with one has none to speak of.
-fn stacked_lists<'a>(blocks: Vec<Element<'a, Message>>, scale: FontScale) -> Element<'a, Message> {
-    column(blocks).spacing(scale.apply(24.0)).width(Length::Fill).into()
+/// Sharing's pieces ([`DesktopModule::sharing_parts`]): blocks drawn
+/// whole (`head`, `tail`) and rows the shell puts into lists.
+#[derive(Default)]
+pub(crate) struct SharingParts<'a> {
+    pub head: Vec<Element<'a, Message>>,
+    pub seen: Vec<Element<'a, Message>>,
+    pub asking: Vec<Element<'a, Message>>,
+    pub fixes: Vec<Element<'a, Message>>,
+    pub tail: Vec<Element<'a, Message>>,
 }
 
-/// What the shell goes to after this module has taken `message`.
-pub(crate) fn opens(message: &Message) -> Option<Page> {
-    matches!(message, Message::OpenMore).then_some(Page::MoreSharingSettings)
+/// Lists one under another, a gap apart: the gap sits between two lists, so
+/// a page with one has none to speak of.
+#[cfg(test)]
+fn stacked_lists<'a>(blocks: Vec<Element<'a, Message>>, scale: FontScale) -> Element<'a, Message> {
+    column(blocks).spacing(scale.apply(24.0)).width(Length::Fill).into()
 }
 
 /// Restarts screen sharing off the window's thread. `restart` is
@@ -3647,7 +3653,7 @@ listener {
     }
 }
 
-/// Sharing and More sharing settings: what every row does, what they say, and
+/// Sharing: what every row does, what they say, and
 /// what is never done without a press.
 #[cfg(test)]
 mod sharing_tests {
@@ -3673,10 +3679,6 @@ mod sharing_tests {
 
     fn sharing(m: &DesktopModule, names: bool) -> Element<'_, Message> {
         m.sharing_page(scale(), names, Instant::now())
-    }
-
-    fn more(m: &DesktopModule, names: bool) -> Element<'_, Message> {
-        m.more_sharing_page(scale(), names, Instant::now())
     }
 
     fn says(element: Element<'_, Message>, text: &str) -> bool {
@@ -3708,26 +3710,29 @@ mod sharing_tests {
         hyprforge_ecosystem::storage::load(&portal_toml()).expect("screen-sharing.toml reads")
     }
 
+    /// In the order a person thinks about sharing (the owner, 2026-12-15):
+    /// what the people watching see, then the moment an app asks, then
+    /// the fix — three lists a gap apart, with no link to a page under it.
     #[test]
-    fn sharing_has_the_link_to_more_sharing_settings_first_then_two_rows() {
+    fn sharing_reads_what_others_see_then_the_asking_then_the_fix() {
         with_temp_config(|m| {
             let mut sim = simulator(sharing(m, false));
             let y = |sim: &mut iced_test::Simulator<'_, Message>, label: &str| crate::modules::testing::row_y(sim, label);
-            let link = y(&mut sim, "More sharing settings");
-            let remember = y(&mut sim, "Apps remember what I chose to share");
             let pointer = y(&mut sim, "Show the pointer in a shared screen");
-            assert!(link < remember && remember < pointer, "{link} {remember} {pointer}");
-            // A gap, and not a hairline, between the link and the rows.
-            let row = remember - link;
-            let rows = pointer - remember;
-            assert!(row > rows + 10.0, "the link stands a gap clear of the rows ({row} against {rows})");
-            // Nothing else is on the page: no caption, no restart, no import.
+            let frame = y(&mut sim, "Frame rate");
+            let remember = y(&mut sim, "Apps remember what I chose to share");
+            let picker = y(&mut sim, "Program that asks what to share");
+            let slower = y(&mut sim, "Use the slower capture path");
+            assert!(pointer < frame && frame < remember && remember < picker && picker < slower);
+            // A gap, and not a hairline, between two lists.
+            let within = frame - pointer;
+            let between = remember - frame;
+            assert!(between > within + 10.0, "the second list stands a gap clear ({between} against {within})");
+            // Nothing else is on the page: no link, no caption, no restart, no import.
             drop(sim);
-            for absent in ["Restart", "still using", "Frame rate", "xdg-desktop-portal", "Firefox", "Chrome", "Discord"] {
+            for absent in ["More sharing settings", "Restart", "still using", "xdg-desktop-portal", "Firefox", "Chrome", "Discord"] {
                 assert!(!mentions(sharing(m, false), absent), "{absent:?} is on the page");
             }
-            assert_eq!(opens(&Message::OpenMore), Some(Page::MoreSharingSettings));
-            assert_eq!(pressing(sharing(m, false), "More sharing settings").len(), 1);
         });
     }
 
@@ -3832,7 +3837,7 @@ mod sharing_tests {
         with_temp_config(|m| {
             m.portal.max_fps = Some(75);
             assert_eq!(m.frame_rate().to_string(), "Up to 75 a second", "and it is what the row shows");
-            assert!(says(more(m, false), "Frame rate"));
+            assert!(says(sharing(m, false), "Frame rate"));
         });
     }
 
@@ -3857,12 +3862,11 @@ mod sharing_tests {
         with_temp_config(|m| {
             assert!(!says(sharing(m, false), "Screen sharing is still using the old settings"), "not before an Apply");
             let _ = m.update(Message::Applied(Tab::ScreenSharing, Ok(Applied::NeedsRestart)));
-            for page in [sharing(m, false), more(m, false)] {
-                let mut sim = simulator(page);
-                assert!(sim.find("Screen sharing is still using the old settings").is_ok());
-                assert!(sim.find("Restarting it ends a share that's running").is_ok(), "said before it is pressed");
-                assert!(sim.find("Restart").is_ok());
-            }
+            let mut sim = simulator(sharing(m, false));
+            assert!(sim.find("Screen sharing is still using the old settings").is_ok());
+            assert!(sim.find("Restarting it ends a share that's running").is_ok(), "said before it is pressed");
+            assert!(sim.find("Restart").is_ok());
+            drop(sim);
             // Nothing began: applying is not restarting.
             assert!(!m.portal_restarting);
         });
@@ -3977,12 +3981,10 @@ mod sharing_tests {
             assert!(m.unreadable_in(Tab::ScreenSharing));
             m.tab = Tab::ScreenSharing;
             assert!(says(sharing(&m, false), "Couldn't read your screen sharing settings"));
-            assert!(says(more(&m, false), "Couldn't read your screen sharing settings"));
-            for gone in ["Apps remember", "More sharing settings", "Frame rate", "Restart", "Import"] {
+            for gone in ["Apps remember", "Frame rate", "Restart", "Import"] {
                 assert!(!mentions(sharing(&m, false), gone), "{gone:?} is drawn over a file that will not read");
-                assert!(!mentions(more(&m, false), gone), "{gone:?} is drawn over a file that will not read");
             }
-            assert!(m.sharing_search_entries().is_empty() && m.more_sharing_search_entries().is_empty());
+            assert!(m.sharing_search_entries().is_empty());
             // Even a draft that got in cannot be applied over it.
             let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
             let _ = m.update(Message::Commit);
@@ -3996,7 +3998,7 @@ mod sharing_tests {
         with_temp_config(|m| {
             m.portal.max_fps = Some(-5);
             m.portal.custom_picker_binary = "/no/such/program".into();
-            let mut sim = simulator(more(m, false));
+            let mut sim = simulator(sharing(m, false));
             assert!(sim.find("Frame rate can't be negative").is_ok());
             assert!(sim.find("There's no program at /no/such/program").is_ok());
             // Each on its own row: the frame rate's problem is above the picker's row.
@@ -4004,8 +4006,6 @@ mod sharing_tests {
             let problem = crate::modules::testing::row_y(&mut sim, "Frame rate can't be negative");
             let picker = crate::modules::testing::row_y(&mut sim, "Program that asks what to share");
             assert!((problem - frame).abs() < 40.0 && problem < picker, "{frame} {problem} {picker}");
-            // And Sharing, which has neither row, says neither.
-            assert!(!says(sharing(m, false), "negative") && !says(sharing(m, false), "no program"));
         });
     }
 
@@ -4017,17 +4017,14 @@ mod sharing_tests {
             make_the_store_refuse_a_save();
             let _ = m.update(Message::PortalToggled(Field::AllowToken, true));
             let _ = m.update(Message::Commit);
-            for page in [sharing(&m, false), more(&m, false)] {
-                assert!(mentions(page, "Couldn't save your screen sharing settings"));
-            }
+            assert!(mentions(sharing(&m, false), "Couldn't save your screen sharing settings"));
             assert!(!mentions(sharing(&m, false), "screen-sharing.toml"), "the reason is not plain words");
-            assert!(!mentions(more(&m, false), "screen-sharing.toml"));
             assert!(mentions(sharing(&m, true), "screen-sharing.toml"));
             {
                 let mut sim = simulator(sharing(&m, false));
                 let failed = crate::modules::testing::row_y(&mut sim, "Couldn't save your screen sharing settings");
-                let link = crate::modules::testing::row_y(&mut sim, "More sharing settings");
-                assert!(failed < link, "at the page's top");
+                let first = crate::modules::testing::row_y(&mut sim, "Apps remember what I chose to share");
+                assert!(failed < first, "at the page's top");
             }
             // Not in the old pages' banner either.
             assert!(m.error.is_none());
@@ -4149,14 +4146,13 @@ mod sharing_tests {
             let _ = m.update(Message::PortalRestarted(Err("Unit xdg-desktop-portal-hyprland.service not found.".into())));
             for named in ["xdg-desktop-portal", "xdph", "Firefox", "Chrome", "Discord", "systemctl", "screencopy"] {
                 assert!(!mentions(sharing(m, false), named), "Sharing names {named:?}");
-                assert!(!mentions(more(m, false), named), "More sharing settings names {named:?}");
             }
             assert!(mentions(sharing(m, true), "xdg-desktop-portal"), "with names shown the reason is there");
             assert!(says(sharing(m, true), "screencopy:allow_token_by_default"));
             assert!(says(sharing(m, true), "screencopy:custom_cursor_mode"));
-            assert!(says(more(m, true), "screencopy:max_fps"));
-            assert!(says(more(m, true), "screencopy:custom_picker_binary"));
-            assert!(says(more(m, true), "screencopy:force_shm"));
+            assert!(says(sharing(m, true), "screencopy:max_fps"));
+            assert!(says(sharing(m, true), "screencopy:custom_picker_binary"));
+            assert!(says(sharing(m, true), "screencopy:force_shm"));
         });
     }
 
@@ -4169,23 +4165,16 @@ mod sharing_tests {
                 [
                     ("Apps remember what I chose to share", "screencopy:allow_token_by_default"),
                     ("Show the pointer in a shared screen", "screencopy:custom_cursor_mode"),
-                ]
-            );
-            let labels: Vec<_> = m.more_sharing_search_entries().iter().map(|e| (e.label, e.key)).collect();
-            assert_eq!(
-                labels,
-                [
                     ("Frame rate", "screencopy:max_fps"),
                     ("Program that asks what to share", "screencopy:custom_picker_binary"),
                     ("Use the slower capture path", "screencopy:force_shm"),
                 ]
             );
             // Each brings its own row into view.
-            let every = m.sharing_search_entries().into_iter().chain(m.more_sharing_search_entries());
-            let rows: Vec<_> = every.map(|e| format!("{:?}", e.reveal)).collect();
+            let rows: Vec<_> = m.sharing_search_entries().into_iter().map(|e| format!("{:?}", e.reveal)).collect();
             assert_eq!(rows.len(), 5);
             assert!(rows.iter().all(|r| r.starts_with("[Highlight(")), "{rows:?}");
-            let revealed = m.more_sharing_search_entries().into_iter().find(|e| e.key == "screencopy:max_fps").unwrap();
+            let revealed = m.sharing_search_entries().into_iter().find(|e| e.key == "screencopy:max_fps").unwrap();
             for message in revealed.reveal {
                 let _ = m.update(message);
             }
@@ -4201,7 +4190,6 @@ mod sharing_tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "screencopy {\n    max_fps = 30\n}\n").unwrap();
             assert!(says(sharing(m, false), "Import from this daemon's own config"));
-            assert!(!says(more(m, false), "Import from this daemon's own config"), "on Sharing only");
             let _ = m.update(Message::AdoptOpen);
             assert!(says(sharing(m, false), "Import what's ticked"));
         });

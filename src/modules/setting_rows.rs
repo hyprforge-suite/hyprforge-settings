@@ -304,7 +304,7 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
         index: usize,
         scale: FontScale,
     ) -> Element<'a, M> {
-        self.wrap_noted(setting, current, control, source, owned, index, scale, None)
+        self.wrap_noted(setting, current, control, source, owned, index, scale, plain_note(setting.key).map(str::to_string))
     }
 
     /// [`Self::wrap`] with a line of plain words under the name, above the
@@ -812,6 +812,20 @@ pub fn parse_for(kind: &Kind, raw: &str) -> Result<Value, String> {
         // Text keeps its surrounding whitespace: a layout list like
         // "us, cz" is the user's to format.
         Kind::Text { .. } | Kind::TextEnum { .. } => Ok(Value::Text(raw.to_string())),
+    }
+}
+
+/// A line of plain words under a catalogue row drawn on a page for people,
+/// where the row would otherwise be a name alone and the name does not say
+/// when to touch it. The catalogue's own `help` is written for Advanced's
+/// long tail ("Force screen capture to 8 bits per channel"); this is for
+/// the person on Sharing who wants to know whether it is their problem.
+fn plain_note(key: &str) -> Option<&'static str> {
+    match key {
+        // Hyprland's default is on: a recorder that cannot take a 10-bit
+        // screen's frames records nothing or garbled colour without it.
+        "misc:screencopy_force_8b" => Some("Some recorders need this on a 10-bit screen"),
+        _ => None,
     }
 }
 

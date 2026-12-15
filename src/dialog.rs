@@ -79,6 +79,7 @@ pub(crate) struct Opened<'a> {
 /// `None` for a close that leaves nothing to point at.
 pub(crate) fn reveal_after(message: &Message) -> Option<Message> {
     use crate::modules::bluetooth::{Message as Bluetooth, Row as BluetoothRow};
+    use crate::modules::displays::{DisplayRow, Message as Displays};
     use crate::modules::input::Message as Input;
     use crate::modules::gesture_form;
     use crate::modules::kb_layouts as kb;
@@ -108,6 +109,11 @@ pub(crate) fn reveal_after(message: &Message) -> Option<Message> {
         // the draft.
         Message::Session(Session::Gesture(gesture_form::Edit::Cancel | gesture_form::Edit::Confirm | gesture_form::Edit::Remove)) => {
             Some(Message::Session(Session::Highlight(gesture_form::GestureRow::Closed)))
+        }
+        // A saved layout's dialog: Cancel (Escape and the dim send it too) and a
+        // Rename that worked leave its row outlined. Forget leaves no row to point at.
+        Message::Displays(Displays::RenameCancelled | Displays::Renamed(Ok(()))) => {
+            Some(Message::Displays(Displays::Highlight(DisplayRow::Closed)))
         }
         #[cfg(test)]
         Message::Stub(stub::StubMessage::Cancel | stub::StubMessage::Confirm) => {

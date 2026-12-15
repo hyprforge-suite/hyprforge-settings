@@ -104,6 +104,8 @@ iced = { version = "0.14", default-features = false, features = [
     "wayland",
     "canvas",
     "tokio",
+    # The account's picture in the sidebar (`account.rs`).
+    "image",
 ] }
 # Run zbus on tokio rather than its default async-io executor. Without
 # this zbus polls connections on its own thread, so D-Bus method handlers

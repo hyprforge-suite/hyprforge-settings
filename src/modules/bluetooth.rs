@@ -184,6 +184,10 @@ pub enum Message {
     /// An answer, with the generation it was asked under: one asked before a
     /// verb finished is not believed after it.
     Polled(u64, Box<Loaded>),
+    /// The batteries of the devices connected when it was asked, by address:
+    /// only those that answered with one. Carries the generation, as a poll
+    /// does.
+    Batteries(u64, HashMap<Address, u8>),
     /// The Bluetooth page is (not) the one on screen. Its sub-page, the
     /// device's, is not: looking is for the list of devices.
     Viewing(bool),
@@ -195,11 +199,28 @@ pub enum Message {
     Connected(Address, Result<(), LoadError>),
     DisconnectPressed(Address),
     Disconnected(Address, Result<(), LoadError>),
+    /// Forget on a device's page: asks first, in a dialog.
     ForgetPressed(Address),
+    /// The dialog's Forget: now it is forgotten.
+    ForgetConfirmed(Address),
+    /// The dialog's Cancel.
+    ForgetCancelled,
     Forgotten(Address, Result<(), LoadError>),
     /// "Let it connect without asking": BlueZ's `Trusted`, which is what lets a
     /// device come back when it is switched on rather than needing a click here.
+    /// A draft, written by Apply with the page's other changes.
     TrustToggled(Address, bool),
+    /// Rename on a device's page: a dialog with the name in a field.
+    RenamePressed(Address),
+    RenameTyped(String),
+    RenameCancelled,
+    /// The dialog's Done: the name is a draft, written by Apply.
+    RenameConfirmed,
+    /// The bar's Apply and Discard, for every device's drafts.
+    ApplyDrafts,
+    DiscardDrafts,
+    /// Each change Apply sent, with BlueZ's answer to it.
+    DraftsApplied(Vec<(Address, Change, Result<(), LoadError>)>),
     /// Carries what was asked along with the answer: BlueZ's reply is just
     /// success or failure.
     Trusted(Address, bool, Result<(), LoadError>),
@@ -281,6 +302,8 @@ pub struct BluetoothModule<B: BluetoothBackend + 'static> {
     silent: bool,
     /// Already grouped and sorted by [`for_display`].
     devices: Vec<Device>,
+    /// The batteries of connected devices that report one, by address.
+    batteries: HashMap<Address, u8>,
     /// The devices read has answered since BlueZ was last there. An empty list
     /// means "none" only when it has.
     devices_answered: bool,
@@ -306,6 +329,19 @@ pub struct BluetoothModule<B: BluetoothBackend + 'static> {
     /// A Forget is in flight, and the last one that was refused.
     forgetting: Option<Address>,
     forget_failed: Option<(Address, String)>,
+    /// The device whose "Forget …?" dialog is open.
+    forget_asking: Option<Address>,
+    /// The rename dialog: which device, and what is in its field.
+    renaming: Option<(Address, String)>,
+    /// What waits for Apply, by device: nothing a device's page sets is
+    /// written when it is touched (the owner, 2026-12-01: "nothing instant").
+    /// Connect, Disconnect, Pair and the switch are verbs, and act at once.
+    drafts: HashMap<Address, DeviceDraft>,
+    /// Apply is out; the bar cannot be pressed again until it answers.
+    applying: bool,
+    /// The changes Apply sent that BlueZ refused, kept as drafts and said on
+    /// their rows.
+    refused: HashMap<(Address, Change), String>,
     /// The device whose page is open (or was last opened).
     subject: Option<Address>,
     /// The device that was just forgotten here: its page has nothing left to be
@@ -462,6 +498,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             no_adapter: false,
             silent: false,
             devices: Vec::new(),
+            batteries: HashMap::new(),
             devices_answered: false,
             generation: 0,
             adapter_busy: false,
@@ -474,6 +511,11 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             trust_refused: None,
             forgetting: None,
             forget_failed: None,
+            forget_asking: None,
+            renaming: None,
+            drafts: HashMap::new(),
+            applying: false,
+            refused: HashMap::new(),
             subject: None,
             forgotten: None,
             viewing: false,
@@ -525,6 +567,31 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
 
     fn adapter_on(&self) -> bool {
         matches!(self.status.as_ref().map(|s| s.state), Some(AdapterState::On))
+    }
+
+    /// Changes `address`'s draft, and drops it once it holds nothing.
+    fn edit_draft(&mut self, address: &Address, edit: impl FnOnce(&mut DeviceDraft)) {
+        let draft = self.drafts.entry(address.clone()).or_default();
+        edit(draft);
+        if draft.changes() == 0 {
+            self.drafts.remove(address);
+        }
+    }
+
+    /// The name a device's page shows: the draft's, else BlueZ's. A draft of
+    /// "" is its own name back.
+    fn drafted_alias<'a>(&'a self, device: &'a Device) -> &'a str {
+        match self.drafts.get(&device.address).and_then(|d| d.alias.as_deref()) {
+            Some("") => device.name.as_deref().unwrap_or(&device.alias),
+            Some(alias) => alias,
+            None => &device.alias,
+        }
+    }
+
+    /// Whether `device` lets itself connect without asking, as the page shows
+    /// it: the draft's answer, else BlueZ's.
+    fn drafted_trust(&self, device: &Device) -> bool {
+        self.drafts.get(&device.address).and_then(|d| d.trusted).unwrap_or(device.trusted)
     }
 
     /// The paired device whose page is open, if it is still known.
@@ -694,7 +761,49 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         }
         self.silent = status_failed || devices_failed;
         // The adapter came on behind this page's back while it is open.
-        self.start_discovery_task()
+        Task::batch([self.start_discovery_task(), self.batteries_task()])
+    }
+
+    /// Ask each connected device for its battery. A device that reports
+    /// none, or whose read fails, is left out: no battery is said rather
+    /// than a wrong one, and a failure is not 0%.
+    fn batteries_task(&self) -> Task<Message> {
+        let connected: Vec<Address> = self.devices.iter().filter(|d| d.connected).map(|d| d.address.clone()).collect();
+        if connected.is_empty() {
+            return if self.batteries.is_empty() {
+                Task::none()
+            } else {
+                let generation = self.generation;
+                Task::done(Message::Batteries(generation, HashMap::new()))
+            };
+        }
+        let backend = Arc::clone(&self.backend);
+        let generation = self.generation;
+        Task::perform(
+            async move {
+                let mut levels = HashMap::new();
+                for address in connected {
+                    if let Ok(Some(level)) = backend.battery(&address).await {
+                        levels.insert(address, level);
+                    }
+                }
+                levels
+            },
+            move |levels| Message::Batteries(generation, levels),
+        )
+    }
+
+    /// The devices connected now, each with its battery when it reports
+    /// one: what Connections' overview lists.
+    pub(crate) fn connected(&self) -> Vec<(String, hyprforge_bluetooth::DeviceKind, Option<u8>)> {
+        if self.unavailable || self.silent {
+            return Vec::new();
+        }
+        self.devices
+            .iter()
+            .filter(|d| d.connected)
+            .map(|d| (d.alias.clone(), d.kind, self.batteries.get(&d.address).copied()))
+            .collect()
     }
 }
 
@@ -790,12 +899,86 @@ fn looks_like_address(name: &str) -> bool {
     })
 }
 
+/// The Bluetooth page's two labels.
+const MY_DEVICES: &str = "My devices";
+const NEARBY: &str = "Nearby";
+
+/// `list` under `label`, the label in by the list's gutter so it lines up
+/// with the page's title, as on every other page's labels.
+fn labelled<'a>(label: &str, list: Vec<Element<'a, Message>>, scale: FontScale) -> Element<'a, Message> {
+    column![
+        container(hyprforge_ui::widgets::section_label(label, scale))
+            .padding(iced::Padding { left: hyprforge_ui::density::row_gutter(scale), ..iced::Padding::ZERO }),
+        setting_list(list),
+    ]
+    .spacing(scale.apply(8.0))
+    .into()
+}
+
+/// A device's mark: what it is, at a row's mark size.
+fn device_mark<'a>(device: &Device, scale: FontScale) -> Element<'a, Message> {
+    crate::places::sign_view(crate::places::device_sign(device.kind), scale.apply(22.0), theme::text())
+}
+
 fn shown_name(device: &Device) -> String {
     clean_name(&device.alias)
 }
 
+/// What a device's page sets, waiting for Apply. `None` is "as BlueZ has it".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DeviceDraft {
+    trusted: Option<bool>,
+    /// The name to write; empty is the device's own name back.
+    alias: Option<String>,
+}
+
+impl DeviceDraft {
+    fn changes(&self) -> usize {
+        usize::from(self.trusted.is_some()) + usize::from(self.alias.is_some())
+    }
+}
+
+/// One thing Apply writes for a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Change {
+    Trust,
+    Name,
+}
+
+/// The longest name BlueZ takes: Bluetooth's own limit for a name, in bytes.
+const MAX_NAME_BYTES: usize = 248;
+
+/// Why the rename dialog cannot take `typed`, if it cannot.
+fn rename_refusal(typed: &str) -> Option<&'static str> {
+    (typed.trim().len() > MAX_NAME_BYTES).then_some("That name is too long")
+}
+
+/// The alias to write for what the rename dialog says: `None` when it is
+/// what BlueZ has already, `""` for "its own name" (an empty field, which
+/// BlueZ documents as the way back to it).
+fn wanted_alias(device: &Device, typed: &str) -> Option<String> {
+    if typed.is_empty() {
+        // Already its own name, or it has none to go back to.
+        let own = device.name.as_deref()?;
+        return (device.alias != own).then(String::new);
+    }
+    (typed != device.alias).then(|| typed.to_string())
+}
+
 impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
     type Message = Message;
+
+    /// A device's name and "Let it connect without asking", for every device
+    /// with one waiting: one bar, from either Bluetooth page.
+    fn pending(&self) -> Option<crate::module::Pending<Message>> {
+        let count: usize = self.drafts.values().map(DeviceDraft::changes).sum();
+        (count > 0).then(|| crate::module::Pending {
+            summary: hyprforge_ui::widgets::pending_label(count),
+            preview: None,
+            apply: Message::ApplyDrafts,
+            discard: Some(Message::DiscardDrafts),
+        })
+    }
 
     /// The switch, while it is drawn. No config key: it matches by its label.
     fn search_entries(&self) -> Vec<SearchEntry<Message>> {
@@ -840,6 +1023,11 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 Task::none()
             }
             Message::Polled(_, result) => self.apply_poll(*result),
+            Message::Batteries(asked, _) if asked != self.generation => Task::none(),
+            Message::Batteries(_, levels) => {
+                self.batteries = levels;
+                Task::none()
+            }
             Message::AdapterToggled(on) => {
                 // A blocked or already-changing adapter never reaches this arm
                 // because the page draws no control for either — but the check
@@ -980,9 +1168,22 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 self.couldnt.insert(address, (Verb::Disconnect, e.message));
                 Task::none()
             }
-            Message::ForgetPressed(_) if self.forgetting.is_some() => Task::none(),
             Message::ForgetPressed(address) => {
-                if !self.devices.iter().any(|d| d.address == address && d.paired) {
+                if self.forgetting.is_none() && self.devices.iter().any(|d| d.address == address && d.paired) {
+                    self.forget_asking = Some(address);
+                }
+                Task::none()
+            }
+            Message::ForgetCancelled => {
+                self.forget_asking = None;
+                Task::none()
+            }
+            Message::ForgetConfirmed(_) if self.forgetting.is_some() => Task::none(),
+            Message::ForgetConfirmed(address) => {
+                // Only the device the dialog asked about, and only while it asks.
+                if self.forget_asking.take().as_ref() != Some(&address)
+                    || !self.devices.iter().any(|d| d.address == address && d.paired)
+                {
                     return Task::none();
                 }
                 self.forgetting = Some(address.clone());
@@ -1001,6 +1202,9 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 self.devices.retain(|d| d.address != address);
                 self.busy.remove(&address);
                 self.couldnt.remove(&address);
+                // Its drafts are about nothing now.
+                self.drafts.remove(&address);
+                self.refused.retain(|(a, _), _| *a != address);
                 self.refresh_task()
             }
             Message::Forgotten(address, Err(e)) => {
@@ -1009,19 +1213,111 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 self.forget_failed = Some((address, e.message));
                 Task::none()
             }
-            Message::TrustToggled(_, _) if self.trusting.is_some() || self.silent => Task::none(),
+            Message::TrustToggled(_, _) if self.applying || self.silent => Task::none(),
             Message::TrustToggled(address, trusted) => {
-                if !self.devices.iter().any(|d| d.address == address && d.paired) {
+                let Some(stored) = self.devices.iter().find(|d| d.address == address && d.paired).map(|d| d.trusted) else {
+                    return Task::none();
+                };
+                self.trust_refused = None;
+                self.refused.remove(&(address.clone(), Change::Trust));
+                // Back to what BlueZ has is no change at all.
+                self.edit_draft(&address, |d| d.trusted = (trusted != stored).then_some(trusted));
+                Task::none()
+            }
+            Message::RenamePressed(address) => {
+                if !self.applying {
+                    if let Some(device) = self.devices.iter().find(|d| d.address == address && d.paired) {
+                        let shown = self.drafted_alias(device).to_string();
+                        self.renaming = Some((address, shown));
+                    }
+                }
+                Task::none()
+            }
+            Message::RenameTyped(text) => {
+                if let Some((_, field)) = &mut self.renaming {
+                    *field = text;
+                }
+                Task::none()
+            }
+            Message::RenameCancelled => {
+                self.renaming = None;
+                Task::none()
+            }
+            Message::RenameConfirmed => {
+                let Some((address, typed)) = self.renaming.take() else { return Task::none() };
+                if rename_refusal(&typed).is_some() {
+                    self.renaming = Some((address, typed));
                     return Task::none();
                 }
-                self.trusting = Some(address.clone());
-                self.trust_refused = None;
+                let Some(device) = self.devices.iter().find(|d| d.address == address) else { return Task::none() };
+                let wanted = wanted_alias(device, typed.trim());
+                self.refused.remove(&(address.clone(), Change::Name));
+                self.edit_draft(&address, |d| d.alias = wanted);
+                Task::none()
+            }
+            Message::DiscardDrafts => {
+                if !self.applying {
+                    self.drafts.clear();
+                    self.refused.clear();
+                }
+                Task::none()
+            }
+            Message::ApplyDrafts => {
+                if self.applying || self.drafts.is_empty() || self.silent {
+                    return Task::none();
+                }
+                self.applying = true;
+                self.refused.clear();
                 let backend = Arc::clone(&self.backend);
-                let for_result = address.clone();
+                let drafts: Vec<(Address, DeviceDraft)> = self.drafts.iter().map(|(a, d)| (a.clone(), d.clone())).collect();
                 Task::perform(
-                    async move { backend.set_trusted(&address, trusted).await.map_err(LoadError::from) },
-                    move |result| Message::Trusted(for_result.clone(), trusted, result),
+                    async move {
+                        let mut answers = Vec::new();
+                        for (address, draft) in drafts {
+                            if let Some(trusted) = draft.trusted {
+                                let result = backend.set_trusted(&address, trusted).await.map_err(LoadError::from);
+                                answers.push((address.clone(), Change::Trust, result));
+                            }
+                            if let Some(alias) = draft.alias {
+                                let result = backend.set_alias(&address, &alias).await.map_err(LoadError::from);
+                                answers.push((address.clone(), Change::Name, result));
+                            }
+                        }
+                        answers
+                    },
+                    Message::DraftsApplied,
                 )
+            }
+            Message::DraftsApplied(answers) => {
+                self.applying = false;
+                self.generation += 1;
+                for (address, change, result) in answers {
+                    match result {
+                        Ok(()) => {
+                            let draft = self.drafts.get(&address).cloned().unwrap_or_default();
+                            if let Some(d) = self.devices.iter_mut().find(|d| d.address == address) {
+                                match change {
+                                    Change::Trust => d.trusted = draft.trusted.unwrap_or(d.trusted),
+                                    Change::Name => {
+                                        if let Some(alias) = &draft.alias {
+                                            d.alias = if alias.is_empty() { d.name.clone().unwrap_or_else(|| d.alias.clone()) } else { alias.clone() };
+                                        }
+                                    }
+                                }
+                            }
+                            self.edit_draft(&address, |d| match change {
+                                Change::Trust => d.trusted = None,
+                                Change::Name => d.alias = None,
+                            });
+                        }
+                        // Kept as a draft, and said on its row.
+                        Err(e) => {
+                            tracing::warn!(kind = ?e.kind, ?change, "a Bluetooth device's change was refused");
+                            self.refused.insert((address, change), e.message);
+                        }
+                    }
+                }
+                self.refresh_task()
             }
             Message::Trusted(address, trusted, Ok(())) => {
                 self.trusting = None;
@@ -1041,6 +1337,8 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
             // The shell goes there once the module has taken the message.
             Message::OpenDevice(address) => {
                 self.forgotten = None;
+                self.forget_asking = None;
+                self.renaming = None;
                 self.subject = Some(address);
                 self.trust_refused = None;
                 self.forget_failed = None;
@@ -1286,31 +1584,38 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
 // --- the pages ---------------------------------------------------------------
 
 impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
-    /// The Bluetooth page: the switch, the devices paired here, then those
-    /// nearby. A question BlueZ asks is a dialog over it (`dialog`), never
-    /// rows on it.
+    /// The Bluetooth page: the switch, the devices paired here under "My
+    /// devices", then those nearby under "Nearby". A question BlueZ asks is a
+    /// dialog over it (`dialog`), never rows on it. Nearby is last because it
+    /// grows while the page looks: nothing is under it to push down.
     pub(crate) fn bluetooth_page(&self, scale: FontScale, names: bool, now: Instant) -> Element<'_, Message> {
-        let mut page = column![].width(Length::Fill);
-        let first = self.bluetooth_rows(scale, names, now);
-        let nearby = self.nearby_rows(scale, names, now);
-        let first_drawn = !first.is_empty();
-        if first_drawn {
-            page = page.push(setting_list(first));
+        let mut blocks: Vec<Element<'_, Message>> = Vec::new();
+        let top = self.top_rows(scale, now);
+        if !top.is_empty() {
+            blocks.push(setting_list(top).into());
         }
-        if !nearby.is_empty() {
-            // The gap is between two lists: with nothing above it there is
-            // nothing to be a gap from.
-            let gap = if first_drawn { scale.apply(24.0) } else { 0.0 };
-            page = page.push(container(setting_list(nearby)).padding(iced::Padding { top: gap, ..iced::Padding::ZERO }));
+        for (label, list) in [(MY_DEVICES, self.paired_rows(scale, names, now)), (NEARBY, self.nearby_rows(scale, names, now))] {
+            if !list.is_empty() {
+                blocks.push(labelled(label, list, scale));
+            }
         }
-        page.into()
+        column(blocks).spacing(scale.apply(24.0)).width(Length::Fill).into()
     }
 
-    /// The first list: the switch and the devices paired here.
+    /// The switch and the devices paired here, as one run of rows: what the
+    /// tests count.
     ///
     /// Nothing at all until BlueZ has answered — a row that arrived late would
     /// push every row below it down under the pointer.
+    #[cfg(test)]
     pub(crate) fn bluetooth_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
+        let mut rows = self.top_rows(scale, now);
+        rows.extend(self.paired_rows(scale, names, now));
+        rows
+    }
+
+    /// The switch, or the one row that says why there is none.
+    fn top_rows(&self, scale: FontScale, now: Instant) -> Vec<Element<'_, Message>> {
         if self.loading {
             return Vec::new();
         }
@@ -1320,16 +1625,22 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         if self.no_adapter {
             return vec![plain_row(NO_ADAPTER, scale)];
         }
-        let mut rows: Vec<Element<'_, Message>> = vec![self.adapter_row(scale, now)];
-        if self.adapter_on() {
-            let paired = self.paired_in_order();
-            let (shown, hidden) = shown_of(paired.len(), FIRST_PAIRED, self.expanded_paired);
-            for device in &paired[..shown] {
-                rows.push(self.paired_row(device, scale, names, now));
-            }
-            if hidden > 0 {
-                rows.push(show_more_row(hidden, Message::ShowMorePaired, scale));
-            }
+        vec![self.adapter_row(scale, now)]
+    }
+
+    /// The devices paired here, while the adapter is on: connected first.
+    fn paired_rows(&self, scale: FontScale, names: bool, now: Instant) -> Vec<Element<'_, Message>> {
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        if self.loading || self.unavailable || self.no_adapter || !self.adapter_on() {
+            return rows;
+        }
+        let paired = self.paired_in_order();
+        let (shown, hidden) = shown_of(paired.len(), FIRST_PAIRED, self.expanded_paired);
+        for device in &paired[..shown] {
+            rows.push(self.paired_row(device, scale, names, now));
+        }
+        if hidden > 0 {
+            rows.push(show_more_row(hidden, Message::ShowMorePaired, scale));
         }
         rows
     }
@@ -1429,8 +1740,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
                 (Some(_), _) => hint_text("Connecting\u{2026}", scale).into(),
                 (None, Some((Verb::Connect, _))) => warning_hint("Couldn't connect", scale),
                 (None, Some((Verb::Disconnect, _))) => warning_hint("Couldn't disconnect", scale),
-                (None, _) if device.connected => hint_text("Connected", scale).into(),
-                (None, _) => hint_text("Not connected", scale).into(),
+                (None, _) => hint_text(self.connection_words(device), scale).into(),
             });
         }
         if names {
@@ -1440,6 +1750,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         if let Some(hint) = stacked(lines) {
             link = link.hint(hint);
         }
+        link = link.mark(device_mark(device, scale)).waiting(self.drafts.contains_key(&device.address));
         if !self.silent {
             let verb: Element<'a, Message> = if device.connected {
                 secondary_button(if self.busy.get(&device.address) == Some(&Verb::Disconnect) { "Disconnecting\u{2026}" } else { "Disconnect" })
@@ -1488,52 +1799,51 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
             chevron_space(scale),
         ]
         .align_y(Alignment::Center);
-        let mut line = SettingRow::new(shown_name(device), scale).control(control);
+        let mut line = SettingRow::new(shown_name(device), scale).mark(device_mark(device, scale)).control(control);
         if let Some(hint) = stacked(lines) {
             line = line.hint(hint);
         }
         reveal::outline(line.into(), self.asked_outlined(&device.address, now))
     }
 
-    /// A paired device on its own page: whether it is connected and the verb for
-    /// that, a gap, "Let it connect without asking", and Forget. Two lists a gap
-    /// apart.
+    /// A paired device on its own page, in three lists a gap apart: what it
+    /// is and whether it is connected, with the verb for that; what this
+    /// computer calls it and whether it may connect without asking; and
+    /// Forget, last and on its own.
     pub(crate) fn device_page(&self, scale: FontScale, names: bool) -> Element<'_, Message> {
-        let [first, second] = self.device_rows(scale, names);
-        let first_drawn = !first.is_empty();
-        let mut page = column![].width(Length::Fill);
-        if first_drawn {
-            page = page.push(setting_list(first));
-        }
-        if !second.is_empty() {
-            let gap = if first_drawn { scale.apply(24.0) } else { 0.0 };
-            page = page.push(container(setting_list(second)).padding(iced::Padding { top: gap, ..iced::Padding::ZERO }));
-        }
-        page.into()
+        let lists: Vec<Element<'_, Message>> = self
+            .device_rows(scale, names)
+            .into_iter()
+            .filter(|list| !list.is_empty())
+            .map(|list| setting_list(list).into())
+            .collect();
+        column(lists).spacing(scale.apply(24.0)).width(Length::Fill).into()
     }
 
-    /// The device's page as two lists of rows. A page never goes blank: while
+    /// The device's page as its lists of rows. A page never goes blank: while
     /// BlueZ is not running it says so, and after a read that failed it keeps
     /// Forget (about the device held from the answer before) and drops what
     /// would claim a state — connected or not, trusted or not.
-    pub(crate) fn device_rows(&self, scale: FontScale, names: bool) -> [Vec<Element<'_, Message>>; 2] {
+    pub(crate) fn device_rows(&self, scale: FontScale, names: bool) -> [Vec<Element<'_, Message>>; 3] {
         let mut first: Vec<Element<'_, Message>> = Vec::new();
         let mut second: Vec<Element<'_, Message>> = Vec::new();
+        let mut third: Vec<Element<'_, Message>> = Vec::new();
         if self.loading {
-            return [first, second];
+            return [first, second, third];
         }
         if self.unavailable {
             first.push(plain_row(NOT_RUNNING, scale));
-            return [first, second];
+            return [first, second, third];
         }
-        let Some(device) = self.subject_device() else { return [first, second] };
+        let Some(device) = self.subject_device() else { return [first, second, third] };
         let address = &device.address;
         if !self.silent {
             let failed = self.couldnt.get(address);
             let running = self.busy.get(address);
-            // With the adapter off or blocked a Connect can only fail, so there is
-            // no verb to press.
-            let mut state = SettingRow::new(if device.connected { "Connected" } else { "Not connected" }, scale);
+            // What it is, and whether it is connected (with its battery).
+            // With the adapter off or blocked a Connect can only fail, so
+            // there is no verb to press.
+            let mut state = SettingRow::new(device.kind.label(), scale).mark(device_mark(device, scale));
             if self.adapter_on() {
                 let verb: Element<'_, Message> = if device.connected {
                     secondary_button(if running == Some(&Verb::Disconnect) { "Disconnecting\u{2026}" } else { "Disconnect" })
@@ -1546,37 +1856,77 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
                 };
                 state = state.control(verb);
             }
-            if let Some((verb, why)) = failed {
-                let mut lines = vec![warning_hint(if *verb == Verb::Disconnect { "Couldn't disconnect" } else { "Couldn't connect" }, scale)];
-                if names {
-                    lines.push(config_line(why.clone(), scale).into());
-                }
-                if let Some(hint) = stacked(lines) {
-                    state = state.hint(hint);
-                }
+            let mut lines = match failed {
+                Some((verb, _)) => vec![warning_hint(if *verb == Verb::Disconnect { "Couldn't disconnect" } else { "Couldn't connect" }, scale)],
+                None => vec![hint_text(self.connection_words(device), scale).into()],
+            };
+            if let (Some((_, why)), true) = (failed, names) {
+                lines.push(config_line(why.clone(), scale).into());
+            }
+            if let Some(hint) = stacked(lines) {
+                state = state.hint(hint);
             }
             first.push(state.into());
 
-            // At once, behind a busy guard; a refusal puts the switch back and says so on its row.
-            let refused = self.trust_refused.as_ref().filter(|(a, _)| a == address);
-            let mut trust = SettingRow::new("Let it connect without asking", scale).control(
-                toggle(device.trusted, scale).on_toggle_maybe(
-                    self.trusting.is_none().then(|| {
-                        let address = address.clone();
-                        move |on| Message::TrustToggled(address.clone(), on)
-                    }),
-                ),
-            );
-            if refused.is_some() {
-                trust = trust.hint(warning_hint("Couldn't change this", scale));
-            }
-            second.push(trust.into());
+            second.push(self.name_row(device, scale));
+            second.push(self.trust_row(device, scale));
         }
-        second.push(self.forget_row(device, scale, names));
-        [first, second]
+        third.push(self.forget_row(device, scale, names));
+        [first, second, third]
     }
 
-    /// Forget, on a row: at once, and a refusal said on that row.
+    /// "Connected · 62%", or "Not connected": the battery only where the
+    /// device reports one, and only while connected.
+    fn connection_words(&self, device: &Device) -> String {
+        if !device.connected {
+            return "Not connected".to_string();
+        }
+        match self.batteries.get(&device.address) {
+            Some(level) => format!("Connected \u{b7} {level}%"),
+            None => "Connected".to_string(),
+        }
+    }
+
+    /// "Name": what this computer calls the device, and Rename. A new name
+    /// waits for Apply, with the dot.
+    fn name_row<'a>(&'a self, device: &'a Device, scale: FontScale) -> Element<'a, Message> {
+        let waiting = self.drafts.get(&device.address).is_some_and(|d| d.alias.is_some());
+        let hint: Element<'a, Message> = if self.refused.contains_key(&(device.address.clone(), Change::Name)) {
+            warning_hint("Couldn't rename it", scale)
+        } else {
+            hint_text(clean_name(self.drafted_alias(device)), scale).into()
+        };
+        SettingRow::new("Name", scale)
+            .hint(hint)
+            .waiting(waiting)
+            .control(
+                secondary_button("Rename")
+                    .on_press_maybe((!self.applying).then(|| Message::RenamePressed(device.address.clone()))),
+            )
+            .into()
+    }
+
+    /// "Let it connect without asking": BlueZ's `Trusted`. A change waits for
+    /// Apply, with the dot; one BlueZ refused is said on the row.
+    fn trust_row<'a>(&'a self, device: &'a Device, scale: FontScale) -> Element<'a, Message> {
+        let address = &device.address;
+        let waiting = self.drafts.get(address).is_some_and(|d| d.trusted.is_some());
+        let refused = self.refused.contains_key(&(address.clone(), Change::Trust))
+            || self.trust_refused.as_ref().is_some_and(|(a, _)| a == address);
+        let mut trust = SettingRow::new("Let it connect without asking", scale).waiting(waiting).control(
+            toggle(self.drafted_trust(device), scale).on_toggle_maybe((!self.applying && self.trusting.is_none()).then(|| {
+                let address = address.clone();
+                move |on| Message::TrustToggled(address.clone(), on)
+            })),
+        );
+        if refused {
+            trust = trust.hint(warning_hint("Couldn't change this", scale));
+        }
+        trust.into()
+    }
+
+    /// Forget, on a row: it asks first, in a dialog, and a refusal is said on
+    /// this row.
     fn forget_row<'a>(&'a self, device: &'a Device, scale: FontScale, names: bool) -> Element<'a, Message> {
         let failed = self.forget_failed.as_ref().filter(|(a, _)| *a == device.address);
         let mut row = SettingRow::new("Forget this device", scale).control(
@@ -1603,7 +1953,7 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
     /// the person is elsewhere waits for the page (`conn-request-elsewhere`),
     /// held for as long as the agent's own bound.
     pub(crate) fn dialog_open(&self) -> bool {
-        self.pages_open && self.pairing.is_some()
+        self.pages_open && (self.pairing.is_some() || self.forget_asking.is_some() || self.renaming.is_some())
     }
 
     /// The question BlueZ is asking, as a dialog over the page: shaped like
@@ -1656,7 +2006,11 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         if !self.pages_open {
             return None;
         }
-        let asked = self.pairing.as_ref()?;
+        // A question BlueZ asks is answered first: it has a timer, and the
+        // person's own dialog is still there after it.
+        let Some(asked) = self.pairing.as_ref() else {
+            return self.forget_dialog().or_else(|| self.rename_dialog(scale));
+        };
         let name = self.question_name(&asked.prompt);
         let (device, serial) = (asked.prompt.device().clone(), asked.serial);
         let name = name.as_str();
@@ -1697,6 +2051,41 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         } else {
             card.verb(verb, asked.armed(now).then_some(Message::PairingAccepted(device, serial)))
         };
+        Some(OpenDialog::new(card))
+    }
+}
+
+impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
+    /// "Forget NAME?": what it costs, said before it is done. Forgetting
+    /// cannot be taken back from here — the device has to be paired again.
+    fn forget_dialog(&self) -> Option<OpenDialog<'_, Message>> {
+        let address = self.forget_asking.as_ref()?;
+        let device = self.devices.iter().find(|d| &d.address == address)?;
+        let name = shown_name(device);
+        let card = FormDialog::new(format!("Forget {name}?"), Message::ForgetCancelled)
+            .danger(format!("You'll need to pair {name} again to use it."))
+            .verb("Forget", Some(Message::ForgetConfirmed(address.clone())));
+        Some(OpenDialog::new(card))
+    }
+
+    /// "Rename NAME": the name this computer calls it, in a field. Empty is
+    /// the device's own name back, and the placeholder says which that is.
+    fn rename_dialog(&self, scale: FontScale) -> Option<OpenDialog<'_, Message>> {
+        let (address, typed) = self.renaming.as_ref()?;
+        let device = self.devices.iter().find(|d| &d.address == address)?;
+        let own = device.name.as_deref().map(clean_name).unwrap_or_default();
+        let field = hyprforge_ui::widgets::text_field(&own, typed, hyprforge_ui::density::ControlWidth::L, scale)
+            .on_input(Message::RenameTyped);
+        let mut row = SettingRow::new("Name", scale).control(field);
+        if !own.is_empty() {
+            row = row.hint(hint_text(format!("Leave it empty to use {own}"), scale));
+        }
+        let mut card = FormDialog::new(format!("Rename {}", shown_name(device)), Message::RenameCancelled).row(row);
+        let refused = rename_refusal(typed);
+        if let Some(why) = refused {
+            card = card.error(why);
+        }
+        card = card.verb("Done", refused.is_none().then_some(Message::RenameConfirmed));
         Some(OpenDialog::new(card))
     }
 }
@@ -2002,6 +2391,10 @@ impl BluetoothBackend for LazyBlueZBackend {
     async fn battery(&self, address: &Address) -> Result<Option<u8>, BluetoothError> {
         self.get().await?.battery(address).await
     }
+
+    async fn set_alias(&self, address: &Address, alias: &str) -> Result<(), BluetoothError> {
+        self.get().await?.set_alias(address, alias).await
+    }
 }
 
 /// Serialises the tests that install a sender in the process-global answer
@@ -2126,15 +2519,33 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
                 devices: Err(LoadError::from(BluetoothError::NoAdapter)),
             },
             BluetoothFixture::Many => {
-                let paired = ["Keychron K3", "WH-1000XM5", "Logi MX Master", "Echo Dot", "Apple Watch", "Switch Pro", "Tile Mate"];
-                let nearby = ["Pixel 9", "Galaxy Buds", "JBL Flip", "Kindle", "Fitbit", "Roku Remote"];
+                // Each with the kind it is, so the pictures' marks and words
+                // are true of the names beside them.
+                use DeviceKind::*;
+                let paired = [
+                    ("Keychron K3", Keyboard),
+                    ("WH-1000XM5", Headphones),
+                    ("Logi MX Master", Mouse),
+                    ("Echo Dot", Speaker),
+                    ("Apple Watch", Watch),
+                    ("Switch Pro", Gamepad),
+                    ("Tile Mate", Unknown),
+                ];
+                let nearby = [
+                    ("Pixel 9", Phone),
+                    ("Galaxy Buds", Headphones),
+                    ("JBL Flip", Speaker),
+                    ("Kindle", Unknown),
+                    ("Fitbit", Watch),
+                    ("Roku Remote", Unknown),
+                ];
                 let mut devices: Vec<Device> = paired
                     .iter()
                     .enumerate()
-                    .map(|(n, name)| device(name, n as u8 + 1, DeviceKind::Headset, true, n == 0))
+                    .map(|(n, (name, kind))| device(name, n as u8 + 1, *kind, true, n == 0))
                     .collect();
                 devices.extend(
-                    nearby.iter().enumerate().map(|(n, name)| device(name, n as u8 + 20, DeviceKind::Phone, false, false)),
+                    nearby.iter().enumerate().map(|(n, (name, kind))| device(name, n as u8 + 20, *kind, false, false)),
                 );
                 Loaded { status: Ok(on(true)), devices: Ok(devices) }
             }
@@ -2268,9 +2679,57 @@ impl<B: BluetoothBackend + 'static> BluetoothModule<B> {
         let _ = self.update(Message::OpenDevice(Address::new("00:00:00:00:00:02")));
     }
 
+    /// The connected keyboard's page (80%).
+    pub(crate) fn render_fixture_device_connected(&mut self) {
+        self.render_fixture_state(BluetoothFixture::Connected);
+        self.batteries.insert(Address::new("00:00:00:00:00:01"), 80);
+        let _ = self.update(Message::OpenDevice(Address::new("00:00:00:00:00:01")));
+    }
+
+    /// The headphones' page with a new name and "connect without asking"
+    /// waiting for Apply.
+    pub(crate) fn render_fixture_device_drafts(&mut self) {
+        self.render_fixture_device();
+        let headphones = Address::new("00:00:00:00:00:02");
+        let trusted = self.devices.iter().find(|d| d.address == headphones).is_some_and(|d| d.trusted);
+        let _ = self.update(Message::TrustToggled(headphones.clone(), !trusted));
+        self.drafts.entry(headphones).or_default().alias = Some("Desk headphones".into());
+    }
+
+    /// The headphones' page with "Forget WH-1000XM5?" open over it.
+    pub(crate) fn render_fixture_forget(&mut self) {
+        self.render_fixture_device();
+        let _ = self.update(Message::Shown(true));
+        let _ = self.update(Message::ForgetPressed(Address::new("00:00:00:00:00:02")));
+    }
+
+    /// The headphones' page with Rename open and a new name typed.
+    pub(crate) fn render_fixture_rename(&mut self) {
+        self.render_fixture_device();
+        let _ = self.update(Message::Shown(true));
+        let _ = self.update(Message::RenamePressed(Address::new("00:00:00:00:00:02")));
+        let _ = self.update(Message::RenameTyped("Desk headphones".into()));
+    }
+
     /// What Home shows of Bluetooth: an adapter that is on and one connected keyboard.
+    /// As [`render_fixture`](Self::render_fixture), with the headphones
+    /// connected too (62%), so a picture shows two kinds of device.
+    pub(crate) fn render_fixture_two_connected(&mut self) {
+        self.render_fixture();
+        let headphones = Address::new("00:00:00:00:00:02");
+        for device in &mut self.devices {
+            if device.address == headphones {
+                device.connected = true;
+            }
+        }
+        self.batteries.insert(headphones, 62);
+    }
+
     pub(crate) fn render_fixture(&mut self) {
         self.render_fixture_state(BluetoothFixture::Connected);
+        // The render drops the battery read the poll asks for: Keychron K3's
+        // is put where its answer would land.
+        self.batteries.insert(Address::new("00:00:00:00:00:01"), 80);
     }
 
     pub(crate) fn is_viewing(&self) -> bool {
@@ -2359,6 +2818,31 @@ mod tests {
         let (mut m, backend) = module();
         let _ = m.update(poll(&m, loaded(status(AdapterState::On, false), devices)));
         (m, backend)
+    }
+
+    /// Connections' overview lists the devices connected now, each with its
+    /// battery when it reports one: never one that is only paired, and never
+    /// 0% for a device that has no battery to read.
+    #[test]
+    fn the_overview_lists_connected_devices_with_a_battery_only_where_one_is_reported() {
+        let (mut m, backend) = module();
+        backend.batteries.lock().unwrap().insert(Address::new("00:00:00:00:00:01"), 80);
+        let devices = vec![device("Keychron K3", 1, true, true), device("Pixel 9", 2, true, true), device("WH-1000XM5", 3, true, false)];
+        let sent = outputs(m.update(poll(&m, loaded(status(AdapterState::On, false), devices))));
+        for message in sent {
+            let _ = m.update(message);
+        }
+        assert_eq!(
+            m.connected(),
+            vec![("Keychron K3".to_string(), DeviceKind::Headset, Some(80)), ("Pixel 9".to_string(), DeviceKind::Headset, None)]
+        );
+        // Nothing connected any more: the batteries go with them.
+        let sent = outputs(m.update(poll(&m, loaded(status(AdapterState::On, false), vec![device("Keychron K3", 1, true, false)]))));
+        for message in sent {
+            let _ = m.update(message);
+        }
+        assert!(m.connected().is_empty());
+        assert!(m.batteries.is_empty(), "no battery is held for a device that left");
     }
 
     fn fixture(which: BluetoothFixture) -> BluetoothModule<MockBackend> {
@@ -2904,42 +3388,106 @@ mod tests {
         assert!(!device_says(&m, "Trusted"));
     }
 
+    /// "Let it connect without asking" is a setting, not a verb: it waits
+    /// for Apply with the dot (the owner, 2026-12-01: "nothing instant"),
+    /// and back to where BlueZ has it is no change at all.
     #[test]
-    fn letting_a_device_connect_without_asking_acts_at_once() {
+    fn letting_a_device_connect_without_asking_waits_for_apply_and_apply_writes_it() {
         let (mut m, backend) = answered(vec![device("Headset", 2, true, false)]);
         let _ = m.update(Message::OpenDevice(address(2)));
-        let sent = outputs(m.update(Message::TrustToggled(address(2), true)));
-        assert!(matches!(sent[..], [Message::Trusted(_, true, Ok(()))]));
+        assert_eq!(m.update(Message::TrustToggled(address(2), true)).units(), 0, "nothing is sent");
+        assert!(backend.trusted.lock().unwrap().is_empty());
+        assert_eq!(m.pending().unwrap().summary, hyprforge_ui::widgets::pending_label(1));
+        let _ = m.update(Message::TrustToggled(address(2), false));
+        assert!(m.pending().is_none(), "back where BlueZ has it: nothing waits");
+
+        let _ = m.update(Message::TrustToggled(address(2), true));
+        let sent = outputs(m.update(Message::ApplyDrafts));
         assert_eq!(*backend.trusted.lock().unwrap(), [(address(2), true)]);
-        assert!(m.pending().is_none(), "and never waits for Apply");
-        // A second press while one runs does nothing.
-        let (mut m, _backend) = answered(vec![device("Headset", 2, true, false)]);
-        assert!(m.update(Message::TrustToggled(address(2), true)).units() > 0);
-        assert_eq!(m.update(Message::TrustToggled(address(2), false)).units(), 0);
-        // A refusal puts the switch back and says so on its row.
-        let _ = m.update(Message::OpenDevice(address(2)));
-        let _ = m.update(Message::Trusted(address(2), true, Err(refused("no"))));
-        assert!(!m.devices[0].trusted, "back where it was");
+        for message in sent {
+            let _ = m.update(message);
+        }
+        assert!(m.pending().is_none() && m.devices[0].trusted);
+
+        // A refusal keeps the draft and says so on its row.
+        let _ = m.update(Message::TrustToggled(address(2), false));
+        let _ = m.update(Message::DraftsApplied(vec![(address(2), Change::Trust, Err(refused("no")))]));
+        assert!(m.pending().is_some(), "still waiting");
         assert!(device_says(&m, "Couldn't change this") && !device_says(&m, "no"));
+        let _ = m.update(Message::DiscardDrafts);
+        assert!(m.pending().is_none() && !device_says(&m, "Couldn't change this"));
     }
 
+    /// Forget asks first, saying what it costs, and only its own Forget
+    /// forgets; then the page has nothing left to be about.
     #[test]
-    fn forgetting_a_device_acts_at_once_and_its_page_has_nothing_left_to_be_about() {
+    fn forgetting_a_device_asks_first_and_then_its_page_has_nothing_left_to_be_about() {
         let (mut m, backend) = answered(vec![device("Headset", 2, true, false)]);
+        let _ = m.update(Message::Shown(true));
         let _ = m.update(Message::OpenDevice(address(2)));
-        assert!(!m.subject_gone());
-        let sent = outputs(m.update(Message::ForgetPressed(address(2))));
+        assert_eq!(m.update(Message::ForgetPressed(address(2))).units(), 0, "nothing forgotten yet");
+        assert!(m.dialog_open());
+        let card = m.dialog(FontScale::default(), false).unwrap().card.view(900.0, FontScale::default());
+        let mut sim = simulator(card);
+        assert!(sim.find("Forget Headset?").is_ok() && sim.find("You'll need to pair Headset again to use it.").is_ok());
+        drop(sim);
+        let _ = m.update(Message::ForgetCancelled);
+        assert!(!m.dialog_open() && backend.forgotten.lock().unwrap().is_empty(), "Cancel forgets nothing");
+        assert_eq!(m.update(Message::ForgetConfirmed(address(2))).units(), 0, "a Forget nobody was asked about does nothing");
+
+        let _ = m.update(Message::ForgetPressed(address(2)));
+        let sent = outputs(m.update(Message::ForgetConfirmed(address(2))));
         assert!(matches!(sent[..], [Message::Forgotten(_, Ok(()))]));
         assert_eq!(*backend.forgotten.lock().unwrap(), [address(2)]);
         let _ = m.update(Message::Forgotten(address(2), Ok(())));
         assert!(m.subject_gone(), "the shell takes the page back");
+
         // A refusal is said on the row.
         let (mut m, _backend) = answered(vec![device("Headset", 2, true, false)]);
         let _ = m.update(Message::OpenDevice(address(2)));
         let _ = m.update(Message::ForgetPressed(address(2)));
-        assert_eq!(m.update(Message::ForgetPressed(address(2))).units(), 0, "a second press waits");
+        let _ = m.update(Message::ForgetConfirmed(address(2)));
+        let _ = m.update(Message::ForgetPressed(address(2)));
+        assert!(m.forget_asking.is_none(), "no second dialog while one runs");
         let _ = m.update(Message::Forgotten(address(2), Err(refused("busy"))));
         assert!(device_says(&m, "Couldn't forget") && !m.subject_gone());
+    }
+
+    /// Rename puts the name in a field; Done makes it a draft, Apply writes
+    /// it, and an empty field is the device's own name back (BlueZ's "").
+    #[test]
+    fn a_rename_waits_for_apply_and_an_empty_name_gives_the_devices_own_back() {
+        let mut headset = device("Headset", 2, true, false);
+        headset.name = Some("WH-1000XM5".into());
+        let (mut m, backend) = answered(vec![headset]);
+        let _ = m.update(Message::Shown(true));
+        let _ = m.update(Message::OpenDevice(address(2)));
+        let _ = m.update(Message::RenamePressed(address(2)));
+        assert!(m.dialog_open());
+        assert_eq!(m.renaming.as_ref().unwrap().1, "Headset", "the field starts at its name");
+        let _ = m.update(Message::RenameTyped("Desk headphones".into()));
+        let _ = m.update(Message::RenameConfirmed);
+        assert!(!m.dialog_open() && backend.renamed.lock().unwrap().is_empty(), "nothing written yet");
+        assert!(device_says(&m, "Desk headphones"), "the page shows the name waiting");
+        assert_eq!(m.subject_name().as_deref(), Some("Headset"), "the title is BlueZ's until Apply");
+        for message in outputs(m.update(Message::ApplyDrafts)) {
+            let _ = m.update(message);
+        }
+        assert_eq!(*backend.renamed.lock().unwrap(), [(address(2), "Desk headphones".to_string())]);
+        assert_eq!(m.subject_name().as_deref(), Some("Desk headphones"));
+
+        // Empty: its own name back.
+        let _ = m.update(Message::RenamePressed(address(2)));
+        let _ = m.update(Message::RenameTyped("  ".into()));
+        let _ = m.update(Message::RenameConfirmed);
+        assert_eq!(m.drafts[&address(2)].alias.as_deref(), Some(""));
+        assert!(device_says(&m, "WH-1000XM5"));
+
+        // Too long: refused in the dialog, which stays.
+        let _ = m.update(Message::RenamePressed(address(2)));
+        let _ = m.update(Message::RenameTyped("x".repeat(MAX_NAME_BYTES + 1)));
+        let _ = m.update(Message::RenameConfirmed);
+        assert!(m.dialog_open(), "Done cannot take it");
     }
 
     #[test]
@@ -2996,13 +3544,35 @@ mod tests {
         assert!(fixture(BluetoothFixture::NoAdapter).search_entries().is_empty());
     }
 
+    /// The bar is for a device's settings; Connect and the other verbs act
+    /// at once and never raise it.
     #[test]
-    fn bluetooth_never_raises_the_apply_bar() {
+    fn only_a_devices_settings_raise_the_apply_bar_and_never_a_verb() {
         let (mut m, _backend) = answered(vec![device("Headset", 2, true, false)]);
-        assert!(m.pending().is_none());
-        let _ = m.update(Message::TrustToggled(address(2), true));
         let _ = m.update(Message::ConnectPressed(address(2)));
         assert!(m.pending().is_none());
+        let _ = m.update(Message::TrustToggled(address(2), true));
+        assert!(m.pending().is_some());
+    }
+
+    /// "My devices" over the paired ones, then "Nearby" — the list that grows
+    /// while the page looks, so it is last — and a connected device's
+    /// battery beside "Connected".
+    #[test]
+    fn the_page_reads_my_devices_then_nearby_with_a_connected_devices_battery() {
+        let mut m = fixture(BluetoothFixture::Connected);
+        m.batteries.insert(address(1), 62);
+        let mut sim = simulator(page(&m, false));
+        let y = |sim: &mut iced_test::Simulator<'_, Message>, label: &str| crate::modules::testing::row_y(sim, label);
+        let order = [
+            y(&mut sim, "Bluetooth"),
+            y(&mut sim, MY_DEVICES),
+            y(&mut sim, "Keychron K3"),
+            y(&mut sim, NEARBY),
+            y(&mut sim, "Pixel 9"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert!(sim.find("Connected \u{b7} 62%").is_ok());
     }
 
     // --- pairing: the verb on a nearby row -----------------------------------------
@@ -3604,14 +4174,16 @@ mod tests {
         assert_eq!(probe.sent(), [(address(3), false)]);
     }
 
+    /// Pairing trusts the new device at once (`conn-bt-trust-on-pair`); a
+    /// trust the person has waiting for another device is left as it is.
     #[test]
-    fn pairing_does_not_take_over_the_guard_of_a_trust_the_person_is_toggling() {
+    fn pairing_leaves_a_trust_waiting_for_another_device_as_it_is() {
         let (mut m, _backend) = on_the_page();
         let _ = m.update(Message::TrustToggled(address(2), true));
-        assert_eq!(m.trusting, Some(address(2)));
         let _ = m.update(Message::PairPressed(address(3)));
         let _ = m.update(Message::Paired(address(3), Ok(())));
-        assert_eq!(m.trusting, Some(address(2)), "theirs is still theirs");
+        assert_eq!(m.drafts[&address(2)].trusted, Some(true), "theirs is still waiting");
+        assert!(!m.drafts.contains_key(&address(3)), "the pairing's own trust is not a draft");
     }
 
     #[test]

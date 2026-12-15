@@ -118,8 +118,10 @@ pub enum Page {
     /// ([`Page::has_subject`]).
     BluetoothDevice,
     Sharing,
-    MoreSharingSettings,
     Displays,
+    /// The sets of screens this computer remembers, to switch to one or
+    /// forget it.
+    SavedLayouts,
     NightLight,
     KeyboardAndMouse,
     /// The rest of the keyboard and the pointer, by device, ending in
@@ -142,7 +144,14 @@ pub enum Page {
     EnvironmentVariables,
     Privacy,
     SetUp,
+    /// Placeholders until each is built: General links them, and each
+    /// page says only that it is not here yet.
+    SystemUpdates,
+    FirmwareUpdates,
+    Storage,
+    DateAndTime,
     Advanced,
+    About,
 }
 
 /// What a page sits under.
@@ -161,8 +170,8 @@ impl Page {
         Page::Bluetooth,
         Page::BluetoothDevice,
         Page::Sharing,
-        Page::MoreSharingSettings,
         Page::Displays,
+        Page::SavedLayouts,
         Page::NightLight,
         Page::KeyboardAndMouse,
         Page::MoreKeyboardAndMouse,
@@ -183,7 +192,12 @@ impl Page {
         Page::EnvironmentVariables,
         Page::Privacy,
         Page::SetUp,
+        Page::SystemUpdates,
+        Page::FirmwareUpdates,
+        Page::Storage,
+        Page::DateAndTime,
         Page::Advanced,
+        Page::About,
     ];
 
     /// Plain words, never an ampersand.
@@ -195,8 +209,8 @@ impl Page {
             Page::Bluetooth => "Bluetooth",
             Page::BluetoothDevice => "Bluetooth device",
             Page::Sharing => "Sharing",
-            Page::MoreSharingSettings => "More sharing settings",
             Page::Displays => "Displays",
+            Page::SavedLayouts => "Saved layouts",
             Page::NightLight => "Night light",
             Page::KeyboardAndMouse => "Keyboard and mouse",
             Page::MoreKeyboardAndMouse => "More keyboard and mouse settings",
@@ -217,7 +231,12 @@ impl Page {
             Page::EnvironmentVariables => "Environment variables",
             Page::Privacy => "Privacy",
             Page::SetUp => "Set up",
+            Page::SystemUpdates => "System updates",
+            Page::FirmwareUpdates => "Firmware updates",
+            Page::Storage => "Storage",
+            Page::DateAndTime => "Date and time",
             Page::Advanced => "Advanced",
+            Page::About => "About",
         }
     }
 
@@ -226,9 +245,8 @@ impl Page {
             Page::Network | Page::Bluetooth | Page::Sharing => Parent::Group(Group::Connections),
             Page::Displays | Page::KeyboardAndMouse => Parent::Group(Group::Devices),
             Page::NetworkDetails | Page::SavedNetworks => Parent::Page(Page::Network),
-            Page::MoreSharingSettings => Parent::Page(Page::Sharing),
             Page::BluetoothDevice => Parent::Page(Page::Bluetooth),
-            Page::NightLight => Parent::Page(Page::Displays),
+            Page::NightLight | Page::SavedLayouts => Parent::Page(Page::Displays),
             Page::MoreSleepSettings => Parent::Page(Page::SleepAndHibernate),
             Page::TouchpadGestures | Page::MoreKeyboardAndMouse => Parent::Page(Page::KeyboardAndMouse),
             Page::BatteryAndPower | Page::SleepAndHibernate => Parent::Group(Group::Power),
@@ -243,7 +261,13 @@ impl Page {
             Page::DefaultApps | Page::Startup => Parent::Group(Group::Apps),
             Page::EnvironmentVariables => Parent::Page(Page::Startup),
             Page::Privacy => Parent::Group(Group::PeopleAndPrivacy),
-            Page::SetUp | Page::Advanced => Parent::Group(Group::System),
+            Page::SetUp
+            | Page::SystemUpdates
+            | Page::FirmwareUpdates
+            | Page::Storage
+            | Page::DateAndTime
+            | Page::Advanced
+            | Page::About => Parent::Group(Group::System),
         }
     }
 
@@ -287,9 +311,20 @@ impl Page {
             Page::Bluetooth => &["bt", "pair", "headphones", "keyboard", "devices"],
             // Never found: it has no name until a device is chosen.
             Page::BluetoothDevice => &[],
-            Page::Sharing => &["screen-sharing", "screensharing", "screen sharing", "screencast"],
-            Page::MoreSharingSettings => &["more-sharing-settings", "frame rate", "picker", "screen share black"],
+            // The last four were More sharing settings' until its rows moved
+            // onto Sharing (2026-12-14).
+            Page::Sharing => &[
+                "screen-sharing",
+                "screensharing",
+                "screen sharing",
+                "screencast",
+                "more-sharing-settings",
+                "frame rate",
+                "picker",
+                "screen share black",
+            ],
             Page::Displays => &["monitors", "monitor", "screens", "resolution", "scaling", "refresh rate"],
+            Page::SavedLayouts => &["saved layouts", "saved-layouts", "profiles", "display profiles", "docked"],
             Page::NightLight => &["nightlight", "night-light", "blue light", "warmer"],
             Page::KeyboardAndMouse => &[
                 "keyboard-mouse", "input", "keyboard", "mouse", "touchpad", "pointer", "scroll", "layout",
@@ -324,6 +359,14 @@ impl Page {
             Page::Privacy => &["privacy", "permissions", "screen capture", "ask first"],
             Page::SetUp => &["setup", "set-up", "get-started", "get started", "finish", "install"],
             Page::Advanced => &["advanced", "system", "config names"],
+            // The placeholders: only the words for what each will be, so a
+            // search lands on the page that says it is not here yet rather
+            // than on nothing.
+            Page::SystemUpdates => &["updates", "system-updates", "upgrade", "software updates"],
+            Page::FirmwareUpdates => &["firmware", "firmware-updates", "bios", "fwupd"],
+            Page::Storage => &["disk", "disks", "space", "drive"],
+            Page::DateAndTime => &["date-time", "date-and-time", "date & time", "time", "clock"],
+            Page::About => &["about", "version", "this computer"],
         }
     }
 
@@ -332,8 +375,8 @@ impl Page {
         match self {
             Page::Network | Page::NetworkDetails | Page::SavedNetworks => Sign::Page(PageMark::Network),
             Page::Bluetooth | Page::BluetoothDevice => Sign::Page(PageMark::Bluetooth),
-            Page::Sharing | Page::MoreSharingSettings => Sign::Page(PageMark::ScreenSharing),
-            Page::Displays => Sign::Page(PageMark::Display),
+            Page::Sharing => Sign::Page(PageMark::ScreenSharing),
+            Page::Displays | Page::SavedLayouts => Sign::Page(PageMark::Display),
             Page::NightLight => Sign::Page(PageMark::NightLight),
             Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse | Page::TouchpadGestures => Sign::Page(PageMark::Keyboard),
             Page::BatteryAndPower => Sign::Battery,
@@ -349,6 +392,11 @@ impl Page {
             Page::Startup | Page::Privacy => Sign::Page(PageMark::Session),
             Page::EnvironmentVariables | Page::Advanced => Sign::Page(PageMark::Advanced),
             Page::SetUp => Sign::Page(PageMark::Setup),
+            Page::SystemUpdates => Sign::Mark(Mark::Download),
+            Page::FirmwareUpdates => Sign::Mark(Mark::Chip),
+            Page::Storage => Sign::Mark(Mark::Drive),
+            Page::DateAndTime => Sign::Mark(Mark::Clock),
+            Page::About => Sign::Mark(Mark::Info),
         }
     }
 }
@@ -371,7 +419,7 @@ pub enum SidebarRow {
 impl Place {
     pub fn title(self) -> &'static str {
         match self {
-            Place::Home => "Home",
+            Place::Home => "General",
             Place::Group(g) => g.title(),
             Place::Page(p) => p.title(),
         }
@@ -449,13 +497,16 @@ pub fn place_from_cli(name: &str) -> Option<Place> {
             .map(Place::Group);
     }
     let page = match name.as_str() {
-        "home" => return Some(Place::Home),
+        // General was Home; the old name keeps working.
+        "general" | "home" => return Some(Place::Home),
         "network" | "wifi" | "wi-fi" => Page::Network,
         "saved-networks" => Page::SavedNetworks,
         "bluetooth" | "bt" => Page::Bluetooth,
-        "screen-sharing" | "screensharing" | "sharing" => Page::Sharing,
-        "more-sharing-settings" => Page::MoreSharingSettings,
+        // More sharing settings was a page of its own until its rows moved
+        // onto Sharing; its name still opens where they are.
+        "screen-sharing" | "screensharing" | "sharing" | "more-sharing-settings" => Page::Sharing,
         "displays" | "monitors" => Page::Displays,
+        "saved-layouts" => Page::SavedLayouts,
         "night-light" | "nightlight" => Page::NightLight,
         "keyboard-mouse" | "input" | "keyboard" | "mouse" => Page::KeyboardAndMouse,
         "more-keyboard-and-mouse" => Page::MoreKeyboardAndMouse,
@@ -491,9 +542,44 @@ pub fn place_from_cli(name: &str) -> Option<Place> {
         // so the wording matches the flag rather than the page title.
         "setup" | "set-up" | "get-started" => Page::SetUp,
         "advanced" | "system" => Page::Advanced,
+        "updates" | "system-updates" => Page::SystemUpdates,
+        "firmware" | "firmware-updates" => Page::FirmwareUpdates,
+        "storage" => Page::Storage,
+        "date-time" | "date-and-time" => Page::DateAndTime,
+        "about" => Page::About,
         _ => return None,
     };
     Some(Place::Page(page))
+}
+
+/// A page's, a mark's or the battery's sign, drawn `side` square.
+pub(crate) fn sign_view<'a, M: 'a>(sign: Sign, side: f32, color: iced::Color) -> iced::Element<'a, M> {
+    match sign {
+        Sign::Page(page) => hyprforge_ui::glyph::page(page, side, color),
+        Sign::Mark(mark) => hyprforge_ui::glyph::mark(mark, side, color),
+        // A battery is drawn twice as wide as it is tall: half the height
+        // makes it as wide as the other marks, in the same square.
+        Sign::Battery => iced::widget::container(hyprforge_ui::glyph::battery(0.5, side * 0.5, color, color))
+            .width(iced::Length::Fixed(side))
+            .height(iced::Length::Fixed(side))
+            .center(iced::Length::Fixed(side))
+            .into(),
+    }
+}
+
+/// A Bluetooth device's sign: the mark for what it is, and Bluetooth's own
+/// for a kind that has none.
+pub(crate) fn device_sign(kind: hyprforge_bluetooth::DeviceKind) -> Sign {
+    use hyprforge_bluetooth::DeviceKind;
+    match kind {
+        DeviceKind::Keyboard => Sign::Page(PageMark::Keyboard),
+        DeviceKind::Headphones | DeviceKind::Headset => Sign::Mark(Mark::Headphones),
+        DeviceKind::Mouse => Sign::Mark(Mark::Mouse),
+        DeviceKind::Phone => Sign::Mark(Mark::Phone),
+        DeviceKind::Speaker => Sign::Mark(Mark::Speaker),
+        DeviceKind::Gamepad => Sign::Mark(Mark::Gamepad),
+        DeviceKind::Computer | DeviceKind::Watch | DeviceKind::Printer | DeviceKind::Unknown => Page::Bluetooth.sign(),
+    }
 }
 
 #[cfg(test)]
@@ -523,8 +609,8 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_nine_pages_and_each_is_listed_once() {
-        assert_eq!(Page::ALL.len(), 29);
+    fn there_are_thirty_four_pages_and_each_is_listed_once() {
+        assert_eq!(Page::ALL.len(), 34);
         for (i, page) in Page::ALL.iter().enumerate() {
             assert!(!Page::ALL[i + 1..].contains(page), "{page:?} is listed twice");
         }
@@ -534,7 +620,7 @@ mod tests {
     fn page_titles_are_unique_and_never_use_an_ampersand() {
         let mut titles: Vec<&str> = Page::ALL.iter().map(|p| p.title()).collect();
         titles.extend(Group::ALL.iter().map(|g| g.title()));
-        titles.push("Home");
+        titles.push("General");
         for (i, t) in titles.iter().enumerate() {
             assert!(!t.contains('&'), "{t:?} uses an ampersand");
             assert!(!titles[i + 1..].contains(t), "{t:?} names two places");
@@ -619,6 +705,7 @@ mod tests {
         }
         assert_eq!(place_from_cli("group:nowhere"), None);
         assert_eq!(place_from_cli("home"), Some(Place::Home));
+        assert_eq!(place_from_cli("general"), Some(Place::Home));
     }
 
     /// The whole table of what `--screen` and `show-screen` accept: the
@@ -631,9 +718,9 @@ mod tests {
             (&["network", "wifi", "wi-fi"], Page::Network),
             (&["saved-networks"], Page::SavedNetworks),
             (&["bluetooth", "bt"], Page::Bluetooth),
-            (&["screen-sharing", "screensharing", "sharing"], Page::Sharing),
-            (&["more-sharing-settings"], Page::MoreSharingSettings),
+            (&["screen-sharing", "screensharing", "sharing", "more-sharing-settings"], Page::Sharing),
             (&["displays", "monitors"], Page::Displays),
+            (&["saved-layouts"], Page::SavedLayouts),
             (&["night-light", "nightlight"], Page::NightLight),
             (&["keyboard-mouse", "input", "keyboard", "mouse"], Page::KeyboardAndMouse),
             (&["more-keyboard-and-mouse"], Page::MoreKeyboardAndMouse),
@@ -656,6 +743,11 @@ mod tests {
             (&["privacy", "permissions"], Page::Privacy),
             (&["setup", "set-up", "get-started"], Page::SetUp),
             (&["advanced", "system"], Page::Advanced),
+            (&["updates", "system-updates"], Page::SystemUpdates),
+            (&["firmware", "firmware-updates"], Page::FirmwareUpdates),
+            (&["storage"], Page::Storage),
+            (&["date-time", "date-and-time"], Page::DateAndTime),
+            (&["about"], Page::About),
         ];
         for (names, page) in table {
             for name in *names {
@@ -688,7 +780,8 @@ mod tests {
             "windows-workspaces", "window-rules", "windowrules", "rules", "keybinds", "shortcuts",
             "app-shortcuts", "app-keys", "tray", "default-apps", "defaults", "applications", "session",
             "autostart", "startup", "environment", "privacy", "permissions", "setup", "set-up",
-            "get-started", "advanced", "system",
+            "get-started", "advanced", "system", "updates", "system-updates", "firmware", "firmware-updates",
+            "storage", "date-time", "date-and-time", "about",
         ];
         names.sort_unstable();
         for name in names {
@@ -725,22 +818,18 @@ mod tests {
         assert_eq!(place_from_cli(""), None);
     }
 
-    /// Every name Sharing answered to still opens it; the rest of its
-    /// settings are a page of their own with a name of their own, and a
-    /// title the search finds by what is on it.
+    /// Every name Sharing answered to still opens it — More sharing
+    /// settings' too, since its rows are on Sharing now (the owner's call,
+    /// 2026-12-14) — and the search finds Sharing by any of them.
     #[test]
-    fn every_old_screen_sharing_name_still_opens_sharing_and_more_sharing_settings_has_its_own() {
-        for name in ["screen-sharing", "screensharing", "sharing", "Screen_Sharing"] {
+    fn every_screen_sharing_name_old_and_new_opens_the_one_sharing_page() {
+        for name in ["screen-sharing", "screensharing", "sharing", "Screen_Sharing", "more-sharing-settings"] {
             assert_eq!(place_from_cli(name), Some(Place::Page(Page::Sharing)), "--screen {name}");
         }
-        assert_eq!(place_from_cli("more-sharing-settings"), Some(Place::Page(Page::MoreSharingSettings)));
-        assert_eq!(Page::MoreSharingSettings.parent(), Parent::Page(Page::Sharing));
-        assert_eq!(Place::Page(Page::MoreSharingSettings).up(), Some(Place::Page(Page::Sharing)));
-        assert_eq!(Page::Sharing.children(), vec![Page::MoreSharingSettings]);
+        assert!(Page::Sharing.children().is_empty(), "nothing is under it");
         for word in ["frame rate", "picker", "screen share black"] {
-            assert_eq!(find(word, Page::ALL).first(), Some(&Page::MoreSharingSettings), "{word}");
+            assert_eq!(find(word, Page::ALL).first(), Some(&Page::Sharing), "{word}");
         }
-        assert!(!Page::MoreSharingSettings.has_subject(), "it is an ordinary sub-page");
     }
 
     /// A page about one network is reached from that network's row. It has

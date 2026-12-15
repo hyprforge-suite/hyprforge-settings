@@ -523,6 +523,21 @@ pub fn home_rows(facts: &Facts) -> Vec<Row> {
     rows
 }
 
+/// General's second list, under the first after a gap: the computer
+/// itself. Updates first, because they are what someone comes here to act
+/// on; About last, where every system keeps it. Always all five — none
+/// depends on hardware — but held back with the first list until the
+/// services have answered, so neither arrives under the pointer.
+pub fn general_system_rows(facts: &Facts) -> Vec<Row> {
+    if !facts.settled {
+        return Vec::new();
+    }
+    [Page::SystemUpdates, Page::FirmwareUpdates, Page::Storage, Page::DateAndTime, Page::About]
+        .into_iter()
+        .map(|page| row(facts, page.title(), page.sign(), page, true))
+        .collect()
+}
+
 /// A group's page: one row per page the group lists, each with what it
 /// says about itself. "Battery and power" is "Power mode" on a machine
 /// with no battery.
@@ -850,6 +865,19 @@ mod tests {
         let mut all = laptop();
         all.battery = Reading::NotRunning;
         assert!(home_rows(&all).len() <= 10);
+    }
+
+    #[test]
+    fn general_lists_the_computer_itself_under_the_everyday_rows_updates_first_and_about_last() {
+        let rows = general_system_rows(&laptop());
+        let order: Vec<Page> = rows.iter().map(|r| r.opens).collect();
+        assert_eq!(order, [Page::SystemUpdates, Page::FirmwareUpdates, Page::Storage, Page::DateAndTime, Page::About]);
+        // Each opens its own page, and none is also in the first list.
+        let first: Vec<Page> = home_rows(&laptop()).iter().map(|r| r.opens).collect();
+        assert!(order.iter().all(|p| !first.contains(p)));
+        let mut unsettled = laptop();
+        unsettled.settled = false;
+        assert!(general_system_rows(&unsettled).is_empty(), "held back with the first list");
     }
 
     #[test]

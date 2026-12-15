@@ -29,9 +29,11 @@ use crate::module::{SearchEntry, SettingsModule};
 use crate::modules::lists::{dim_row, shown_of};
 use crate::modules::reveal;
 use crate::places::Page;
+use std::collections::HashMap;
+
 use hyprforge_network::backend::{for_display, ConnectionDetails, NetworkBackend, SavedNetwork, ScanStamp, Status};
 use hyprforge_network::{
-    AccessPoint, NetworkError, Psk, RadioState, Security, Ssid, WiredState, WiredStatus,
+    AccessPoint, Connectivity, NetworkError, Psk, RadioState, Security, Ssid, WiredState, WiredStatus,
 };
 use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::glyph::Mark;
@@ -124,6 +126,40 @@ impl From<NetworkError> for LoadError {
     }
 }
 
+/// What Connections' overview shows of the network. See
+/// [`NetworkModule::overview`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NetworkOverview {
+    /// Whether the internet is reachable; `None` when not known.
+    pub internet: Option<Connectivity>,
+    pub wifi: Option<WifiOverview>,
+    /// Each wired port with a connection.
+    pub wired: Vec<WiredOverview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WiredOverview {
+    /// The connection's name, or the port's.
+    pub name: String,
+    /// Negotiated speed, Mb/s.
+    pub mbps: Option<u32>,
+    /// `(down, up)` bytes since the port came up.
+    pub traffic: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WifiOverview {
+    pub name: String,
+    /// Signal quality in percent, from the strongest access point of that name.
+    pub strength: Option<u8>,
+    /// "2.4 GHz", "5 GHz" or "6 GHz".
+    pub band: Option<&'static str>,
+    /// The link's negotiated rate, Mb/s.
+    pub mbps: Option<u32>,
+    /// `(down, up)` bytes since the adapter came up.
+    pub traffic: Option<(u64, u64)>,
+}
+
 /// The result of one refresh: independent calls, independent outcomes.
 /// A failure in `access_points` must not discard a successful `status`,
 /// and vice versa — the pages show as much true information as they have,
@@ -135,6 +171,49 @@ pub struct Loaded {
     saved: Result<Vec<SavedNetwork>, LoadError>,
     wired: Result<Vec<WiredStatus>, LoadError>,
     details: Result<Option<ConnectionDetails>, LoadError>,
+    /// The Wi-Fi link's rate, Kb/s; `None` while not associated.
+    bitrate: Result<Option<u32>, LoadError>,
+    /// Whether the internet is reachable, by NetworkManager's last check.
+    connectivity: Result<Connectivity, LoadError>,
+    /// Bytes each interface has moved since it came up, from the kernel.
+    traffic: Traffic,
+}
+
+/// The kernel's byte counters for each network interface, and which one is
+/// the Wi-Fi: `/sys/class/net/<name>/statistics/{rx,tx}_bytes`. Read from
+/// files, not a service, so there is nothing to not answer; an interface
+/// whose counters will not read is left out rather than shown as zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Traffic {
+    /// `(down, up)` in bytes, by interface name. Never `lo`.
+    pub by_interface: HashMap<String, (u64, u64)>,
+    /// The interface with a `wireless` directory: the Wi-Fi adapter.
+    pub wifi: Option<String>,
+}
+
+impl Traffic {
+    /// Read under `root` (`/sys/class/net` outside tests).
+    pub(crate) fn read(root: &std::path::Path) -> Self {
+        let mut traffic = Traffic::default();
+        let Ok(entries) = std::fs::read_dir(root) else { return traffic };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "lo" {
+                continue;
+            }
+            let dir = entry.path();
+            let count = |file: &str| {
+                std::fs::read_to_string(dir.join("statistics").join(file)).ok()?.trim().parse::<u64>().ok()
+            };
+            if let (Some(down), Some(up)) = (count("rx_bytes"), count("tx_bytes")) {
+                traffic.by_interface.insert(name.clone(), (down, up));
+            }
+            if dir.join("wireless").is_dir() {
+                traffic.wifi = Some(name);
+            }
+        }
+        traffic
+    }
 }
 
 async fn load<B: NetworkBackend + ?Sized>(backend: Arc<B>) -> Loaded {
@@ -144,6 +223,9 @@ async fn load<B: NetworkBackend + ?Sized>(backend: Arc<B>) -> Loaded {
         saved: backend.saved_networks().await.map_err(LoadError::from),
         wired: backend.wired().await.map_err(LoadError::from),
         details: backend.wifi_details().await.map_err(LoadError::from),
+        bitrate: backend.wifi_bitrate_kbps().await.map_err(LoadError::from),
+        connectivity: backend.connectivity().await.map_err(LoadError::from),
+        traffic: Traffic::read(std::path::Path::new("/sys/class/net")),
     }
 }
 
@@ -438,6 +520,13 @@ pub struct NetworkModule<B: NetworkBackend + 'static> {
     /// The connected network's addresses, router and DNS. `None` while
     /// not connected *and* when the last read failed.
     details: Option<ConnectionDetails>,
+    /// The Wi-Fi link's rate in Kb/s. `None` while not associated and when
+    /// the last read failed: a speed is never kept from an earlier read.
+    bitrate_kbps: Option<u32>,
+    /// Whether the internet is reachable. `None` while not known, and when
+    /// the last read failed.
+    connectivity: Option<Connectivity>,
+    traffic: Traffic,
     /// The last read of the addresses failed: the network's page says so
     /// in place of its facts.
     details_failed: bool,
@@ -521,6 +610,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             radio_asked: None,
             radio_refused: None,
             details: None,
+            bitrate_kbps: None,
+            connectivity: None,
+            traffic: Traffic::default(),
             details_failed: false,
             wifi_present: true,
             joining: None,
@@ -584,6 +676,38 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 wired,
             }),
         }
+    }
+
+    /// What Connections' overview says about the network: the Wi-Fi
+    /// network in use (its name, signal, band and link speed, each only when
+    /// known) and every wired port with a connection (and its speed). Empty
+    /// while NetworkManager is not running or did not answer: the overview
+    /// says nothing rather than something stale.
+    pub(crate) fn overview(&self) -> NetworkOverview {
+        if self.unavailable || self.status_silent {
+            return NetworkOverview::default();
+        }
+        let wifi = self.status.as_ref().and_then(|status| status.connected_to.as_ref()).map(|ssid| {
+            let point = self.access_points.iter().filter(|p| &p.ssid == ssid).max_by_key(|p| p.strength);
+            WifiOverview {
+                name: ssid.to_display_string(),
+                strength: point.map(|p| p.strength),
+                band: point.map(|p| p.band()),
+                mbps: self.bitrate_kbps.map(|kbps| kbps / 1000),
+                traffic: self.traffic.wifi.as_ref().and_then(|i| self.traffic.by_interface.get(i)).copied(),
+            }
+        });
+        let wired = self
+            .wired
+            .iter()
+            .filter(|w| w.state == WiredState::Connected)
+            .map(|w| WiredOverview {
+                name: w.connection.clone().unwrap_or_else(|| w.interface.clone()),
+                mbps: w.speed_mbps,
+                traffic: self.traffic.by_interface.get(&w.interface).copied(),
+            })
+            .collect();
+        NetworkOverview { internet: self.connectivity, wifi, wired }
     }
 
     /// The name of the network in use, for the title of its page. `None`
@@ -730,6 +854,15 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 tracing::debug!(kind = ?e.kind, "the connection's addresses could not be read");
                 self.details_failed = true;
                 self.details = None;
+            }
+        }
+        self.connectivity = result.connectivity.ok().filter(|c| *c != Connectivity::Unknown);
+        self.traffic = result.traffic;
+        match result.bitrate {
+            Ok(rate) => self.bitrate_kbps = rate,
+            Err(e) => {
+                tracing::debug!(kind = ?e.kind, "the Wi-Fi link speed could not be read");
+                self.bitrate_kbps = None;
             }
         }
         // The radio came on behind this page's back (a key, the tray): the
@@ -1866,6 +1999,14 @@ impl NetworkBackend for LazyNetworkManagerBackend {
     async fn last_scan(&self) -> Result<Option<ScanStamp>, NetworkError> {
         self.get().await?.last_scan().await
     }
+
+    async fn wifi_bitrate_kbps(&self) -> Result<Option<u32>, NetworkError> {
+        self.get().await?.wifi_bitrate_kbps().await
+    }
+
+    async fn connectivity(&self) -> Result<Connectivity, NetworkError> {
+        self.get().await?.connectivity().await
+    }
 }
 
 /// The states the render draws the pages in.
@@ -1952,6 +2093,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 saved: Ok(vec![saved("Home-5G", 1, true)]),
                 wired: Ok(vec![]),
                 details: Ok(None),
+                bitrate: Ok(Some(573_500)),
+                connectivity: Ok(Connectivity::Full),
+                traffic: Traffic::default(),
             },
             NetworkFixture::StatusFailed => Loaded {
                 status: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
@@ -1959,6 +2103,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 saved: Ok(vec![saved("Home-5G", 1, true), saved("Cafe Slytherin", 2, false)]),
                 wired: Ok(vec![]),
                 details: Ok(Some(facts)),
+                bitrate: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                connectivity: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                traffic: Traffic::default(),
             },
             NetworkFixture::TwoProfiles => Loaded {
                 status: Ok(on(Some("Home-5G"))),
@@ -1966,6 +2113,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 saved: Ok(vec![saved("Home-5G", 1, true), saved("Home-5G", 4, false), saved("Cafe Slytherin", 2, false)]),
                 wired: Ok(vec![]),
                 details: Ok(Some(facts)),
+                bitrate: Ok(Some(573_500)),
+                connectivity: Ok(Connectivity::Full),
+                traffic: Traffic::default(),
             },
             NetworkFixture::Connected | NetworkFixture::Details | NetworkFixture::Saved => Loaded {
                 status: Ok(on(Some("Home-5G"))),
@@ -1977,6 +2127,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 }),
                 wired: Ok(vec![]),
                 details: Ok((fixture == NetworkFixture::Details).then_some(facts)),
+                bitrate: Ok(Some(573_500)),
+                connectivity: Ok(Connectivity::Full),
+                traffic: Traffic::default(),
             },
             NetworkFixture::Disconnected => Loaded {
                 status: Ok(on(None)),
@@ -1984,6 +2137,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 saved: Ok(vec![saved("Home-5G", 1, true)]),
                 wired: Ok(vec![]),
                 details: Ok(None),
+                bitrate: Ok(None),
+                connectivity: Ok(Connectivity::None),
+                traffic: Traffic::default(),
             },
             NetworkFixture::NotAnswering => Loaded {
                 status: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
@@ -1991,6 +2147,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 saved: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
                 wired: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
                 details: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                bitrate: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                connectivity: Err(LoadError::from(NetworkError::TimedOut(Duration::from_secs(5)))),
+                traffic: Traffic::default(),
             },
             NetworkFixture::Off => Loaded {
                 status: Ok(Status { radio: RadioState::Off, connected_to: None }),
@@ -1998,6 +2157,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 saved: Ok(vec![saved("Home-5G", 1, true), saved("Cafe Slytherin", 2, false)]),
                 wired: Ok(vec![]),
                 details: Ok(None),
+                bitrate: Ok(None),
+                connectivity: Ok(Connectivity::None),
+                traffic: Traffic::default(),
             },
             NetworkFixture::HardOff => Loaded {
                 status: Ok(Status { radio: RadioState::HardwareOff, connected_to: None }),
@@ -2005,6 +2167,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 saved: Ok(vec![saved("Home-5G", 1, true), saved("Cafe Slytherin", 2, false)]),
                 wired: Ok(vec![]),
                 details: Ok(None),
+                bitrate: Ok(None),
+                connectivity: Ok(Connectivity::None),
+                traffic: Traffic::default(),
             },
             NetworkFixture::NotRunning => Loaded {
                 status: Err(unavailable()),
@@ -2012,6 +2177,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                 saved: Err(unavailable()),
                 wired: Err(unavailable()),
                 details: Err(unavailable()),
+                bitrate: Err(unavailable()),
+                connectivity: Err(unavailable()),
+                traffic: Traffic::default(),
             },
             NetworkFixture::WiredOnly => Loaded {
                 status: Err(LoadError::from(NetworkError::NoWifiDevice)),
@@ -2024,6 +2192,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
                     speed_mbps: Some(1000),
                 }]),
                 details: Ok(None),
+                bitrate: Err(LoadError::from(NetworkError::NoWifiDevice)),
+                connectivity: Ok(Connectivity::Full),
+                traffic: Traffic::default(),
             },
         };
         let _ = self.update(Message::Polled(self.generation, Box::new(loaded)));
@@ -2115,6 +2286,9 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
             }]),
             wired: Ok(vec![]),
             details: Ok(None),
+            bitrate: Ok(None),
+            connectivity: Ok(Connectivity::None),
+            traffic: Traffic::default(),
         };
         let _ = self.update(Message::Polled(self.generation, Box::new(loaded.clone())));
         let _ = self.update(Message::Viewing(true));
@@ -2135,11 +2309,61 @@ impl<B: NetworkBackend + 'static> NetworkModule<B> {
     /// The Network page as the render draws it by default.
     pub(crate) fn render_fixture(&mut self) {
         self.render_fixture_state(NetworkFixture::Connected);
+        // Invented counters, never this machine's: 1.2 GB down, 140 MB up.
+        self.traffic = Traffic {
+            by_interface: HashMap::from([("wlan0".to_string(), (1_288_490_189, 146_800_640))]),
+            wifi: Some("wlan0".to_string()),
+        };
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// The counters come from `/sys/class/net`: loopback is never counted,
+    /// an interface whose counters will not read is left out rather than
+    /// shown as zero, and the Wi-Fi is the one with a `wireless` directory.
+    #[test]
+    fn the_counters_skip_loopback_and_unreadable_interfaces_and_find_the_wifi() {
+        let root = std::env::temp_dir().join(format!("hyprforge-traffic-test-{}", std::process::id()));
+        let port = |name: &str, counts: Option<(&str, &str)>, wireless: bool| {
+            let dir = root.join(name).join("statistics");
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some((down, up)) = counts {
+                std::fs::write(dir.join("rx_bytes"), format!("{down}\n")).unwrap();
+                std::fs::write(dir.join("tx_bytes"), format!("{up}\n")).unwrap();
+            }
+            if wireless {
+                std::fs::create_dir_all(root.join(name).join("wireless")).unwrap();
+            }
+        };
+        port("lo", Some(("5", "5")), false);
+        port("wlan0", Some(("1000", "20")), true);
+        port("enp3s0", Some(("not a number", "7")), false);
+        port("eth9", None, false);
+        let traffic = Traffic::read(&root);
+        assert_eq!(traffic.by_interface, HashMap::from([("wlan0".to_string(), (1000, 20))]));
+        assert_eq!(traffic.wifi.as_deref(), Some("wlan0"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(Traffic::read(&root), Traffic::default(), "no directory is no counters, not a failure");
+    }
+
+    /// Internet reachability that NetworkManager could not decide is not
+    /// shown, and a failed read is not kept from an earlier one.
+    #[test]
+    fn an_unknown_or_unreadable_internet_state_is_not_shown() {
+        let (mut m, backend) = module();
+        *backend.connectivity.lock().unwrap() = Some(Connectivity::Full);
+        for message in outputs(m.update(Message::Refresh)) {
+            let _ = m.update(message);
+        }
+        assert_eq!(m.overview().internet, Some(Connectivity::Full));
+        *backend.connectivity.lock().unwrap() = Some(Connectivity::Unknown);
+        for message in outputs(m.update(Message::Refresh)) {
+            let _ = m.update(message);
+        }
+        assert_eq!(m.overview().internet, None);
+    }
     use super::*;
     use crate::modules::testing::outputs;
     use hyprforge_network::backend::mock::MockBackend;
@@ -2155,7 +2379,7 @@ mod tests {
     }
 
     fn loaded(status: Status, points: Vec<AccessPoint>, saved: Vec<SavedNetwork>) -> Loaded {
-        Loaded { status: Ok(status), access_points: Ok(points), saved: Ok(saved), wired: Ok(vec![]), details: Ok(None) }
+        Loaded { status: Ok(status), access_points: Ok(points), saved: Ok(saved), wired: Ok(vec![]), details: Ok(None), bitrate: Ok(None), connectivity: Ok(Connectivity::None), traffic: Traffic::default() }
     }
 
     /// An answer asked under the first generation: the module has not

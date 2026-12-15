@@ -1,3 +1,4 @@
+mod account;
 mod dialog;
 mod ipc;
 mod look;
@@ -69,7 +70,7 @@ pub(crate) fn screen_name_is_known(name: &str) -> bool {
 /// aliases are deliberately left out: one canonical name per page is what
 /// a help text is for.
 const SCREEN_NAMES: &[&str] = &[
-    "home",
+    "general",
     "group:connections",
     "group:devices",
     "group:power",
@@ -79,6 +80,7 @@ const SCREEN_NAMES: &[&str] = &[
     "group:system",
     "setup",
     "displays",
+    "saved-layouts",
     "power",
     "keyboard-mouse",
     "more-keyboard-and-mouse",
@@ -86,7 +88,6 @@ const SCREEN_NAMES: &[&str] = &[
     "network",
     "saved-networks",
     "bluetooth",
-    "more-sharing-settings",
     "windows",
     "keybinds",
     "animations",
@@ -100,6 +101,11 @@ const SCREEN_NAMES: &[&str] = &[
     "gestures",
     "privacy",
     "advanced",
+    "updates",
+    "firmware",
+    "storage",
+    "date-time",
+    "about",
     "appearance",
     "wallpaper",
     "night-light",
@@ -720,7 +726,6 @@ async fn focus_self() {
 /// their state — see [`Screen::host`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
-    Monitors,
     DefaultApps,
     WindowsWorkspaces,
     Shortcuts,
@@ -743,8 +748,7 @@ impl Screen {
     /// Every screen, for tests that walk them. Kept honest by an
     /// exhaustive `match` in `every_old_screen_is_drawn_by_exactly_one_page`.
     #[cfg(test)]
-    const ALL: [Screen; 17] = [
-        Screen::Monitors,
+    const ALL: [Screen; 16] = [
         Screen::DefaultApps,
         Screen::WindowsWorkspaces,
         Screen::Shortcuts,
@@ -766,7 +770,6 @@ impl Screen {
     /// The module that holds this page's state and draws its body.
     fn host(self) -> Host {
         match self {
-            Screen::Monitors => Host::Displays,
             Screen::DefaultApps => Host::DefaultApps,
             Screen::Shortcuts => Host::Shortcuts,
             Screen::WindowRules => Host::WindowRules,
@@ -847,6 +850,9 @@ enum Body {
     /// Drawn by the shell from a module's own rows, in one list with the
     /// links under them, instead of the module's whole view.
     Composed(Composed),
+    /// A page General links to that is not built yet: one line saying so,
+    /// and nothing that could be mistaken for a setting.
+    NotBuilt,
 }
 
 /// A page the shell assembles. Each says which module its rows come from.
@@ -863,11 +869,9 @@ enum Composed {
     Bluetooth,
     /// A paired device: Disconnect or Connect, trust, Forget.
     BluetoothDevice,
-    /// The two everyday screen-sharing choices, and what restarting it costs.
+    /// Screen sharing: the two everyday choices, then the frame rate, the
+    /// picker and the slower capture path, and what restarting it costs.
     Sharing,
-    /// The rest of screen sharing's settings: frame rate, the picker, the
-    /// slower capture path.
-    MoreSharingSettings,
     /// The layout, the pointer's speed and the touchpad's few switches, and
     /// the way to the rest.
     KeyboardAndMouse,
@@ -877,6 +881,12 @@ enum Composed {
     /// The three-finger switch, the other gestures, and Add a gesture: drawn
     /// from Session's own rows, with its dialog.
     TouchpadGestures,
+    /// The links to Saved layouts and Night light, the arrangement and a
+    /// screen's rows: drawn from the Displays module's own pieces.
+    Displays,
+    /// The layouts this computer remembers, and what to do with another
+    /// screen that is plugged in.
+    SavedLayouts,
 }
 
 impl Body {
@@ -884,21 +894,24 @@ impl Body {
     fn screen(self) -> Option<Screen> {
         match self {
             Body::Old(screen) => Some(screen),
-            Body::Composed(_) => None,
+            Body::Composed(_) | Body::NotBuilt => None,
         }
     }
 
-    /// The module whose state this body draws and refreshes.
-    fn host(self) -> Host {
-        match self {
+    /// The module whose state this body draws and refreshes: none for a
+    /// page not built yet, so it borrows no module's buttons, bar or title.
+    fn host(self) -> Option<Host> {
+        Some(match self {
             Body::Old(screen) => screen.host(),
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => Host::Power,
             Body::Composed(Composed::Network | Composed::NetworkDetails | Composed::SavedNetworks) => Host::Network,
             Body::Composed(Composed::Bluetooth | Composed::BluetoothDevice) => Host::Bluetooth,
-            Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => Host::Desktop,
+            Body::Composed(Composed::Sharing) => Host::Desktop,
             Body::Composed(Composed::KeyboardAndMouse | Composed::MoreKeyboardAndMouse) => Host::Input,
             Body::Composed(Composed::TouchpadGestures) => Host::Session,
-        }
+            Body::Composed(Composed::Displays | Composed::SavedLayouts) => Host::Displays,
+            Body::NotBuilt => return None,
+        })
     }
 }
 
@@ -912,8 +925,8 @@ fn body(page: Page) -> Body {
         Page::Bluetooth => Body::Composed(Composed::Bluetooth),
         Page::BluetoothDevice => Body::Composed(Composed::BluetoothDevice),
         Page::Sharing => Body::Composed(Composed::Sharing),
-        Page::MoreSharingSettings => Body::Composed(Composed::MoreSharingSettings),
-        Page::Displays => Body::Old(Screen::Monitors),
+        Page::Displays => Body::Composed(Composed::Displays),
+        Page::SavedLayouts => Body::Composed(Composed::SavedLayouts),
         Page::NightLight => Body::Old(Screen::NightLight),
         Page::KeyboardAndMouse => Body::Composed(Composed::KeyboardAndMouse),
         Page::MoreKeyboardAndMouse => Body::Composed(Composed::MoreKeyboardAndMouse),
@@ -935,6 +948,7 @@ fn body(page: Page) -> Body {
         Page::Privacy => Body::Old(Screen::Permissions),
         Page::SetUp => Body::Old(Screen::Setup),
         Page::Advanced => Body::Old(Screen::System),
+        Page::SystemUpdates | Page::FirmwareUpdates | Page::Storage | Page::DateAndTime | Page::About => Body::NotBuilt,
     }
 }
 
@@ -1012,10 +1026,20 @@ enum Message {
     /// The main window changed size.
     WindowResized(window::Id, Size),
     Noop,
+    /// Who is signed in, asked once at start (`account::read`).
+    AccountRead(account::Account),
+    /// Sharing's Apply: its rows belong to more than one module, and each
+    /// writes only its own rows on the page.
+    ApplySharing,
+    /// Sharing's Discard, the same way.
+    DiscardSharing,
 }
 
 struct App {
     place: Place,
+    /// Who is signed in, for the top of the sidebar. `None` until asked:
+    /// the sidebar draws nothing there rather than a placeholder name.
+    account: Option<account::Account>,
     displays: DisplaysModule,
     window_rules: WindowRulesModule,
     shortcuts: ShortcutsModule,
@@ -1085,6 +1109,9 @@ struct ViewingMessages {
     input: modules::input::Message,
     /// Touchpad gestures: its dialog belongs to the page it opened on.
     session: modules::session::Message,
+    /// Displays and Saved layouts: the layouts are read each time one opens,
+    /// and a layout's dialog belongs to Saved layouts alone.
+    displays: modules::displays::Message,
 }
 
 fn viewing_messages(place: Place) -> ViewingMessages {
@@ -1104,6 +1131,10 @@ fn viewing_messages(place: Place) -> ViewingMessages {
             Place::Page(Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse)
         )),
         session: modules::session::Message::Viewing(place == Place::Page(Page::TouchpadGestures)),
+        displays: modules::displays::Message::Viewing(match place {
+            Place::Page(page @ (Page::Displays | Page::SavedLayouts)) => Some(page),
+            _ => None,
+        }),
     }
 }
 
@@ -1121,7 +1152,7 @@ impl App {
         // `init` keeps the first choice, so a second `App::new` is
         // harmless.
         density::init(density::Density::Comfortable);
-        let (displays, displays_task) = DisplaysModule::new();
+        let (mut displays, displays_task) = DisplaysModule::new();
         let (window_rules, window_rules_task) = WindowRulesModule::new();
         let (shortcuts, shortcuts_task) = ShortcutsModule::new();
         let (mut input, input_task) = InputModule::new();
@@ -1154,6 +1185,7 @@ impl App {
             bluetooth.update(viewing.bluetooth).map(Message::Bluetooth),
             bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
             input.update(viewing.input).map(Message::Input),
+            displays.update(viewing.displays).map(Message::Displays),
         ]);
         let (mut appearance, appearance_task) = AppearanceModule::new();
         let (mut desktop, desktop_task) = DesktopModule::new();
@@ -1208,6 +1240,7 @@ impl App {
                 sidebar_overlay: false,
                 revert_popup: None,
                 close_asked: false,
+                account: None,
                 #[cfg(test)]
                 stub_dialog: dialog::stub::StubDialog::default(),
             },
@@ -1229,6 +1262,10 @@ impl App {
                 session_task.map(Message::Session),
                 system_task.map(Message::System),
                 setup_task.map(Message::Setup),
+                Task::perform(
+                    async { tokio::task::spawn_blocking(account::read).await.unwrap_or_default() },
+                    Message::AccountRead,
+                ),
             ]),
         )
     }
@@ -1433,12 +1470,6 @@ impl App {
                     // tracking "is anything open" at the App level.
                     Task::batch([
                         self.displays
-                            .update(modules::displays::Message::RenameCancelled)
-                            .map(Message::Displays),
-                        self.displays
-                            .update(modules::displays::Message::DeleteCancel)
-                            .map(Message::Displays),
-                        self.displays
                             .update(modules::displays::Message::ImportClose)
                             .map(Message::Displays),
                         self.window_rules
@@ -1504,8 +1535,13 @@ impl App {
                 },
             },
             Message::Displays(msg) => {
+                let opens = modules::displays::opens(&msg);
                 let task = self.displays.update(msg).map(Message::Displays);
-                Task::batch([task, self.sync_revert_popup()])
+                let opened = match opens {
+                    Some(page) => self.update(Message::Go(Place::Page(page))),
+                    None => Task::none(),
+                };
+                Task::batch([task, opened, self.sync_revert_popup()])
             }
             Message::Input(msg) => {
                 let opens = modules::catalog_screen::opens(&msg);
@@ -1542,14 +1578,7 @@ impl App {
                 self.default_apps.update(msg).map(Message::DefaultApps)
             }
             Message::Appearance(msg) => self.appearance.update(msg).map(Message::Appearance),
-            Message::Desktop(msg) => {
-                let opens = modules::desktop::opens(&msg);
-                let task = self.desktop.update(msg).map(Message::Desktop);
-                match opens {
-                    Some(page) => Task::batch([task, self.update(Message::Go(Place::Page(page)))]),
-                    None => task,
-                }
-            }
+            Message::Desktop(msg) => self.desktop.update(msg).map(Message::Desktop),
             Message::Session(msg) => self.session.update(msg).map(Message::Session),
             Message::System(msg) => self.system.update(msg).map(Message::System),
             Message::Setup(msg) => self.setup_message(msg),
@@ -1655,6 +1684,30 @@ impl App {
                 Task::none()
             }
             Message::Noop => Task::none(),
+            Message::AccountRead(account) => {
+                self.account = Some(account);
+                Task::none()
+            }
+            Message::ApplySharing => {
+                let mut tasks = Vec::new();
+                if self.window_rules.hidden_change_count() > 0 {
+                    tasks.push(self.window_rules.update(modules::window_rules::Message::ApplyHidden).map(Message::WindowRules));
+                }
+                if self.desktop.sharing_change_count() > 0 {
+                    tasks.push(self.desktop.update(modules::desktop::Message::Commit).map(Message::Desktop));
+                }
+                if self.system.changes_in(modules::system::ON_SHARING) > 0 {
+                    let keys = modules::catalog_screen::Message::ApplyKeys(modules::system::ON_SHARING);
+                    tasks.push(self.system.update(keys).map(Message::System));
+                }
+                Task::batch(tasks)
+            }
+            Message::DiscardSharing => {
+                let _ = self.desktop.update(modules::desktop::Message::DiscardSharing);
+                let _ = self.window_rules.update(modules::window_rules::Message::DiscardHidden);
+                let keys = modules::catalog_screen::Message::DiscardKeys(modules::system::ON_SHARING);
+                self.system.update(keys).map(Message::System)
+            }
             Message::WindowRules(msg) => self.window_rules.update(msg).map(Message::WindowRules),
             Message::Shortcuts(msg) => self.shortcuts.update(msg).map(Message::Shortcuts),
         }
@@ -1747,7 +1800,7 @@ impl App {
     }
 
     fn host(&self) -> Option<Host> {
-        App::body_of(self.place).map(Body::host)
+        App::body_of(self.place).and_then(Body::host)
     }
 
     /// This page's mono subtitle, from its module.
@@ -1803,7 +1856,30 @@ impl App {
 
     /// The active page's unapplied changes, mapped into the app's messages.
     fn pending(&self) -> Option<Pending<Message>> {
+        if self.place == Place::Page(Page::Sharing) {
+            return self.sharing_bar();
+        }
         self.pending_of(self.host()?)
+    }
+
+    /// Sharing's one bar over rows from three modules: Desktop's screen
+    /// sharing settings, Window rules' apps hidden when sharing and
+    /// Advanced's 8-bit capture. Counted together, applied and discarded
+    /// together — each module writing only its own rows on this page, so a
+    /// change waiting on Advanced is not applied from here. Desktop's own
+    /// bar, preview and all, when it is alone.
+    fn sharing_bar(&self) -> Option<Pending<Message>> {
+        let own = self.desktop.sharing_change_count();
+        let others = self.system.changes_in(modules::system::ON_SHARING) + self.window_rules.hidden_change_count();
+        if others == 0 {
+            return self.pending_of(Host::Desktop);
+        }
+        Some(Pending {
+            summary: hyprforge_ui::widgets::pending_label(own + others),
+            preview: None,
+            apply: Message::ApplySharing,
+            discard: Some(Message::DiscardSharing),
+        })
     }
 
     /// What the active page has just saved, mapped into the app's messages.
@@ -1920,6 +1996,7 @@ impl App {
             self.bluetooth.update(viewing.bluetooth_pages).map(Message::Bluetooth),
             self.input.update(viewing.input).map(Message::Input),
             self.session.update(viewing.session).map(Message::Session),
+            self.displays.update(viewing.displays).map(Message::Displays),
         ])
     }
 
@@ -1932,9 +2009,14 @@ impl App {
         // Through the modules' own `TabSelected`, which only sets the tab
         // and returns no task — the same message their tab rows sent
         // before the tabs became pages.
-        // Sharing's two pages are the shell's own, not an old screen's, but
-        // Import (which reads the tab it was told) is still Desktop's.
-        if matches!(self.place, Place::Page(Page::Sharing | Page::MoreSharingSettings)) {
+        // Sharing is the shell's own page, not an old screen's, but Import
+        // (which reads the tab it was told) is still Desktop's.
+        // Sharing's "Apps hidden when sharing" dialog belongs to Sharing: anywhere else, it is
+        // closed, so it never comes back over a later visit.
+        if self.place != Place::Page(Page::Sharing) {
+            let _ = self.window_rules.update(modules::window_rules::Message::HideCancel);
+        }
+        if self.place == Place::Page(Page::Sharing) {
             let _ = self.desktop.update(modules::desktop::Message::TabSelected(modules::desktop::Tab::ScreenSharing));
         }
         // Touchpad gestures is composed, but the bar and the dialog are the Session
@@ -1961,6 +2043,8 @@ impl App {
         // Each input setting is found on the page that draws it: the first
         // view's few and the More page's rest are told apart by the tables.
         all.extend(self.input.placed_search_entries().into_iter().map(|(page, e)| (page, e.map(Message::Input))));
+        // Displays' four rows and the policy, each on the page that draws it.
+        all.extend(self.displays.placed_search_entries().into_iter().map(|(page, e)| (page, e.map(Message::Displays))));
         all.extend(
             self.appearance
                 .search_entries()
@@ -2004,13 +2088,6 @@ impl App {
                 .map(tag(Page::Sharing)),
         );
         all.extend(
-            self.desktop
-                .more_sharing_search_entries()
-                .into_iter()
-                .map(|e| e.map(Message::Desktop))
-                .map(tag(Page::MoreSharingSettings)),
-        );
-        all.extend(
             self.session
                 .gesture_search_entries(&self.input.plugged)
                 .into_iter()
@@ -2019,6 +2096,17 @@ impl App {
         );
         all.extend(
             self.system.search_entries().into_iter().map(|e| e.map(Message::System)).map(tag(Page::Advanced)),
+        );
+        // Advanced's keys drawn on Sharing are found there.
+        all.extend(
+            self.system
+                .entries_for(
+                    hyprforge_system::catalog::CATALOG.settings.iter().filter(|s| modules::system::ON_SHARING.contains(&s.key)),
+                    |_| Vec::new(),
+                )
+                .into_iter()
+                .map(|e| e.map(Message::System))
+                .map(tag(Page::Sharing)),
         );
         all.extend(
             self.setup.search_entries().into_iter().map(|e| e.map(Message::Setup)).map(tag(Page::SetUp)),
@@ -2151,6 +2239,10 @@ impl App {
             Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse => self.input.dialog_open(),
             // A gesture's dialog: Add a gesture, or a gesture's own.
             Page::TouchpadGestures => self.session.dialog_open(),
+            // A saved layout's dialog: Rename, and Forget at its foot.
+            Page::SavedLayouts => self.displays.dialog_open(),
+            // The apps hidden when sharing.
+            Page::Sharing => self.window_rules.hide_dialog_open(),
             _ => false,
         }
     }
@@ -2168,11 +2260,13 @@ impl App {
         }
         let Place::Page(page) = self.place else { return None };
         let from_module: Option<dialog::Opened<'_>> = match body(page) {
+            Body::NotBuilt => None,
             Body::Composed(Composed::SleepAndHibernate | Composed::BatteryAndPower) => None,
             Body::Composed(Composed::NetworkDetails | Composed::SavedNetworks) => None,
-            // Sharing has nothing typed into a dialog: the picker's name is
-            // one short value that is the row's whole setting, typed in the row.
-            Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => None,
+            // The apps hidden when sharing: a list and a picker, so a card.
+            Body::Composed(Composed::Sharing) => {
+                self.window_rules.hide_dialog(scale).map(|open| open.into_shell(pane, scale, Message::WindowRules))
+            }
             // Add a layout is a picker: more than a switch or a dropdown, so a card
             // over the page. Only More keyboard and mouse settings opens it, and
             // leaving the pages drops it.
@@ -2186,6 +2280,12 @@ impl App {
                 .session
                 .dialog(scale, self.prefs.show_config_names)
                 .map(|open| open.into_shell(pane, scale, Message::Session)),
+            // A saved layout's own card: Name, and Forget at the foot's left.
+            Body::Composed(Composed::SavedLayouts) => self
+                .displays
+                .dialog(scale, self.prefs.show_config_names)
+                .map(|open| open.into_shell(pane, scale, Message::Displays)),
+            Body::Composed(Composed::Displays) => None,
             Body::Composed(Composed::Network) => self
                 .network
                 .dialog(scale, self.prefs.show_config_names)
@@ -2510,6 +2610,8 @@ impl App {
     fn has_pending(&self, page: Page) -> bool {
         let screen = match body(page) {
             Body::Old(screen) => screen,
+            // Nothing on it to change.
+            Body::NotBuilt => return false,
             // Each composed page says which module's drafts it shows, by
             // name: asking its host would hand a page the drafts of a
             // sibling that shares the module (a Sharing page would
@@ -2526,8 +2628,11 @@ impl App {
             }
             // Sharing's own drafts, by field: Desktop holds the Wallpaper and
             // Night light drafts in the same map, and they are not these.
-            Body::Composed(Composed::Sharing) => return self.desktop.sharing_pending(false),
-            Body::Composed(Composed::MoreSharingSettings) => return self.desktop.sharing_pending(true),
+            Body::Composed(Composed::Sharing) => {
+                return self.desktop.sharing_pending()
+                    || self.system.changes_in(modules::system::ON_SHARING) > 0
+                    || self.window_rules.hidden_change_count() > 0;
+            }
             // One draft under both pages, one Apply for both: a change on
             // either lights both (the first page's link to the second says
             // so too).
@@ -2538,6 +2643,9 @@ impl App {
             Body::Composed(Composed::TouchpadGestures) => {
                 return self.session.has_pending(modules::session::Tab::Gestures);
             }
+            // One draft of the layout in use under both pages, one Apply: the
+            // policy on Saved layouts is edited with the rest of it.
+            Body::Composed(Composed::Displays | Composed::SavedLayouts) => return self.displays.has_pending(),
         };
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
@@ -2567,6 +2675,8 @@ impl App {
     fn page_unreadable(&self, page: Page) -> bool {
         let screen = match body(page) {
             Body::Old(screen) => screen,
+            // Reads nothing.
+            Body::NotBuilt => return false,
             // The two Power pages read no settings file of their own: the
             // services they ask answering badly is `Silent`, not
             // "unreadable". Each composed page decides for itself, so one
@@ -2580,7 +2690,7 @@ impl App {
             // not parse, the page says so and the group page and Home say so
             // too. Left to the generic arm below this was `false` for every
             // composed page, and Sharing went quiet about it.
-            Body::Composed(Composed::Sharing | Composed::MoreSharingSettings) => {
+            Body::Composed(Composed::Sharing) => {
                 return self.desktop.unreadable_in(modules::desktop::Tab::ScreenSharing);
             }
             // `input.toml`, which both pages read: when it will not parse
@@ -2592,6 +2702,9 @@ impl App {
             Body::Composed(Composed::TouchpadGestures) => {
                 return self.session.unreadable_in(modules::session::Tab::Gestures);
             }
+            // displayd is asked, not read from a file of this app's: a store
+            // that answers badly is `Unreadable` on the page, not a file here.
+            Body::Composed(Composed::Displays | Composed::SavedLayouts) => return false,
         };
         if let Some(tab) = screen.desktop_tab() {
             return self.desktop.unreadable_in(tab);
@@ -2639,7 +2752,7 @@ impl App {
     /// chevron; the dot in the gutter while its page has changes waiting.
     fn state_row(&self, row: Row, scale: FontScale) -> Element<'_, Message> {
         let mut link = LinkRow::new(row.label, Message::Go(Place::Page(row.opens)), scale)
-            .mark(sign_view(row.sign, scale.apply(ROW_MARK_BASE), text()))
+            .mark(places::sign_view(row.sign, scale.apply(ROW_MARK_BASE), text()))
             .waiting(row.waiting);
         if let Some(state) = row.state {
             link = link.value(state.text);
@@ -2659,7 +2772,14 @@ impl App {
     /// would push every row below it down under the pointer.
     fn home_view(&self, scale: FontScale) -> Element<'_, Message> {
         let rows = self.home_rows().into_iter().map(|row| self.state_row(row, scale));
-        setting_list(rows).into()
+        let system: Vec<Element<'_, Message>> =
+            states::general_system_rows(&self.facts()).into_iter().map(|row| self.state_row(row, scale)).collect();
+        if system.is_empty() {
+            return setting_list(rows).into();
+        }
+        // Two lists with the gap between them a page's sections have: the
+        // everyday places, then the computer itself.
+        column![setting_list(rows), setting_list(system)].spacing(scale.apply(24.0)).into()
     }
 
     /// A group's page: its pages as link rows, each saying what it is now.
@@ -2667,7 +2787,169 @@ impl App {
     fn group_view(&self, group: Group, scale: FontScale) -> Element<'_, Message> {
         let facts = self.facts();
         let rows = states::group_rows(&facts, &group.pages()).into_iter().map(|row| self.state_row(row, scale));
-        setting_list(rows).into()
+        let list: Element<'_, Message> = setting_list(rows).into();
+        match group {
+            // The owner's call, 2026-12-14: what is connected now, above the
+            // pages, in one card.
+            Group::Connections => column![self.connections_overview(scale), list].spacing(scale.apply(24.0)).into(),
+            _ => list,
+        }
+    }
+
+    /// Connections' overview: one card. At its top the connection that
+    /// carries this computer to the internet — its name large, whether the
+    /// internet is reachable under it (NetworkManager's own check), its band,
+    /// link speed and signal at the right, and how much it has moved since it
+    /// came up. Under a hairline, everything else connected: other wired
+    /// ports with their speed, and each Bluetooth device as what it is, with
+    /// its battery. Facts only where they are known; nothing is guessed.
+    fn connections_overview(&self, scale: FontScale) -> Element<'_, Message> {
+        use crate::modules::network::NetworkOverview;
+        use hyprforge_network::Connectivity;
+        use hyprforge_ui::glyph::{self, Mark};
+        let network: NetworkOverview = self.network.overview();
+        let dim_line = |words: String, base: f32| scaled_text(words, base, scale).color(text_dim());
+
+        // The headline: Wi-Fi if it is joined, else the first wired port.
+        let wired_first = network.wifi.is_none() && !network.wired.is_empty();
+        let (sign, name, facts, bars, traffic) = match (&network.wifi, network.wired.first()) {
+            (Some(wifi), _) => {
+                let facts = [wifi.band.map(str::to_string), wifi.mbps.map(link_speed)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                (Sign::Mark(Mark::Wifi), wifi.name.clone(), facts, wifi.strength, wifi.traffic)
+            }
+            (None, Some(wired)) => (Page::Network.sign(), wired.name.clone(), wired.mbps.map(link_speed).unwrap_or_default(), None, wired.traffic),
+            (None, None) => (Sign::Mark(Mark::Wifi), "Not connected".to_string(), String::new(), None, None),
+        };
+        let connected = network.wifi.is_some() || !network.wired.is_empty();
+        let (status, warn) = match network.internet {
+            Some(Connectivity::Full) if connected => (Some("Connected to the internet"), false),
+            Some(Connectivity::Limited) if connected => (Some("Connected, no internet"), true),
+            Some(Connectivity::Portal) if connected => (Some("Sign in to this network"), true),
+            Some(Connectivity::None) | Some(Connectivity::Limited) | Some(Connectivity::Portal) => (Some("No internet"), true),
+            _ => (None, false),
+        };
+        let mut words = column![scaled_text(name, 20.0, scale)
+            .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
+            .color(text())]
+        .spacing(scale.apply(2.0));
+        if let Some(status) = status {
+            let color = if warn { hyprforge_ui::theme::warning() } else { text_dim() };
+            words = words.push(scaled_text(status, density::VALUE_TEXT_BASE, scale).color(color));
+        }
+        let mut right = column![].spacing(scale.apply(4.0)).align_x(iced::Alignment::End);
+        let mut top = row![].spacing(scale.apply(12.0)).align_y(iced::Alignment::Center);
+        if !facts.is_empty() {
+            top = top.push(dim_line(facts, density::VALUE_TEXT_BASE));
+        }
+        if let Some(strength) = bars {
+            top = top.push(glyph::signal(strength, scale.apply(16.0), text(), text_dim()));
+        }
+        right = right.push(top);
+        if let Some((down, up)) = traffic {
+            right = right.push(dim_line(format!("{} down · {} up since startup", byte_size(down), byte_size(up)), density::META_TEXT_BASE));
+        }
+        let headline = row![
+            container(places::sign_view(sign, scale.apply(28.0), text())).center(Length::Fixed(scale.apply(40.0))),
+            words.width(Length::Fill),
+            right,
+        ]
+        .spacing(scale.apply(16.0))
+        .align_y(iced::Alignment::Center);
+
+        // Everything else connected, a line each.
+        let line = |sign: Sign, name: String, value: Option<String>, trailing: Option<Element<'static, Message>>| -> Element<'_, Message> {
+            let mut end = row![].spacing(scale.apply(12.0)).align_y(iced::Alignment::Center);
+            if let Some(value) = value {
+                end = end.push(dim_line(value, density::VALUE_TEXT_BASE));
+            }
+            if let Some(trailing) = trailing {
+                end = end.push(trailing);
+            }
+            let start = row![
+                container(places::sign_view(sign, scale.apply(ROW_MARK_BASE), text())).center(Length::Fixed(scale.apply(40.0))),
+                hyprforge_ui::widgets::clamped_text(name, 1).size(scale.apply(density::ROW_TEXT_BASE)).color(text()),
+            ]
+            .spacing(scale.apply(16.0))
+            .align_y(iced::Alignment::Center)
+            .width(Length::Fill);
+            container(row![start, end].align_y(iced::Alignment::Center)).center_y(Length::Fixed(scale.apply(44.0))).into()
+        };
+        let mut others: Vec<Element<'_, Message>> = Vec::new();
+        for wired in network.wired.iter().skip(usize::from(wired_first)) {
+            others.push(line(Page::Network.sign(), wired.name.clone(), wired.mbps.map(link_speed), None));
+        }
+        for (name, kind, battery) in self.bluetooth.connected() {
+            let glyph = battery.map(|b| glyph::battery(f32::from(b) / 100.0, scale.apply(11.0), text(), text()));
+            others.push(line(places::device_sign(kind), name, battery.map(|b| format!("{b}%")), glyph));
+        }
+
+        let mut card = column![container(headline).padding([scale.apply(8.0), 0.0])].spacing(scale.apply(8.0));
+        if !others.is_empty() {
+            card = card.push(hyprforge_ui::widgets::divider());
+            card = card.push(iced::widget::Column::with_children(others));
+        }
+        // In by the list's gutter (where a row's change dot sits), so the
+        // card's left edge meets the rows' hairlines under it.
+        container(hyprforge_ui::widgets::section_card(card))
+            .padding(iced::Padding { left: density::row_gutter(scale), ..iced::Padding::ZERO })
+            .into()
+    }
+
+    /// Sharing: Desktop's screen sharing rows, with Advanced's 8-bit
+    /// capture in the list of fixes under the slower capture path — two
+    /// modules' rows, one page, lists a gap apart.
+    fn sharing_view(&self, scale: FontScale) -> Element<'_, Message> {
+        const SHARING_SEEN: &str = "What others see";
+        const SHARING_ASKING: &str = "When an app asks to share";
+        const SHARING_FIXES: &str = "If sharing doesn't work right";
+        let names = self.prefs.show_config_names;
+        let parts = self.desktop.sharing_parts(scale, names, std::time::Instant::now());
+        fn desktop<'a>(rows: Vec<Element<'a, modules::desktop::Message>>) -> Vec<Element<'a, Message>> {
+            rows.into_iter().map(|row| row.map(Message::Desktop)).collect()
+        }
+        let mut blocks: Vec<Element<'_, Message>> = desktop(parts.head);
+        let mut fixes = desktop(parts.fixes);
+        if !fixes.is_empty() {
+            for (i, key) in modules::system::ON_SHARING.iter().enumerate() {
+                if let Some(setting) = hyprforge_system::catalog::CATALOG.get(key) {
+                    fixes.push(self.system.setting_row(setting, i + 1, scale).map(Message::System));
+                }
+            }
+        }
+        // Three lists in the order a person thinks about sharing: what the
+        // people watching see (privacy first: the apps hidden from them,
+        // Window rules' row), then the moment an app asks, then the fixes
+        // most never need. Each under a label, since a gap alone does not
+        // say why rows are together. The hidden apps are not drawn over a
+        // portal file that will not read, where nothing else is either.
+        let readable = !parts.seen.is_empty();
+        let mut seen = Vec::new();
+        if readable {
+            seen.push(self.window_rules.hidden_row(scale).map(Message::WindowRules));
+        }
+        seen.extend(desktop(parts.seen));
+        for (label, list) in [
+            (SHARING_SEEN, seen),
+            (SHARING_ASKING, desktop(parts.asking)),
+            (SHARING_FIXES, fixes),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            blocks.push(
+                column![
+                    // In by the list's gutter, at the page's edge with the
+                    // title, as on every other page's labels.
+                    container(hyprforge_ui::widgets::section_label(label, scale))
+                        .padding(iced::Padding { left: density::row_gutter(scale), ..iced::Padding::ZERO }),
+                    setting_list(list),
+                ]
+                .spacing(scale.apply(8.0))
+                .into(),
+            );
+        }
+        blocks.extend(desktop(parts.tail));
+        column(blocks).spacing(scale.apply(24.0)).width(Length::Fill).into()
     }
 
     /// The links at the foot of `page`, one per sub-page, and whether each
@@ -2696,6 +2978,7 @@ impl App {
                 .collect()
         };
         let body = match body(page) {
+            Body::NotBuilt => return hyprforge_ui::widgets::state_line(None, "This page isn't here yet.", None, scale),
             // The module's rows and the links are one list, the way the
             // approved picture draws them: no gap, one hairline between.
             Body::Composed(Composed::SleepAndHibernate) => {
@@ -2735,20 +3018,7 @@ impl App {
             Body::Composed(Composed::BluetoothDevice) => {
                 return self.bluetooth.device_page(scale, self.prefs.show_config_names).map(Message::Bluetooth);
             }
-            // The module draws the rows, the link to the rest at the top, and
-            // the gaps between them.
-            Body::Composed(Composed::Sharing) => {
-                return self
-                    .desktop
-                    .sharing_page(scale, self.prefs.show_config_names, std::time::Instant::now())
-                    .map(Message::Desktop);
-            }
-            Body::Composed(Composed::MoreSharingSettings) => {
-                return self
-                    .desktop
-                    .more_sharing_page(scale, self.prefs.show_config_names, std::time::Instant::now())
-                    .map(Message::Desktop);
-            }
+            Body::Composed(Composed::Sharing) => return self.sharing_view(scale),
             // The module draws the links at the top, the gap and the rows.
             Body::Composed(Composed::KeyboardAndMouse) => {
                 return self
@@ -2771,6 +3041,19 @@ impl App {
                     .session
                     .gestures_page(scale, &self.input.plugged, std::time::Instant::now())
                     .map(Message::Session);
+            }
+            // The module draws the links at the top, the arrangement and the rows.
+            Body::Composed(Composed::Displays) => {
+                return self
+                    .displays
+                    .displays_page(scale, self.prefs.show_config_names, self.has_pending(Page::NightLight), std::time::Instant::now())
+                    .map(Message::Displays);
+            }
+            Body::Composed(Composed::SavedLayouts) => {
+                return self
+                    .displays
+                    .saved_layouts_page(scale, self.prefs.show_config_names, std::time::Instant::now())
+                    .map(Message::Displays);
             }
             Body::Old(screen) => flush(self.screen_body(screen, scale), scale),
         };
@@ -2865,7 +3148,7 @@ impl App {
         let waiting = self.waiting_groups();
         let item = |row: SidebarRow| {
             let (label, sign) = match row {
-                SidebarRow::Home => ("Home", Sign::Mark(hyprforge_ui::glyph::Mark::Home)),
+                SidebarRow::Home => ("General", Sign::Mark(hyprforge_ui::glyph::Mark::Gear)),
                 SidebarRow::Group(group) => (group.title(), group.sign()),
             };
             let on = selected == Some(row);
@@ -2874,7 +3157,7 @@ impl App {
             // and an accent mark on an accent fill disappeared into it.
             hyprforge_ui::widgets::NavItem {
                 label: label.to_string(),
-                mark: Some(sign_view(sign, scale.apply(NAV_MARK_BASE), if on { text() } else { text_dim() })),
+                mark: Some(places::sign_view(sign, scale.apply(NAV_MARK_BASE), if on { text() } else { text_dim() })),
                 badge: match row {
                     SidebarRow::Group(group) if waiting.contains(&group) => Some(status_dot(Tint::Warning, scale)),
                     _ => None,
@@ -2913,8 +3196,15 @@ impl App {
                 border: iced::Border { radius: density::inner_radius().into(), ..iced::Border::default() },
                 ..iced::widget::button::Style::default()
             });
-            let top: Element<'_, Message> = column![toggle, magnifier].spacing(spacing::XS).into();
-            hyprforge_ui::widgets::nav_rail_with(top, groups, scale)
+            let mut top = column![toggle, magnifier].spacing(spacing::XS).align_x(iced::Alignment::Center);
+            // The rail keeps the face and drops the words.
+            if let Some(account) = &self.account {
+                top = top.push(
+                    container(account_avatar(account, scale.apply(RAIL_AVATAR_BASE)))
+                        .padding(iced::Padding { top: spacing::SM, ..iced::Padding::ZERO }),
+                );
+            }
+            hyprforge_ui::widgets::nav_rail_with(top.into(), groups, scale)
         } else {
             let search = search_field(
                 "Search",
@@ -2925,7 +3215,11 @@ impl App {
                 scale,
             )
             .width(Length::Fill);
-            let top: Element<'_, Message> = row![toggle, search].spacing(spacing::SM).align_y(iced::Alignment::Center).into();
+            let bar = row![toggle, search].spacing(spacing::SM).align_y(iced::Alignment::Center);
+            let top: Element<'_, Message> = match &self.account {
+                Some(account) => column![bar, account_card(account, scale)].spacing(scale.apply(16.0)).into(),
+                None => bar.into(),
+            };
             hyprforge_ui::widgets::nav_sidebar_with(top, groups, SIDEBAR_WIDTH, scale)
         }
     }
@@ -3192,18 +3486,73 @@ fn sidebar_target(row: SidebarRow) -> Place {
 }
 
 /// A row's mark, `side` square, stroked `color`.
-fn sign_view<'a>(sign: Sign, side: f32, color: iced::Color) -> Element<'a, Message> {
-    match sign {
-        Sign::Page(page) => hyprforge_ui::glyph::page(page, side, color),
-        Sign::Mark(mark) => hyprforge_ui::glyph::mark(mark, side, color),
-        // A battery is drawn twice as wide as it is tall: half the height
-        // makes it as wide as the other marks, in the same square.
-        Sign::Battery => container(hyprforge_ui::glyph::battery(0.5, side * 0.5, color, color))
+/// A negotiated link speed: "573 Mb/s", "1 Gb/s", "2.5 Gb/s".
+fn link_speed(mbps: u32) -> String {
+    if mbps >= 1000 {
+        let gbps = f64::from(mbps) / 1000.0;
+        if mbps.is_multiple_of(1000) { format!("{gbps:.0} Gb/s") } else { format!("{gbps:.1} Gb/s") }
+    } else {
+        format!("{mbps} Mb/s")
+    }
+}
+
+/// Bytes as people read them: powers of 1024 with the short names, the
+/// rule Files and Media already show sizes by (`human_size` in each), so
+/// no two windows disagree about how big a thing is.
+fn byte_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
+}
+
+/// A Bluetooth device's mark, by what it is. Anything without a drawn
+/// shape of its own keeps the Bluetooth mark.
+/// The account's face across the sidebar, and in the rail.
+const SIDEBAR_AVATAR_BASE: f32 = 40.0;
+const RAIL_AVATAR_BASE: f32 = 32.0;
+
+/// The account's picture, clipped round, or its initial.
+fn account_avatar<'a>(account: &account::Account, side: f32) -> Element<'a, Message> {
+    let picture = account.picture.as_ref().map(|path| {
+        iced::widget::image(iced::widget::image::Handle::from_path(path))
             .width(Length::Fixed(side))
             .height(Length::Fixed(side))
-            .center(Length::Fixed(side))
-            .into(),
+            .content_fit(iced::ContentFit::Cover)
+            .border_radius(side / 2.0)
+            .into()
+    });
+    hyprforge_ui::widgets::avatar(picture, &account.shown_name(), side)
+}
+
+/// The top of the sidebar: who is signed in — the face, the name, and
+/// under it in small text "Administrator" when the account is one. Not a link yet:
+/// there is no account page for it to open.
+fn account_card<'a>(account: &account::Account, scale: FontScale) -> Element<'a, Message> {
+    use hyprforge_ui::widgets::clamped_text;
+    let mut words = column![clamped_text(account.shown_name(), 1)
+        .size(scale.apply(density::ROW_TEXT_BASE))
+        .font(iced::Font { weight: iced::font::Weight::Semibold, ..iced::Font::DEFAULT })
+        .color(text())]
+    .spacing(2.0);
+    if let Some(role) = account.role_line() {
+        words = words.push(clamped_text(role, 1).size(scale.apply(density::META_TEXT_BASE)).color(text_dim()));
     }
+    // In from the edge as a sidebar row's mark is, so the face sits over
+    // the marks below it.
+    container(
+        row![account_avatar(account, scale.apply(SIDEBAR_AVATAR_BASE)), words]
+            .spacing(scale.apply(12.0))
+            .align_y(iced::Alignment::Center),
+    )
+    // And clear of General under it, so the face does not read as a
+    // mark on the first row.
+    .padding(iced::Padding { left: scale.apply(6.0), bottom: scale.apply(8.0), ..iced::Padding::ZERO })
+    .into()
 }
 
 /// Runs the control socket for as long as the app runs, and turns
@@ -3326,7 +3675,7 @@ mod cli_tests {
             // Compile-time: a new `Screen` variant has to be added to
             // `ALL` and to this match before the suite builds.
             match screen {
-                Screen::Monitors | Screen::DefaultApps
+                Screen::DefaultApps
                 | Screen::WindowsWorkspaces | Screen::Shortcuts | Screen::Animations
                 | Screen::WindowRules | Screen::Idle | Screen::Startup | Screen::Environment
                 | Screen::Permissions | Screen::System | Screen::Appearance
@@ -3336,7 +3685,7 @@ mod cli_tests {
             let times = drawn.iter().filter(|d| **d == screen).count();
             assert_eq!(times, 1, "{screen:?} is drawn by {times} pages");
         }
-        assert_eq!(Screen::ALL.len(), 17);
+        assert_eq!(Screen::ALL.len(), 16);
     }
 
     /// Every old screen can be reached from the sidebar in two clicks: a
@@ -5057,7 +5406,7 @@ mod search_tests {
     fn touchpad_gestures_is_the_shells_own_page_over_session_and_every_old_name_still_opens_it() {
         use crate::modules::session::{Message as Ses, Tab};
         assert_eq!(body(Page::TouchpadGestures), Body::Composed(Composed::TouchpadGestures));
-        assert_eq!(body(Page::TouchpadGestures).host(), Host::Session);
+        assert_eq!(body(Page::TouchpadGestures).host(), Some(Host::Session));
         assert_eq!(place_from_cli("gestures"), Some(Place::Page(Page::TouchpadGestures)));
         assert!(SCREEN_NAMES.contains(&"gestures"));
         app_in(|app| {
@@ -5074,6 +5423,117 @@ mod search_tests {
             let _ = app.update(Message::Go(Place::Page(Page::Startup)));
             assert!(app.pending().is_none(), "Startup's bar is Startup's");
             assert!(app.has_pending(Page::TouchpadGestures) && !app.has_pending(Page::Startup));
+        });
+    }
+
+    /// A saved layout's dialog is the shell's: Escape, whether or not a field
+    /// took it, cancels it and outlines the row; typing under it starts no search;
+    /// nothing is written by any of it. One draft of the layout in use is one bar on
+    /// Displays and on Saved layouts alike — and the dot on Devices and the question
+    /// on closing name Displays once.
+    #[test]
+    fn a_saved_layouts_dialog_is_the_shells_dialog_and_displays_has_one_bar_one_dot_and_one_name() {
+        use crate::modules::displays::{DisplayRow, DisplaysFixture as D, Message as Dis};
+        let open = |app: &mut App| {
+            app.main_window = Some(window::Id::unique());
+            app.displays.render_fixture(D::SavedLayouts);
+            app.place = Place::Page(Page::SavedLayouts);
+            app.open_tabs();
+            let _ = app.update(Message::Displays(Dis::OpenLayout("home".into())));
+            assert!(app.dialog_open() && app.open_dialog().is_some(), "opened over Saved layouts");
+            assert!(app.pending().is_none() && !app.has_pending(Page::SavedLayouts), "a verb raises no bar");
+        };
+        for status in [iced::event::Status::Captured, iced::event::Status::Ignored] {
+            app_in(|app| {
+                open(app);
+                let message = window_event(escape(), status, window::Id::unique(), true).unwrap();
+                let _ = app.update(message);
+                assert!(!app.dialog_open(), "{status:?}");
+                assert!(app.displays.is_outlined(DisplayRow::Layout("home".into())), "{status:?}: the row that opened it is outlined");
+            });
+        }
+        // Typing is the card's, not a search; Back goes nowhere; the page behind is as it was.
+        app_in(|app| {
+            open(app);
+            let id = app.main_window.unwrap();
+            let _ = app.update(Message::SearchLetter(id, "h".into()));
+            assert!(app.search_query.is_empty() && app.dialog_open());
+            let _ = app.update(Message::Back);
+            assert_eq!(app.place, Place::Page(Page::SavedLayouts));
+        });
+        // The page's dialog does not follow the person to another page.
+        app_in(|app| {
+            open(app);
+            assert!(app.displays.dialog_open());
+            let _ = app.update(Message::ExternalRequest(ipc::Signal::ShowScreen("displays".into())));
+            assert_eq!(app.place, Place::Page(Page::Displays));
+            assert!(!app.dialog_open());
+        });
+        // One draft, one bar, one dot, one name.
+        app_in(|app| {
+            app.main_window = Some(window::Id::unique());
+            app.displays.render_fixture(D::TwoScreensDraft);
+            let _ = app.update(Message::Displays(Dis::PolicyChosen("mirror".into())));
+            for page in [Page::Displays, Page::SavedLayouts] {
+                assert!(app.has_pending(page), "{page:?}");
+            }
+            assert!(!app.has_pending(Page::NightLight), "Night light's draft is its own");
+            app.place = Place::Page(Page::SavedLayouts);
+            assert_eq!(app.pending().map(|p| p.summary), Some("2 pending changes".to_string()), "the bar counts both, on either page");
+            assert_eq!(app.waiting_groups(), vec![Group::Devices]);
+            assert_eq!(app.waiting_pages(), vec![Page::Displays], "Displays once, and not its sub-page beside it");
+            let id = app.main_window.unwrap();
+            let _ = app.update(Message::CloseRequested(id));
+            assert!(app.close_asked);
+            assert_eq!(close_sentence(&["Displays"]), "Displays has changes that aren't applied.");
+            let _ = app.update(Message::CloseKeep);
+            // Discard takes the whole draft away, and with it every dot.
+            let _ = app.update(Message::Displays(Dis::DiscardEdits));
+            assert!(app.pending().is_none() && app.waiting_pages().is_empty());
+        });
+    }
+
+    /// Displays and Saved layouts are the shell's own pages over one module,
+    /// opened by every name the old screens had and by `saved-layouts`; the
+    /// search finds their rows and brings the right page up with the row outlined.
+    #[test]
+    fn displays_and_saved_layouts_are_composed_pages_and_the_search_opens_their_rows() {
+        use crate::modules::displays::{DisplayRow, DisplaysFixture as D};
+        assert_eq!(body(Page::Displays), Body::Composed(Composed::Displays));
+        assert_eq!(body(Page::SavedLayouts), Body::Composed(Composed::SavedLayouts));
+        assert_eq!(body(Page::SavedLayouts).host(), Some(Host::Displays));
+        for name in ["displays", "monitors", "saved-layouts"] {
+            assert!(place_from_cli(name).is_some(), "{name}");
+        }
+        assert!(SCREEN_NAMES.contains(&"saved-layouts") && SCREEN_NAMES.contains(&"displays"));
+        app_in(|app| {
+            app.displays.render_fixture(D::TwoScreens);
+            // `ConnectionPicker`-style: found by the row's own name, on the page that draws it.
+            for (query, page, label) in [
+                ("scale", Page::Displays, "Scale"),
+                ("resolution", Page::Displays, "Resolution"),
+                ("orientation", Page::Displays, "Orientation"),
+                ("plugged", Page::SavedLayouts, "When another screen is plugged in"),
+            ] {
+                let _ = app.update(Message::SearchChanged(query.into()));
+                let results = app.results();
+                let (found, entry) = results
+                    .settings
+                    .iter()
+                    .find(|(_, e)| e.label == label)
+                    .unwrap_or_else(|| panic!("{label} is found by {query:?}"))
+                    .clone();
+                assert_eq!(found, page, "{label}");
+                let _ = app.update(Message::Reveal(found, entry.reveal));
+                assert_eq!(app.place, Place::Page(page));
+                assert!(app.search_query.is_empty(), "opening a result closes the search");
+            }
+            assert!(app.displays.is_outlined(DisplayRow::Policy), "the last row opened is outlined");
+            // And Home's phrase for the screens is what it was.
+            assert_eq!(app.facts().screens, crate::states::Reading::Ready(vec![
+                crate::states::Monitor { connector: "DP-1".into(), model: "Dell U2723QE".into() },
+                crate::states::Monitor { connector: "eDP-1".into(), model: "0x0BC9".into() },
+            ]));
         });
     }
 
@@ -5475,7 +5935,7 @@ mod home_tests {
             app.started -= HOME_SETTLES_BY;
             app.network.render_fixture();
             assert_eq!(says(app, Page::Network).as_deref(), Some("Home-5G"));
-            app.displays.render_fixture(true);
+            app.displays.render_fixture(modules::displays::DisplaysFixture::TwoScreens);
             assert_eq!(says(app, Page::Displays).as_deref(), Some("2 screens"));
             let rows = app.home_rows();
             assert!(rows.iter().any(|r| r.label == "Wi-Fi"), "a Wi-Fi adapter answered, so the row exists");
@@ -6044,44 +6504,46 @@ mod sharing_page_tests {
     }
 
     #[test]
-    fn the_two_sharing_pages_are_the_shells_own_over_the_desktop_module() {
+    fn the_sharing_page_is_the_shells_own_over_the_desktop_module() {
         app_in(|app| {
             assert_eq!(body(Page::Sharing), Body::Composed(Composed::Sharing));
-            assert_eq!(body(Page::MoreSharingSettings), Body::Composed(Composed::MoreSharingSettings));
             // Opening Sharing points Desktop at its screen sharing tab, whatever it showed last: Import reads it.
             let _ = app.update(Message::Go(Place::Page(Page::MoreSleepSettings)));
             assert_eq!(app.desktop.current_tab(), modules::desktop::Tab::Idle);
-            for page in [Page::Sharing, Page::MoreSharingSettings] {
-                let _ = app.update(Message::Go(Place::Page(page)));
-                assert_eq!(app.host(), Some(Host::Desktop));
-                assert_eq!(app.desktop.current_tab(), modules::desktop::Tab::ScreenSharing, "{page:?}");
-                assert!(app.header_actions(FontScale::default()).is_none(), "no module button over a composed page");
-                assert!(app.screen().is_none());
-                app.prefs.show_config_names = true;
-                assert_eq!(app.program_line(), None);
-                let _ = app.settings_view();
-            }
+            let _ = app.update(Message::Go(Place::Page(Page::Sharing)));
+            assert_eq!(app.host(), Some(Host::Desktop));
+            assert_eq!(app.desktop.current_tab(), modules::desktop::Tab::ScreenSharing);
+            assert!(app.header_actions(FontScale::default()).is_none(), "no module button over a composed page");
+            assert!(app.screen().is_none());
+            app.prefs.show_config_names = true;
+            assert_eq!(app.program_line(), None);
+            let _ = app.settings_view();
+            assert!(app.foot_links(Page::Sharing).is_empty(), "no page under it to link to");
         });
     }
 
+    /// Sharing in the order a person thinks about it (the owner,
+    /// 2026-12-15): three labelled lists, the apps hidden from the people
+    /// watching first of all, and 8-bit capture saying when it matters.
     #[test]
-    fn the_link_opens_more_sharing_settings_and_back_returns_to_sharing() {
+    fn sharing_is_three_labelled_lists_with_the_hidden_apps_first() {
         app_in(|app| {
             let _ = app.update(Message::Go(Place::Page(Page::Sharing)));
-            let _ = app.update(desktop(DesktopMessage::OpenMore));
-            assert_eq!(app.place, Place::Page(Page::MoreSharingSettings));
-            assert_eq!(app.place_title_of(app.place), "More sharing settings");
-            assert_eq!(
-                Place::Page(Page::MoreSharingSettings).crumbs(),
-                vec![Place::Group(Group::Connections), Place::Page(Page::Sharing)]
-            );
-            let _ = app.update(Message::Back);
-            assert_eq!(app.place, Place::Page(Page::Sharing));
-            // The link is drawn by the page, at its top: not a second one at its foot.
-            let foot: Vec<Page> = app.foot_links(Page::Sharing).into_iter().map(|(p, _)| p).collect();
-            assert_eq!(foot, [Page::MoreSharingSettings], "the shell still knows the child; the page draws the link itself");
-            let _ = app.update(Message::SearchChanged("more sharing".into()));
-            assert!(app.results().pages.contains(&Page::MoreSharingSettings), "and the search finds it");
+            let scale = FontScale::default();
+            let mut sim = iced_test::simulator(app.sharing_view(scale));
+            let mut y = |label: &str| modules::testing::row_y(&mut sim, label);
+            let order = [
+                y("What others see"),
+                y("Apps hidden when sharing"),
+                y("Show the pointer in a shared screen"),
+                y("When an app asks to share"),
+                y("Apps remember what I chose to share"),
+                y("If sharing doesn't work right"),
+                y("Use the slower capture path"),
+                y("8-bit screen capture"),
+                y("Some recorders need this on a 10-bit screen"),
+            ];
+            assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
         });
     }
 
@@ -6091,40 +6553,133 @@ mod sharing_page_tests {
             // A Wallpaper draft is Desktop's too, in the same map.
             let _ = app.update(desktop(DesktopMessage::WallpaperChanged(0, Field::Timeout, "7".into())));
             assert!(app.has_pending(Page::Wallpaper));
-            assert!(!app.has_pending(Page::Sharing) && !app.has_pending(Page::MoreSharingSettings));
+            assert!(!app.has_pending(Page::Sharing));
             assert!(!app.waiting_groups().contains(&Group::Connections), "no dot on Connections for it");
 
-            // One on Sharing: its row and the group light, More sharing settings does not.
+            // An everyday row and a frame rate alike are Sharing's.
             let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
-            assert!(app.has_pending(Page::Sharing) && !app.has_pending(Page::MoreSharingSettings));
+            assert!(app.has_pending(Page::Sharing));
             assert!(app.waiting_groups().contains(&Group::Connections));
-
-            // One on More sharing settings: its own, and Sharing's link row to it.
             let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, false)));
             assert!(!app.has_pending(Page::Sharing));
             let _ = app.update(desktop(DesktopMessage::PortalChanged(Field::MaxFps, "30".into())));
-            assert!(app.has_pending(Page::MoreSharingSettings) && !app.has_pending(Page::Sharing));
-            assert!(crate::states::waiting_under(&app.facts(), Page::Sharing), "the parent's row carries the dot to it");
+            assert!(app.has_pending(Page::Sharing));
             assert!(app.waiting_groups().contains(&Group::Connections));
         });
     }
 
     #[test]
-    fn one_apply_bar_serves_both_sharing_pages_and_can_take_the_changes_back() {
+    fn one_apply_bar_counts_every_sharing_row_and_can_take_the_changes_back() {
         app_in(|app| {
             let _ = app.update(Message::Go(Place::Page(Page::Sharing)));
             assert!(app.pending().is_none());
             let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
             let _ = app.update(desktop(DesktopMessage::PortalChanged(Field::MaxFps, "30".into())));
-            let on_sharing = app.pending().expect("the bar");
-            let _ = app.update(Message::Go(Place::Page(Page::MoreSharingSettings)));
-            let on_more = app.pending().expect("the same bar");
-            assert_eq!(on_sharing.summary, on_more.summary, "two changes, counted together, on either page");
-            assert!(matches!(on_more.apply, Message::Desktop(DesktopMessage::Commit)));
-            assert!(matches!(on_more.discard, Some(Message::Desktop(DesktopMessage::DiscardSharing))));
+            let bar = app.pending().expect("the bar");
+            assert_eq!(bar.summary, hyprforge_ui::widgets::pending_label(2), "two changes, counted together");
+            assert!(matches!(bar.apply, Message::Desktop(DesktopMessage::Commit)));
+            assert!(matches!(bar.discard, Some(Message::Desktop(DesktopMessage::DiscardSharing))));
             // Leaving the page keeps the draft.
             let _ = app.update(Message::Go(Place::Page(Page::Network)));
-            assert!(app.has_pending(Page::Sharing) && app.has_pending(Page::MoreSharingSettings));
+            assert!(app.has_pending(Page::Sharing));
+        });
+    }
+
+    /// 8-bit screen capture is Advanced's setting drawn on Sharing (the
+    /// owner's call, 2026-12-14): off Advanced's list and its search, on
+    /// Sharing's, counted in Sharing's one bar — and Sharing's Apply writes
+    /// it without writing a change that waits on Advanced.
+    #[test]
+    fn eight_bit_capture_is_on_sharing_not_advanced_and_sharings_apply_leaves_advanceds_changes_waiting() {
+        use crate::modules::catalog_screen::Message as Catalog;
+        use hyprforge_core::hlconfig::{storage, Value};
+        app_in(|app| {
+            const KEY: &str = crate::modules::system::SCREENCOPY_8BIT;
+            let found = |app: &mut App, words: &str| {
+                let _ = app.update(Message::SearchChanged(words.into()));
+                app.results().settings.iter().map(|(page, e)| (*page, e.key)).filter(|(_, k)| *k == KEY).collect::<Vec<_>>()
+            };
+            assert_eq!(found(app, "8-bit screen capture"), [(Page::Sharing, KEY)], "found on Sharing only");
+            let _ = app.update(Message::SearchChanged(String::new()));
+
+            // A change on Advanced, then one on Sharing's own row and the 8-bit row.
+            let _ = app.update(Message::System(Catalog::Set("misc:focus_on_activate", Value::Bool(true))));
+            assert!(!app.has_pending(Page::Sharing), "Advanced's change is not Sharing's dot");
+            let _ = app.update(Message::System(Catalog::Set(KEY, Value::Bool(false))));
+            assert!(app.has_pending(Page::Sharing));
+            let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
+            let _ = app.update(Message::Go(Place::Page(Page::Sharing)));
+            let bar = app.pending().expect("Sharing's bar");
+            assert_eq!(bar.summary, hyprforge_ui::widgets::pending_label(2), "its two rows, not Advanced's");
+            let _ = app.update(bar.apply);
+
+            let system = storage::load(&hyprforge_core::paths::hyprforge_config_dir().join("system.toml")).unwrap();
+            assert_eq!(system.get(KEY), Some(&Value::Bool(false)), "8-bit capture written");
+            assert_eq!(system.get("misc:focus_on_activate"), None, "Advanced's change not written from Sharing");
+            assert!(app.system.changes_in(&["misc:focus_on_activate"]) == 1, "and still waiting there");
+            assert!(app.pending().is_none() || app.desktop.sharing_change_count() == 0);
+        });
+    }
+
+    /// An app hidden when sharing is Window rules' change, drawn on
+    /// Sharing: in Sharing's one bar with the others, applied by its Apply,
+    /// and its dialog is Sharing's dialog.
+    #[test]
+    fn an_app_hidden_when_sharing_is_in_sharings_bar_and_its_dialog_is_sharings() {
+        use crate::modules::window_rules::{Message as Rules, OpenApp};
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Sharing)));
+            let _ = app.update(Message::WindowRules(Rules::OpenHide));
+            assert!(app.dialog_open(), "the list is a card over Sharing");
+            let _ = app.update(Message::WindowRules(Rules::HideChosen(OpenApp { class: "signal".into(), label: "Signal".into() })));
+            let _ = app.update(Message::WindowRules(Rules::HideConfirm));
+            assert!(!app.dialog_open());
+            assert!(app.has_pending(Page::Sharing));
+            let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
+            let bar = app.pending().expect("Sharing's bar");
+            assert_eq!(bar.summary, hyprforge_ui::widgets::pending_label(2));
+            let _ = app.update(bar.apply);
+            assert_eq!(app.window_rules.hidden_change_count(), 0);
+            assert_eq!(app.window_rules.hidden_apps(), ["signal"]);
+            let stored = hyprforge_windowrules::storage::load(&hyprforge_core::paths::window_rules_toml_path()).unwrap();
+            assert!(stored.rules.iter().any(|r| r.effects.no_screen_share == Some(true)));
+            // Opened, then the page is left another way (a link from the
+            // tray, `--screen`): it is closed, not waiting for the next visit.
+            let _ = app.update(Message::WindowRules(Rules::OpenHide));
+            app.place = Place::Page(Page::Network);
+            app.open_tabs();
+            app.place = Place::Page(Page::Sharing);
+            assert!(!app.dialog_open(), "it did not come back with the page");
+        });
+    }
+
+    #[test]
+    fn sharings_discard_takes_back_its_rows_from_both_modules_and_nothing_of_advanceds() {
+        use crate::modules::catalog_screen::Message as Catalog;
+        use hyprforge_core::hlconfig::Value;
+        app_in(|app| {
+            const KEY: &str = crate::modules::system::SCREENCOPY_8BIT;
+            let _ = app.update(Message::System(Catalog::Set("misc:focus_on_activate", Value::Bool(true))));
+            let _ = app.update(Message::System(Catalog::Set(KEY, Value::Bool(false))));
+            let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
+            let _ = app.update(Message::Go(Place::Page(Page::Sharing)));
+            let discard = app.pending().and_then(|bar| bar.discard).expect("it can be taken back");
+            let _ = app.update(discard);
+            assert!(!app.has_pending(Page::Sharing));
+            assert_eq!(app.system.changes_in(&[KEY]), 0);
+            assert_eq!(app.system.changes_in(&["misc:focus_on_activate"]), 1, "Advanced's still waits");
+        });
+    }
+
+    #[test]
+    fn advanced_no_longer_lists_eight_bit_capture() {
+        app_in(|app| {
+            let _ = app.update(Message::Go(Place::Page(Page::Advanced)));
+            // Filtered for, so a row folded under More would be drawn too.
+            let _ = app.update(Message::System(crate::modules::catalog_screen::Message::FilterChanged("8-bit".into())));
+            let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), iced::Size::new(1280.0, 8000.0), app.settings_view());
+            assert!(sim.find("8-bit screen capture").is_err(), "8-bit capture is drawn on Sharing now");
+            assert!(sim.find("Nothing matches “8-bit”.").is_ok(), "the filter ran and found nothing");
         });
     }
 
@@ -6138,24 +6693,14 @@ mod sharing_page_tests {
             let _ = app.update(desktop(DesktopMessage::WallpaperChanged(0, Field::Timeout, "7".into())));
             let _ = app.update(desktop(DesktopMessage::PortalToggled(Field::AllowToken, true)));
             let _ = app.update(desktop(DesktopMessage::PortalChanged(Field::MaxFps, "30".into())));
-            for (page, own) in [
-                (Page::Wallpaper, 1),
-                (Page::Sharing, 2),
-                (Page::MoreSharingSettings, 2),
-                (Page::NightLight, 0),
-                (Page::MoreSleepSettings, 0),
-            ] {
+            for (page, own) in [(Page::Wallpaper, 1), (Page::Sharing, 2), (Page::NightLight, 0), (Page::MoreSleepSettings, 0)] {
                 let _ = app.update(Message::Go(Place::Page(page)));
                 match app.pending() {
                     Some(bar) => assert_eq!(bar.summary, pending_label(own), "{page:?}"),
                     None => assert_eq!(own, 0, "{page:?} has no bar but waits on {own}"),
                 }
-                // The dot agrees with the bar for the pages that have a row of their own.
-                if page != Page::MoreSharingSettings && page != Page::Sharing {
-                    assert_eq!(app.has_pending(page), own > 0, "{page:?}");
-                }
+                assert_eq!(app.has_pending(page), own > 0, "{page:?}");
             }
-            assert!(app.has_pending(Page::Sharing) && app.has_pending(Page::MoreSharingSettings));
         });
     }
 
@@ -6166,8 +6711,8 @@ mod sharing_page_tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "max_fps = [not toml\n").unwrap();
             let (app, _) = App::new();
-            // Both pages: a composed body used to be `false` for every page.
-            assert!(app.page_unreadable(Page::Sharing) && app.page_unreadable(Page::MoreSharingSettings));
+            // A composed body used to be `false` for every page.
+            assert!(app.page_unreadable(Page::Sharing));
             assert!(!app.page_unreadable(Page::Wallpaper), "and only the pages that file is behind");
             let facts = app.facts();
             assert!(facts.unreadable.contains(&Page::Sharing));
@@ -6187,10 +6732,10 @@ mod sharing_page_tests {
             // By its words, and by its title.
             let _ = app.update(Message::SearchChanged("frame rate".into()));
             let found = app.results();
-            assert!(found.pages.contains(&Page::MoreSharingSettings));
+            assert!(found.pages.contains(&Page::Sharing));
             let (page, entry) =
                 found.settings.iter().find(|(_, e)| e.label == "Frame rate").cloned().expect("the row itself is found");
-            assert_eq!(page, Page::MoreSharingSettings);
+            assert_eq!(page, Page::Sharing);
             // By its screencopy key: as the setting while names are hidden, as a key while shown.
             let _ = app.update(Message::SearchChanged("max_fps".into()));
             assert!(app.results().settings.iter().any(|(_, e)| e.label == "Frame rate"));
@@ -6202,20 +6747,18 @@ mod sharing_page_tests {
                 "found by its key"
             );
             let _ = app.update(Message::Reveal(page, entry.reveal));
-            assert_eq!(app.place, Place::Page(Page::MoreSharingSettings));
+            assert_eq!(app.place, Place::Page(Page::Sharing));
             assert!(app.desktop.is_outlined(SharingRow::FrameRate));
             assert!(!app.desktop.is_outlined(SharingRow::Picker));
         });
     }
 
     #[test]
-    fn the_old_sharing_page_names_all_open_sharing() {
-        for name in ["screen-sharing", "screensharing", "sharing"] {
+    fn every_sharing_page_name_old_and_new_opens_sharing() {
+        for name in ["screen-sharing", "screensharing", "sharing", "more-sharing-settings"] {
             assert_eq!(place_from_cli(name), Some(Place::Page(Page::Sharing)), "--screen {name}");
             assert!(screen_name_is_known(name));
         }
-        assert_eq!(place_from_cli("more-sharing-settings"), Some(Place::Page(Page::MoreSharingSettings)));
-        assert!(SCREEN_NAMES.contains(&"more-sharing-settings"), "and the help lists the new one");
     }
 
     #[test]
@@ -6231,11 +6774,9 @@ mod sharing_page_tests {
                 SharingFixture::ApplyFailed,
                 SharingFixture::Unreadable,
             ] {
-                for page in [Page::Sharing, Page::MoreSharingSettings] {
-                    app.place = Place::Page(page);
-                    app.desktop.render_fixture_sharing(state);
-                    let _ = app.settings_view();
-                }
+                app.place = Place::Page(Page::Sharing);
+                app.desktop.render_fixture_sharing(state);
+                let _ = app.settings_view();
             }
         });
     }
@@ -6268,8 +6809,8 @@ mod keyboard_page_tests {
     fn the_two_pages_are_the_shells_own_over_the_input_module() {
         assert_eq!(body(Page::KeyboardAndMouse), Body::Composed(Composed::KeyboardAndMouse));
         assert_eq!(body(Page::MoreKeyboardAndMouse), Body::Composed(Composed::MoreKeyboardAndMouse));
-        assert_eq!(body(Page::KeyboardAndMouse).host(), Host::Input);
-        assert_eq!(body(Page::MoreKeyboardAndMouse).host(), Host::Input);
+        assert_eq!(body(Page::KeyboardAndMouse).host(), Some(Host::Input));
+        assert_eq!(body(Page::MoreKeyboardAndMouse).host(), Some(Host::Input));
         assert_eq!(Page::MoreKeyboardAndMouse.parent(), Parent::Page(Page::KeyboardAndMouse));
         assert_eq!(Page::KeyboardAndMouse.children(), vec![Page::MoreKeyboardAndMouse, Page::TouchpadGestures]);
         for name in ["keyboard-mouse", "input", "keyboard", "mouse"] {
@@ -6499,6 +7040,29 @@ mod keyboard_page_tests {
             // A reveal always scrolls: to its row, or to the top, never leaving what the last page had.
             let top = app.update(Message::Reveal(Page::KeyboardAndMouse, vec![])).units();
             assert!(top >= 1);
+        });
+    }
+
+    /// A page General links to before it is built borrows nothing: no
+    /// module's buttons, bar, dot or title line. (It once borrowed
+    /// Advanced's "Import from Hyprland", from the group it sits in.)
+    #[test]
+    fn a_link_speed_reads_in_megabits_below_a_gigabit_and_gigabits_from_one() {
+        assert_eq!(super::link_speed(573), "573 Mb/s");
+        assert_eq!(super::link_speed(1000), "1 Gb/s");
+        assert_eq!(super::link_speed(2500), "2.5 Gb/s");
+    }
+
+    #[test]
+    fn a_page_not_built_yet_has_no_button_no_bar_and_no_dot() {
+        app_in(|app| {
+            for page in [Page::SystemUpdates, Page::FirmwareUpdates, Page::Storage, Page::DateAndTime, Page::About] {
+                app.place = Place::Page(page);
+                assert_eq!(app.host(), None, "{page:?}");
+                assert!(app.header_actions(FontScale::default()).is_none(), "{page:?}");
+                assert!(app.pending().is_none(), "{page:?}");
+                assert!(!app.has_pending(page), "{page:?}");
+            }
         });
     }
 
@@ -7056,7 +7620,7 @@ mod render {
             let _ = app.window_rules.update(modules::window_rules::Message::AppsLoaded(std::sync::Arc::new(
                 hyprforge_mime::MimeDb::load_from(&[], &[]),
             )));
-            app.displays.render_fixture(true);
+            app.displays.render_fixture(modules::displays::DisplaysFixture::TwoScreens);
             app.network.render_fixture();
             // Everything Home reads from the modules, invented: Bluetooth
             // with a keyboard, a battery at 62%, the desktop on dark, one
@@ -7070,6 +7634,14 @@ mod render {
             app.desktop.render_fixture_wallpaper();
             app.default_apps.render_fixture();
             app.window_rules.render_fixture_lists();
+            // An invented account, never this machine's: a picture is not
+            // to carry anyone's real name. No face, so the initial is drawn.
+            app.account = Some(crate::account::Account {
+                username: "voldemort".into(),
+                real_name: Some("Tom Riddle".into()),
+                groups: ["voldemort", "wheel", "video", "audio", "network", "storage", "rfkill"].map(String::from).to_vec(),
+                picture: None,
+            });
 
             // The fixtures above stand for services that have answered; the
             // list is drawn from them, not held back for the bound.
@@ -7088,6 +7660,22 @@ mod render {
             // and again at the approved pictures' size, 1100 x 760 at 1,
             // as `-mock`, so a render can be laid over `s01`..`s11`.
             // Two with the sidebar collapsed to its icons.
+            // General is two lists and taller than the window: once whole.
+            app.place = Place::Home;
+            draw(app, shots, "home-whole", 1280.0, 1200.0, 1.6);
+            // Connections with headphones connected as well as the keyboard.
+            app.bluetooth.render_fixture_two_connected();
+            app.place = Place::Group(Group::Connections);
+            draw(app, shots, "group-connections-two-devices", 1280.0, 800.0, 1.6);
+            app.bluetooth.render_fixture();
+            app.place = Place::Home;
+            // And in the window, scrolled halfway and to the end.
+            for (name, y) in [("home-scrolled-half", 0.5), ("home-scrolled-end", 1.0)] {
+                let id = app.scroll_id.clone();
+                pixels_scrolled(app, 1280.0, 800.0, 1.6, &[(id, y)])
+                    .save_png(std::path::Path::new(shots).join(format!("settings-{name}.png")))
+                    .unwrap();
+            }
             let places = every_place();
             let collapsed_too = [
                 Place::Home,
@@ -7133,10 +7721,10 @@ mod render {
     }
 
     #[test]
-    #[ignore = "manual: draws Sharing and More sharing settings to $SHOTS; a tool, never run automatically"]
+    #[ignore = "manual: draws Sharing to $SHOTS; a tool, never run automatically"]
     fn render_sharing() {
         rendered("render_sharing", |app, shots| {
-            // Sharing and More sharing settings in every state their pictures
+            // Sharing in every state its pictures
             // cover — and the two that say more with config names shown.
             {
                 use crate::modules::desktop::SharingFixture;
@@ -7148,14 +7736,12 @@ mod render {
                     ("page-sharing-save-failed", Page::Sharing, SharingFixture::SaveFailed),
                     ("page-sharing-apply-failed", Page::Sharing, SharingFixture::ApplyFailed),
                     ("page-sharing-unreadable", Page::Sharing, SharingFixture::Unreadable),
-                    ("page-more-sharing-settings", Page::MoreSharingSettings, SharingFixture::Plain),
-                    ("page-more-sharing-settings-draft", Page::MoreSharingSettings, SharingFixture::MoreDraft),
-                    ("page-more-sharing-settings-unreadable", Page::MoreSharingSettings, SharingFixture::Unreadable),
+                    ("page-sharing-more-draft", Page::Sharing, SharingFixture::MoreDraft),
                 ];
                 for names in [false, true] {
                     app.prefs.show_config_names = names;
                     for (name, page, state) in pictures {
-                        if names && !matches!(name, "page-sharing-restart-failed" | "page-more-sharing-settings") {
+                        if names && !matches!(name, "page-sharing-restart-failed" | "page-sharing") {
                             continue;
                         }
                         app.place = Place::Page(page);
@@ -7168,6 +7754,13 @@ mod render {
                 }
                 app.prefs.show_config_names = false;
                 app.desktop.render_fixture_sharing(SharingFixture::Plain);
+                // Two apps hidden when sharing, then their dialog open over it, an app just added.
+                app.place = Place::Page(Page::Sharing);
+                app.window_rules.render_fixture_hidden();
+                draw(app, shots, "page-sharing-hidden", 1280.0, 1000.0, 1.6);
+                app.window_rules.render_fixture_hide_dialog();
+                draw(app, shots, "page-sharing-hide-dialog", 1280.0, 800.0, 1.6);
+                app.window_rules.render_fixture_hidden();
             }
         });
     }
@@ -7306,6 +7899,81 @@ mod render {
             draw(app, shots, "page-keyboard-and-mouse-gesture-waiting-mock", 1100.0, 760.0, 1.0);
             app.session.render_fixture_gestures(G::Two);
             app.input.render_fixture(InputFixture::Laptop);
+        });
+    }
+
+    #[test]
+    #[ignore = "manual: draws Displays and Saved layouts to $SHOTS; a tool, never run automatically"]
+    fn render_displays() {
+        rendered("render_displays", |app, shots| {
+            use crate::modules::displays::DisplaysFixture as D;
+            // Every state the approved pictures and the design's empty and
+            // error states cover — fed through the module's own `update`, never
+            // displayd and never `systemctl`. At the window's own scale, at the
+            // approved pictures' size as `-mock`, and narrow.
+            let pictures = [
+                // The five the spec names.
+                ("page-displays", Page::Displays, D::OneScreen),
+                ("page-displays-two", Page::Displays, D::TwoScreensDraft),
+                ("page-displays-not-running", Page::Displays, D::NotRunning),
+                ("page-saved-layouts", Page::SavedLayouts, D::SavedLayouts),
+                ("page-displays-went-back", Page::Displays, D::WentBack),
+                // And the rest of what the design says.
+                ("page-displays-docked", Page::Displays, D::TwoScreens),
+                ("page-displays-built-in-selected", Page::Displays, D::BuiltInSelected),
+                ("page-displays-identical", Page::Displays, D::Identical),
+                ("page-displays-identical-swapped", Page::Displays, D::IdenticalSwapped),
+                ("page-displays-mirrored", Page::Displays, D::Mirrored),
+                ("page-displays-config-also-sets", Page::Displays, D::ConfigAlsoSets),
+                ("page-displays-modes-unreadable", Page::Displays, D::ModesUnreadable),
+                ("page-displays-not-yet-known", Page::Displays, D::NotYetKnown),
+                ("page-displays-no-layout-yet", Page::Displays, D::NoLayoutYet),
+                ("page-displays-not-answering", Page::Displays, D::NotAnswering),
+                ("page-displays-unreadable", Page::Displays, D::Unreadable),
+                ("page-displays-apply-refused", Page::Displays, D::ApplyRefused),
+                ("page-displays-not-running-no-unit", Page::Displays, D::NotRunningNoUnit),
+                ("page-displays-start-failed", Page::Displays, D::StartFailed),
+                ("page-saved-layouts-use-refused", Page::SavedLayouts, D::UseRefused),
+                ("page-saved-layouts-policy-draft", Page::SavedLayouts, D::PolicyDraft),
+                ("page-saved-layouts-not-running", Page::SavedLayouts, D::NotRunning),
+                ("page-saved-layouts-rename", Page::SavedLayouts, D::RenameOpen),
+                ("page-saved-layouts-rename-duplicate", Page::SavedLayouts, D::RenameDuplicate),
+                ("page-saved-layouts-rename-empty", Page::SavedLayouts, D::RenameEmpty),
+                ("page-saved-layouts-rename-refused", Page::SavedLayouts, D::RenameRefused),
+            ];
+            for (name, page, fixture) in pictures {
+                app.place = Place::Page(page);
+                app.open_tabs();
+                app.displays.render_fixture(fixture);
+                draw(app, shots, name, 1280.0, 800.0, 1.6);
+                draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
+                draw(app, shots, &format!("{name}-narrow"), 640.0, 700.0, 1.0);
+                // The pages with an arrangement are longer than the approved
+                // pictures' window: the whole of them, once.
+                if matches!(fixture, D::TwoScreensDraft | D::TwoScreens | D::Identical | D::ApplyRefused | D::ConfigAlsoSets | D::ModesUnreadable) {
+                    draw(app, shots, &format!("{name}-tall"), 1100.0, 1150.0, 1.0);
+                }
+            }
+            // With config names shown: the connector, the fingerprint, the files.
+            app.prefs.show_config_names = true;
+            crate::prefs::set_show_config_names(true);
+            for (name, page, fixture) in [
+                ("page-displays-names", Page::Displays, D::TwoScreens),
+                ("page-displays-config-also-sets-names", Page::Displays, D::ConfigAlsoSets),
+                ("page-saved-layouts-names", Page::SavedLayouts, D::SavedLayouts),
+                ("page-saved-layouts-rename-refused-names", Page::SavedLayouts, D::RenameRefused),
+            ] {
+                app.place = Place::Page(page);
+                app.displays.render_fixture(fixture);
+                draw(app, shots, name, 1100.0, 760.0, 1.0);
+            }
+            app.prefs.show_config_names = false;
+            crate::prefs::set_show_config_names(false);
+            // Devices, which says the screens in words and carries the dot.
+            app.displays.render_fixture(D::TwoScreensDraft);
+            app.place = Place::Group(Group::Devices);
+            draw(app, shots, "group-devices-displays-waiting-mock", 1100.0, 760.0, 1.0);
+            app.displays.render_fixture(D::TwoScreens);
         });
     }
 
@@ -7488,6 +8156,22 @@ mod render {
             assert_eq!(app.place, Place::Page(Page::Bluetooth));
             draw(app, shots, "page-bluetooth-device-after-no-adapter", 1280.0, 800.0, 1.6);
             draw(app, shots, "page-bluetooth-device-after-no-adapter-mock", 1100.0, 760.0, 1.0);
+            // A connected device's page with its battery; a new name and
+            // "connect without asking" waiting for Apply; and the two
+            // dialogs a device's page opens, Forget and Rename.
+            app.place = Place::Page(Page::BluetoothDevice);
+            for (name, set) in [
+                ("page-bluetooth-device-connected", modules::bluetooth::BluetoothModule::render_fixture_device_connected as fn(&mut _)),
+                ("page-bluetooth-device-drafts", modules::bluetooth::BluetoothModule::render_fixture_device_drafts),
+                ("page-bluetooth-forget", modules::bluetooth::BluetoothModule::render_fixture_forget),
+                ("page-bluetooth-rename", modules::bluetooth::BluetoothModule::render_fixture_rename),
+            ] {
+                set(&mut app.bluetooth);
+                draw(app, shots, name, 1280.0, 800.0, 1.6);
+                let _ = app.update(Message::Bluetooth(modules::bluetooth::Message::ForgetCancelled));
+                let _ = app.update(Message::Bluetooth(modules::bluetooth::Message::RenameCancelled));
+                let _ = app.update(Message::Bluetooth(modules::bluetooth::Message::DiscardDrafts));
+            }
             app.bluetooth.render_fixture();
             app.place = Place::Home;
 
@@ -7651,8 +8335,8 @@ mod render {
             let normal = (1280.0, 1800.0);
             let tall = (1280.0, 4600.0);
             let smallest = (760.0, 4600.0);
-            editor(Page::Displays, "monitors-editor", normal, &|a| a.displays.render_fixture(true));
-            editor(Page::Displays, "monitors-editor-no-modes", normal, &|a| a.displays.render_fixture(false));
+            editor(Page::Displays, "monitors-editor", normal, &|a| a.displays.render_fixture(modules::displays::DisplaysFixture::TwoScreensDraft));
+            editor(Page::Displays, "monitors-editor-no-modes", normal, &|a| a.displays.render_fixture(modules::displays::DisplaysFixture::ModesUnreadable));
             editor(Page::WindowRules, "windowrules-editor", tall, &|a| a.window_rules.render_fixture_editor());
             editor(Page::WindowRules, "windowrules-editor-smallest", smallest, &|a| a.window_rules.render_fixture_editor());
             editor(Page::WindowRules, "windowrules-lists", (1280.0, 1100.0), &|a| a.window_rules.render_fixture_lists());

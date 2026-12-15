@@ -50,7 +50,20 @@ impl Catalogued for System {
     fn install(hyprland_lua: &Path) -> Result<SetupPlan, SetupError> {
         hyprforge_system::setup::install(hyprland_lua)
     }
+
+    fn elsewhere() -> &'static [&'static str] {
+        ON_SHARING
+    }
 }
+
+/// 8-bit screen capture, drawn on Sharing beside the slower capture path —
+/// both are "try this if sharing misbehaves" — and not on Advanced (the
+/// owner's call, 2026-12-14). Still stored in `system.toml` and written by
+/// this module.
+pub(crate) const SCREENCOPY_8BIT: &str = "misc:screencopy_force_8b";
+
+/// Every key of this catalogue that Sharing draws.
+pub(crate) const ON_SHARING: &[&str] = &[SCREENCOPY_8BIT];
 
 #[cfg(test)]
 mod tests {

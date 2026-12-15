@@ -122,6 +122,14 @@ pub trait Catalogued: 'static {
     fn apply(lua_path: &Path, settings: &Settings) -> Result<(), String>;
     fn install(hyprland_lua: &Path) -> Result<SetupPlan, SetupError>;
 
+    /// Keys this catalogue stores but another page draws: left off this
+    /// screen's list and its search, so a setting has one place. Their
+    /// changes are still this screen's to write (see
+    /// [`Message::ApplyKeys`]). None by default.
+    fn elsewhere() -> &'static [&'static str] {
+        &[]
+    }
+
     /// Pickers built from what's installed on this machine — keyboard
     /// layouts, connected monitors. Rebuilt whenever the live values or
     /// the stored settings change, because some depend on both (the
@@ -177,6 +185,13 @@ pub enum Message {
     /// is written.
     ApplyDrafts,
     DiscardDrafts,
+    /// Apply for a page that draws some of this catalogue's keys among
+    /// another module's rows (Sharing draws `misc:screencopy_force_8b`):
+    /// writes what is stored with only these keys' changes, and leaves any
+    /// other change waiting for its own page's Apply.
+    ApplyKeys(&'static [&'static str]),
+    /// Discard for the same page: takes back only these keys' changes.
+    DiscardKeys(&'static [&'static str]),
     /// Stop writing this key at all, giving it back to Hyprland and the
     /// user's own config. Held until Apply, like any other change.
     Reset(&'static str),
@@ -616,6 +631,15 @@ impl<M: Catalogued> CatalogScreen<M> {
         self.has_changes() && self.changes().iter().any(|(key, _)| is(key))
     }
 
+    /// How many of `keys` would change on Apply: for a page that draws them
+    /// among another module's rows and counts them in its own bar.
+    pub(crate) fn changes_in(&self, keys: &[&str]) -> usize {
+        if !self.has_changes() {
+            return 0;
+        }
+        self.changes().iter().filter(|(key, _)| keys.contains(&key.as_str())).count()
+    }
+
     /// The keys that differ, with what they would become: the bar's count
     /// and its preview.
     fn changes(&self) -> Vec<(String, String)> {
@@ -669,7 +693,10 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
     /// Advanced's. Keyboard and mouse places each key on a page of its own
     /// ([`CatalogScreen::placed_search_entries`]).
     fn search_entries(&self) -> Vec<crate::module::SearchEntry<Message>> {
-        self.entries_for(M::catalog().settings.iter(), |setting| vec![Message::FilterChanged(setting.key.to_string())])
+        self.entries_for(
+            M::catalog().settings.iter().filter(|s| !M::elsewhere().contains(&s.key)),
+            |setting| vec![Message::FilterChanged(setting.key.to_string())],
+        )
     }
 
     fn pending(&self) -> Option<crate::module::Pending<Message>> {
@@ -731,6 +758,40 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                 }
                 let settings = self.staged.to_apply();
                 self.write(settings)
+            }
+            Message::ApplyKeys(keys) => {
+                if self.store_unreadable.is_some() {
+                    return Task::none();
+                }
+                let draft = self.staged.draft();
+                let mut settings = self.staged.applied().clone();
+                for key in keys {
+                    match draft.get(key) {
+                        Some(value) => settings.set(key, value.clone()),
+                        None => settings.clear(key),
+                    }
+                }
+                if &settings == self.staged.applied() {
+                    return Task::none();
+                }
+                self.write(settings)
+            }
+            Message::DiscardKeys(keys) => {
+                let applied = self.staged.applied().clone();
+                self.staged.edit(|draft| {
+                    for key in keys {
+                        match applied.get(key) {
+                            Some(value) => draft.set(key, value.clone()),
+                            None => draft.clear(key),
+                        }
+                    }
+                });
+                for key in keys {
+                    self.drafts.remove(key);
+                    self.draft_errors.remove(key);
+                }
+                self.rebuild_choices();
+                Task::none()
             }
             Message::DiscardDrafts => {
                 self.staged.discard();
@@ -1019,7 +1080,7 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
         let mut any_row = false;
         for category in M::catalog().categories {
             let rows: Vec<&'static Setting> = M::catalog().in_category(category.key)
-                .filter(|s| self.matches_filter(s))
+                .filter(|s| !M::elsewhere().contains(&s.key) && self.matches_filter(s))
                 .collect();
             if rows.is_empty() {
                 continue;

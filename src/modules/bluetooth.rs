@@ -1389,7 +1389,7 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
                 // stands, since it cannot be taken back from here, but
                 // nothing the person refused is trusted.
                 if self.cancelled.remove(&address) {
-                    tracing::debug!("a pairing the person cancelled finished anyway and was not trusted");
+                    tracing::debug!("a pairing the person canceled finished anyway and was not trusted");
                     return self.refresh_task();
                 }
                 // Unless a trust the person is toggling is in flight: its guard
@@ -1542,7 +1542,7 @@ impl<B: BluetoothBackend + 'static> SettingsModule for BluetoothModule<B> {
             }
             Message::PairingCancelSet(Ok(())) => Task::none(),
             Message::PairingCancelSet(Err(e)) => {
-                tracing::debug!(kind = ?e.kind, "cancelling a pairing was not taken");
+                tracing::debug!(kind = ?e.kind, "canceling a pairing was not taken");
                 Task::none()
             }
             Message::Highlight(row) => reveal::start(&mut self.highlight, row, Message::OutlineEnded),
@@ -4339,7 +4339,7 @@ mod tests {
         // BlueZ's next update, and a question already on its way.
         let _ = m.update(Message::PairingPrompted(type_on(3, "Pixel 9")));
         let _ = m.update(Message::PairingPrompted(compare(3, "Pixel 9")));
-        assert!(!m.dialog_open(), "nothing reopens what was cancelled");
+        assert!(!m.dialog_open(), "nothing reopens what was canceled");
         assert_eq!(probe.sent(), [(address(3), false)], "the one that wanted an answer got a no");
     }
 

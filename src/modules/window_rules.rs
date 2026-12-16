@@ -3776,7 +3776,7 @@ mod tests {
 
             let _ = m.update(Message::DeleteCancel);
             assert_eq!(m.rules.len(), 1);
-            assert_eq!(m.pending_delete, None, "cancelling disarms the row");
+            assert_eq!(m.pending_delete, None, "canceling disarms the row");
 
             let _ = m.update(Message::Delete(0));
             let _ = m.update(Message::DeleteConfirm(0));

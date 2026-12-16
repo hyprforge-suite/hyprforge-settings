@@ -36,7 +36,7 @@ pub(crate) fn press_at<M>(sim: &mut iced_test::Simulator<'_, M>, at: iced::Point
 
 /// Where the row whose label is `label` is centred, down the page.
 pub(crate) fn row_y<M>(sim: &mut iced_test::Simulator<'_, M>, label: &str) -> f32 {
-    sim.find(label).unwrap_or_else(|_| panic!("a row labelled {label:?}")).bounds().center_y()
+    sim.find(label).unwrap_or_else(|_| panic!("a row labeled {label:?}")).bounds().center_y()
 }
 
 /// The widest any node in the tree is, among those no wider than `limit`.

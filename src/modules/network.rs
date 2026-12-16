@@ -2617,7 +2617,7 @@ mod tests {
                 ap("home", Security::Wpa2Personal, 80),
                 ap("cafe", Security::Open, 60),
                 ap("cafe", Security::Open, 20),
-                ap("neighbour", Security::Wpa2Personal, 30),
+                ap("neighbor", Security::Wpa2Personal, 30),
             ],
             vec![],
         )));

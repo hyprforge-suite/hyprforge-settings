@@ -98,9 +98,9 @@ pub fn what(e: &Effects) -> String {
     flag(e.float, "Floats");
     flag(e.tile, "Tiles");
     flag(e.fullscreen, "Fullscreen");
-    flag(e.maximize, "Maximised");
+    flag(e.maximize, "Maximized");
     flag(e.pin, "Pinned");
-    flag(e.center, "Centred");
+    flag(e.center, "Centered");
     flag(e.no_blur, "No blur");
     flag(e.opaque, "Always opaque");
     flag(e.no_anim, "No animation");
@@ -147,7 +147,7 @@ pub fn what(e: &Effects) -> String {
         None => {}
     }
     if e.border_color.is_some() {
-        parts.push("Own border colour".into());
+        parts.push("Own border color".into());
     }
     if let Some([w, h]) = e.min_size {
         parts.push(format!("At least {w} × {h}"));
@@ -209,9 +209,9 @@ fn ignored(events: &str) -> Vec<String> {
     let asked: Vec<&str> = events
         .split_whitespace()
         .map(|e| match e {
-            "maximize" => "maximise",
+            "maximize" => "maximize",
             "fullscreen" => "go fullscreen",
-            "maximizefullscreen" => "maximise or go fullscreen",
+            "maximizefullscreen" => "maximize or go fullscreen",
             "fullscreenoutput" => "go fullscreen on another screen",
             "activate" => "come to the front",
             "activatefocus" => "take focus",
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn every_effect_has_words() {
         let one = |e: Effects| what(&e);
-        assert_eq!(one(Effects { suppress_event: Some("maximize".into()), ..Effects::default() }), "Can't ask to maximise");
+        assert_eq!(one(Effects { suppress_event: Some("maximize".into()), ..Effects::default() }), "Can't ask to maximize");
         assert_eq!(
             one(Effects { suppress_event: Some("activate activatefocus".into()), ..Effects::default() }),
             "Can't ask to come to the front or take focus"

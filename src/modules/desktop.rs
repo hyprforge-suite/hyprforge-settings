@@ -2261,7 +2261,7 @@ impl DesktopModule {
                 ),
                 setting_row(
                     3,
-                    "Brightness only, no colour shift",
+                    "Brightness only, no color shift",
                     None,
                     toggle(profile.identity, scale)
                         .on_toggle(move |v| Message::ProfileToggled(i, Field::Identity, v)),

@@ -2617,7 +2617,7 @@ mod tests {
 
         let _ = module.update(Message::DeleteCancel);
         assert_eq!(module.shortcuts.len(), 1);
-        assert_eq!(module.pending_delete, None, "cancelling disarms the row");
+        assert_eq!(module.pending_delete, None, "canceling disarms the row");
 
         let _ = module.update(Message::Delete(0));
         let _ = module.update(Message::DeleteConfirm(0));

@@ -329,6 +329,9 @@ pub struct CatalogScreen<M: Catalogued> {
     pub(crate) xkb_scanned: bool,
     /// The Add a layout dialog, while it is open.
     pub(crate) layout_picker: Option<super::kb_layouts::LayoutPicker>,
+    /// The Other layouts dialog, while it is open: what the layout keys'
+    /// draft held when it opened, for its Cancel to put back.
+    pub(crate) layouts_dialog: Option<super::kb_layouts::LayoutsSnapshot>,
     /// The row a search result just opened on.
     pub(crate) highlight: Option<Highlighted<&'static str>>,
     /// An Apply that has been written to the file and is waiting to hear
@@ -450,6 +453,7 @@ impl<M: Catalogued> CatalogScreen<M> {
                 viewing: false,
                 xkb_scanned: false,
                 layout_picker: None,
+                layouts_dialog: None,
                 highlight: None,
                 writing: None,
                 reload_held: false,
@@ -631,6 +635,17 @@ impl<M: Catalogued> CatalogScreen<M> {
         self.has_changes() && self.changes().iter().any(|(key, _)| is(key))
     }
 
+    /// How many changes this page's own bar counts: every one but those of
+    /// the keys another page draws ([`Catalogued::elsewhere`]).
+    pub(crate) fn own_change_count(&self) -> usize {
+        if !self.has_changes() {
+            return 0;
+        }
+        let changes: Vec<(String, String)> =
+            self.changes().into_iter().filter(|(key, _)| !M::elsewhere().contains(&key.as_str())).collect();
+        Self::count(&changes)
+    }
+
     /// How many of `keys` would change on Apply: for a page that draws them
     /// among another module's rows and counts them in its own bar.
     pub(crate) fn changes_in(&self, keys: &[&str]) -> usize {
@@ -699,11 +714,18 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
         )
     }
 
+    /// This page's own changes: a key another page draws ([`Catalogued::elsewhere`])
+    /// is counted, applied and discarded there, never here — so this bar's
+    /// count is the dots on this page's rows.
     fn pending(&self) -> Option<crate::module::Pending<Message>> {
         if !self.has_changes() {
             return None;
         }
-        let changes = self.changes();
+        let changes: Vec<(String, String)> =
+            self.changes().into_iter().filter(|(key, _)| !M::elsewhere().contains(&key.as_str())).collect();
+        if changes.is_empty() {
+            return None;
+        }
         Some(crate::module::Pending {
             summary: hyprforge_ui::widgets::pending_label(Self::count(&changes)),
             // The line it will write is config: said only to someone who asked
@@ -756,7 +778,19 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                 if !self.staged.is_dirty() {
                     return Task::none();
                 }
-                let settings = self.staged.to_apply();
+                let mut settings = self.staged.to_apply();
+                // What another page draws waits for that page's Apply: the
+                // stored value goes out with this write, not the draft's.
+                let applied = self.staged.applied();
+                for key in M::elsewhere() {
+                    match applied.get(key) {
+                        Some(value) => settings.set(key, value.clone()),
+                        None => settings.clear(key),
+                    }
+                }
+                if &settings == applied {
+                    return Task::none();
+                }
                 self.write(settings)
             }
             Message::ApplyKeys(keys) => {
@@ -794,9 +828,22 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                 Task::none()
             }
             Message::DiscardDrafts => {
+                // What another page draws and is waiting there stays waiting.
+                let kept: Vec<(&'static str, Option<hyprforge_core::hlconfig::Value>)> =
+                    M::elsewhere().iter().map(|key| (*key, self.staged.draft().get(key).cloned())).collect();
                 self.staged.discard();
-                self.drafts.clear();
-                self.draft_errors.clear();
+                if kept.iter().any(|(key, value)| self.staged.applied().get(key) != value.as_ref()) {
+                    self.staged.edit(|draft| {
+                        for (key, value) in kept {
+                            match value {
+                                Some(value) => draft.set(key, value),
+                                None => draft.clear(key),
+                            }
+                        }
+                    });
+                }
+                self.drafts.retain(|key, _| M::elsewhere().contains(key));
+                self.draft_errors.retain(|key, _| M::elsewhere().contains(key));
                 self.failure = None;
                 self.rebuild_choices();
                 Task::none()
@@ -835,6 +882,10 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
                 // typed in it is not kept across a visit elsewhere.
                 if !on {
                     self.layout_picker = None;
+                    // Leaving is the Other layouts dialog's Cancel.
+                    if let Some(snapshot) = self.layouts_dialog.take() {
+                        self.put_back(snapshot);
+                    }
                 }
                 if opened && M::READS_DEVICES {
                     Task::perform(read_plugged(), Message::PluggedRead)
@@ -1021,14 +1072,33 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
     }
 
     fn view(&self, scale: FontScale) -> Element<'_, Message> {
+        self.view_with(scale, |message| message, Vec::new(), None)
+    }
+}
+
+impl<M: Catalogued> CatalogScreen<M> {
+    /// The page, with rows another module draws on it: `into` puts each
+    /// list at the start of the category with that key, and `tail` is a group of
+    /// its own after the last category — its label, its help and its rows.
+    /// Both are filtered by this page's filter text by whoever made them
+    /// (it is [`Self::filter_text`]), and they count as rows when nothing else
+    /// matches. `wrap` is how this module's messages reach the page's owner:
+    /// what Advanced draws is two modules' rows in one column.
+    pub(crate) fn view_with<'a, O: Clone + 'a>(
+        &'a self,
+        scale: FontScale,
+        wrap: fn(Message) -> O,
+        mut into: Vec<(&'static str, Vec<Element<'a, O>>)>,
+        tail: Option<(&'static str, &'static str, Vec<Element<'a, O>>)>,
+    ) -> Element<'a, O> {
         if let Some(review) = &self.import_review {
-            return self.import_view(review, scale);
+            return self.import_view(review, scale).map(wrap);
         }
 
         let mut content = column![].spacing(spacing::LG).width(Length::Fill);
 
         if let Some(notice) = setup_notice(&self.config, M::SUBJECT, scale) {
-            content = content.push(notice);
+            content = content.push(notice.map(wrap));
         }
         if let Some(reason) = &self.store_unreadable {
             content = content.push(section(
@@ -1074,7 +1144,7 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
 
         content = content.push(
             text_field("Filter settings…", &self.filter, ControlWidth::L, scale)
-                .on_input(Message::FilterChanged),
+                .on_input(move |typed| wrap(Message::FilterChanged(typed))),
         );
 
         let mut any_row = false;
@@ -1082,7 +1152,12 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
             let rows: Vec<&'static Setting> = M::catalog().in_category(category.key)
                 .filter(|s| !M::elsewhere().contains(&s.key) && self.matches_filter(s))
                 .collect();
-            if rows.is_empty() {
+            let extra = into
+                .iter()
+                .position(|(key, _)| *key == category.key)
+                .map(|at| into.remove(at).1)
+                .unwrap_or_default();
+            if rows.is_empty() && extra.is_empty() {
                 continue;
             }
             any_row = true;
@@ -1091,19 +1166,28 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
             let filtering = !self.filter.trim().is_empty();
             let (common, rare): (Vec<&'static Setting>, Vec<&'static Setting>) =
                 rows.into_iter().partition(|s| filtering || !setting_rows::is_rare(s.key));
-            let common: Vec<Element<'_, Message>> =
-                common.into_iter().enumerate().map(|(i, setting)| self.setting_row(setting, i, scale)).collect();
-            let rare: Vec<Element<'_, Message>> =
-                rare.into_iter().enumerate().map(|(i, setting)| self.setting_row(setting, i, scale)).collect();
+            // Another module's rows lead the everyday ones — the row someone came
+            // to this group for — and never sit in the More fold.
+            let common: Vec<Element<'a, O>> = extra.into_iter().chain(
+                common.into_iter().enumerate().map(|(i, setting)| self.setting_row(setting, i, scale).map(wrap)),
+            ).collect();
+            let rare: Vec<Element<'a, O>> =
+                rare.into_iter().enumerate().map(|(i, setting)| self.setting_row(setting, i, scale).map(wrap)).collect();
             content = content.push(setting_rows::category_group_with_more(
                 category.label,
                 category.help,
                 common,
                 rare,
                 self.more_open.contains(category.key),
-                Message::MoreToggled(category.key),
+                wrap(Message::MoreToggled(category.key)),
                 scale,
             ));
+        }
+        if let Some((label, help, rows)) = tail {
+            if !rows.is_empty() {
+                any_row = true;
+                content = content.push(setting_rows::category_group_with_more(label, help, rows, Vec::new(), false, wrap(Message::ParseDrafts), scale));
+            }
         }
 
         if !any_row {
@@ -1129,6 +1213,12 @@ impl<M: Catalogued> SettingsModule for CatalogScreen<M> {
         // No scrollable of its own: the shell owns the page's one scroll
         // area, and a second one inside it scrolled the page twice.
         container(content).padding(spacing::LG).width(Length::Fill).into()
+    }
+
+    /// What is typed in the page's filter, for the rows another module
+    /// draws on it ([`Self::view_with`]).
+    pub(crate) fn filter_text(&self) -> &str {
+        &self.filter
     }
 }
 

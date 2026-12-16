@@ -22,7 +22,7 @@ use crate::states::plural;
 #[cfg(test)]
 use crate::states::Reading;
 use hyprforge_core::hlconfig::import::Live;
-use hyprforge_core::hlconfig::{Catalog, Settings};
+use hyprforge_core::hlconfig::{Catalog, Settings, Value};
 use hyprforge_core::lua_setup::{Placement, SetupError, SetupPlan};
 use hyprforge_input::catalog::{self, CATALOG};
 #[cfg(test)]
@@ -30,7 +30,7 @@ use hyprforge_input::devices::Plugged;
 use hyprforge_ui::density::ControlWidth;
 use hyprforge_ui::theme::{spacing, FontScale};
 use hyprforge_ui::widgets::{
-    config_line, dropdown, hint_text, picker_list, search_field, secondary_button, section_heading, setting_list,
+    config_line, dropdown, hint_text, picker_list, search_field, secondary_button, section_heading, setting_list, toggle,
     FormDialog, LinkRow, PickerChoice, SettingRow, PICKER_LIST_HEIGHT_BASE,
 };
 use iced::widget::{column, container};
@@ -47,6 +47,12 @@ pub struct Input;
 /// parse. Apply never writes over it.
 const UNREADABLE: &str = "Couldn't read your keyboard and mouse settings";
 
+/// The mouse's acceleration: a switch here, though the key has three values.
+const ACCELERATION: &str = "input:accel_profile";
+
+/// The first view's row for the layouts after the first, and its dialog's title.
+const OTHER_LAYOUTS: &str = "Other layouts";
+
 /// The row over a config Hyprland cannot take these settings through.
 const NOT_IN_USE: &str = "Hyprland isn't using these settings yet";
 
@@ -55,6 +61,12 @@ impl Catalogued for Input {
     const STORE: &'static str = "input.toml";
     const READS_DEVICES: bool = true;
     const PLAIN_SLIDERS: bool = true;
+
+    /// Focus follows the pointer, and the long tail that was Fine-tuning:
+    /// drawn on Advanced, among System's rows ([`placement::ON_ADVANCED`]).
+    fn elsewhere() -> &'static [&'static str] {
+        placement::ON_ADVANCED.as_slice()
+    }
 
     fn catalog() -> &'static Catalog {
         &CATALOG
@@ -230,22 +242,46 @@ impl InputModule {
     /// Whether a change waiting — a staged difference or typed text — is on
     /// More keyboard and mouse settings: the dot on the link to it.
     ///
-    /// `kb_layout` is the one key on both: its first layout is the first page's
-    /// row and every other layout is the second's, so a change to it lights the
-    /// dot only when the *other* layouts are what changed.
+    /// `kb_variant` is the one key on both: the first layout's variant is the
+    /// second page's Layout variant, and every other layout's is in the first
+    /// page's Other layouts. A change to it lights the dot only when the
+    /// *first* layout's variant is what changed.
     pub(crate) fn more_page_has_changes(&self) -> bool {
-        self.any_change_where(|key| key != kb::LAYOUT && placement::input_place(key, &self.plugged).page == Page::MoreKeyboardAndMouse)
-            || self.other_layouts_changed()
+        self.any_change_where(|key| {
+            key != kb::VARIANT && placement::input_place(key, &self.plugged).page == Page::MoreKeyboardAndMouse
+        }) || self.first_variant_changed()
+    }
+
+    /// The layouts `settings` makes, each with its variant: a key it does not
+    /// hold is what Hyprland runs, as the rows show it. A draft that changes
+    /// only the variant holds no layout of its own.
+    fn layouts_in(&self, settings: &Settings) -> kb::Layouts {
+        let text = |key: &str| {
+            settings
+                .get(key)
+                .and_then(|v| v.as_text().map(str::to_string))
+                .or_else(|| self.live.get(key).and_then(|l| l.value.as_text().map(str::to_string)))
+                .unwrap_or_default()
+        };
+        kb::Layouts::parse(&text(kb::LAYOUT), &text(kb::VARIANT))
+    }
+
+    /// The layouts as stored, each with its variant.
+    fn stored_layouts(&self) -> kb::Layouts {
+        self.layouts_in(self.staged.applied())
     }
 
     /// Whether the layouts after the first differ from what is stored, each
-    /// with its variant.
+    /// with its variant: the dot on Other layouts.
     fn other_layouts_changed(&self) -> bool {
-        let of = |s: &Settings| {
-            let text = |key: &str| s.get(key).and_then(|v| v.as_text()).unwrap_or_default().to_string();
-            kb::Layouts::parse(&text(kb::LAYOUT), &text(kb::VARIANT))
-        };
-        self.store_unreadable.is_none() && of(self.staged.draft()).others() != of(self.staged.applied()).others()
+        self.store_unreadable.is_none() && self.layouts_in(self.staged.draft()).others() != self.stored_layouts().others()
+    }
+
+    /// Whether the first layout's variant differs from what is stored.
+    fn first_variant_changed(&self) -> bool {
+        // No layout at all is a first layout with no variant.
+        let first = |l: kb::Layouts| l.first().map(|(_, v)| v.clone()).unwrap_or_default();
+        self.store_unreadable.is_none() && first(self.layouts_in(self.staged.draft())) != first(self.stored_layouts())
     }
 
     /// While the config is not a Lua one nothing runs what is written: one row
@@ -271,8 +307,9 @@ impl InputModule {
     fn placed_row(&self, key: &'static str, index: usize, scale: FontScale, now: Instant) -> Option<Element<'_, Message>> {
         let setting = CATALOG.settings.iter().find(|s| s.key == key)?;
         let mut rows = self.rows();
-        // A row is put back by choosing its value; "Reset" is Fine-tuning's.
-        rows.show_reset = placement::input_place(key, &self.plugged).section == Some(Section::FineTuning);
+        // A row is put back by choosing its value; "Reset" is Advanced's, as
+        // it is for every row of System's there.
+        rows.show_reset = placement::input_place(key, &self.plugged).page == Page::Advanced;
         let row = rows.row(setting, index, scale);
         Some(self.outlined(row, key, now))
     }
@@ -292,6 +329,7 @@ impl InputModule {
             kb::LAYOUT => vec![self.outlined(self.keyboard_layout_row(index, scale), key, now)],
             kb::VARIANT => self.layout_rows(index, scale, now),
             kb::OPTIONS => self.option_rows(index, scale, now),
+            ACCELERATION => vec![self.outlined(self.acceleration_row(index, scale), key, now)],
             _ => self.placed_row(key, index, scale, now).into_iter().collect(),
         }
     }
@@ -305,6 +343,41 @@ impl InputModule {
             rows.extend(self.rows_for_key(key, at, scale, now));
         }
         rows
+    }
+
+    /// Speed up with faster movement: `accel_profile` as a switch. Off is
+    /// `flat`; on is whatever else the key held — `adaptive`, or the device's
+    /// own default, which for a mouse is adaptive — and "Default / Adaptive /
+    /// Flat" was a choice between two names for the same thing and its
+    /// opposite.
+    ///
+    /// Turned back on, the row goes back to what is stored if that was on,
+    /// so off-then-on is no change; else it stops writing the key, unless
+    /// the person's own config is what turned it off — then only writing
+    /// `adaptive` over it turns it on.
+    fn acceleration_row(&self, index: usize, scale: FontScale) -> Element<'_, Message> {
+        let Some(setting) = catalog::get(ACCELERATION) else { return column![].into() };
+        let mut rows = self.rows();
+        rows.show_reset = false;
+        let (current, source) = rows.effective(setting);
+        let on = current.as_text() != Some("flat");
+        let back_on = self.acceleration_on();
+        let control = toggle(on, scale)
+            .on_toggle(move |on| if on { back_on.clone() } else { Message::Set(ACCELERATION, Value::Text("flat".to_string())) })
+            .into();
+        rows.wrap_noted(setting, &current, control, source, rows.owns(ACCELERATION), index, scale, None)
+    }
+
+    /// What turning Speed up with faster movement on sends: see
+    /// [`Self::acceleration_row`].
+    fn acceleration_on(&self) -> Message {
+        let stored = self.staged.applied().get(ACCELERATION).and_then(|v| v.as_text().map(str::to_string));
+        let theirs_off = self.live.get(ACCELERATION).is_some_and(|l| l.set && l.value.as_text() == Some("flat"));
+        match stored {
+            Some(value) if value != "flat" => Message::Set(ACCELERATION, Value::Text(value)),
+            _ if theirs_off => Message::Set(ACCELERATION, Value::Text("adaptive".to_string())),
+            _ => Message::Reset(ACCELERATION),
+        }
     }
 
     // --- the keyboard's own rows ---------------------------------------------
@@ -329,21 +402,14 @@ impl InputModule {
         }
     }
 
-    /// "Also German, switch with Super + Space", for the first page's layout
-    /// row once there is a second layout.
-    fn also_note(&self) -> Option<String> {
-        let others: Vec<String> = self.layouts().others().iter().map(|(l, _)| self.layout_name(l)).collect();
-        kb::also_phrase(&others, self.switch_words().as_deref())
-    }
-
     /// Keyboard layout, on the first page: the **first** layout, by its name.
-    /// The others are More keyboard and mouse settings' rows, and this row
+    /// The others are the Other layouts row under it, and this row
     /// only says they are there. With no list of layouts to choose from (the
     /// rules not read yet, or unreadable) it is the catalogue's own text
     /// field, as it has always been — holding the whole list.
     fn keyboard_layout_row(&self, index: usize, scale: FontScale) -> Element<'_, Message> {
         let mut rows = self.rows();
-        // Put back by choosing, as every row above Fine-tuning is.
+        // Put back by choosing, as every row on these two pages is.
         rows.show_reset = false;
         let (Some(setting), Some(known)) = (catalog::get(kb::LAYOUT), self.choices.get(kb::LAYOUT)) else {
             // No list to choose from (or, impossibly, no such key): the text field.
@@ -357,14 +423,16 @@ impl InputModule {
         let options = options_including(known, &first);
         let selected = options.iter().find(|c| c.value == first).cloned();
         let control = dropdown(options, selected, |c: DynChoice| Message::Keyboard(Edit::FirstLayout(c.value)), ControlWidth::M, scale);
-        rows.wrap_noted(setting, &current, control, source, rows.owns(kb::LAYOUT), index, scale, self.also_note())
+        // The other layouts are the row under this one, which names them.
+        rows.wrap_noted(setting, &current, control, source, rows.owns(kb::LAYOUT), index, scale, None)
     }
 
-    /// One other layout's row: its name, its variant as the hint, and — while
-    /// the rules can be read — a quiet Remove at the right edge, where every
-    /// control is. Always drawn, not under the pointer: a keyboard reaches it.
-    fn other_layout_row(&self, at: usize, code: &str, variant: &str, removable: bool, scale: FontScale, now: Instant) -> Element<'_, Message> {
-        let mut line = SettingRow::new(self.layout_name(code), scale);
+    /// One other layout's row in the Other layouts dialog: its name, its
+    /// variant as the hint, the dot while it is not stored, and a quiet Remove
+    /// at the right edge, where every control is. Always drawn, not under the
+    /// pointer: a keyboard reaches it.
+    fn other_layout_row(&self, at: usize, code: &str, variant: &str, waiting: bool, scale: FontScale, now: Instant) -> Element<'_, Message> {
+        let mut line = SettingRow::new(self.layout_name(code), scale).waiting(waiting);
         let mut lines: Vec<Element<'_, Message>> = Vec::new();
         if !variant.is_empty() {
             let words = self
@@ -382,48 +450,37 @@ impl InputModule {
         if !lines.is_empty() {
             line = line.hint(column(lines).spacing(2.0));
         }
-        if removable {
-            line = line.control(secondary_button("Remove").on_press(Message::Keyboard(Edit::RemoveLayout(at + 1))));
-        }
+        line = line.control(secondary_button("Remove").on_press(Message::Keyboard(Edit::RemoveLayout(at + 1))));
         let others = self.layouts().others().len();
         let id = kb::ROW_OTHER.get(at).copied().unwrap_or(kb::ROW_ADD);
         let newest = at + 1 == others && reveal::is_outlined(&self.highlight, kb::ROW_NEWEST, now);
         reveal::outline(line.into(), newest || reveal::is_outlined(&self.highlight, id, now))
     }
 
-    /// Layout variant (the first layout's), Other layouts with its Add a
-    /// layout, then each other layout directly under it: the rows
-    /// `kb_variant` is drawn as.
+    /// Layout variant, the first layout's: the row `kb_variant` is drawn as
+    /// on More keyboard and mouse settings. The other layouts, each with its
+    /// variant, are the first view's Other layouts and its dialog.
     ///
     /// The lists as stored are shown as XKB reads them and **never rewritten
     /// by being drawn**: a variant list that does not line up is read by
     /// position, and what is on screen is what it means.
     ///
-    /// Rules that could not be read are **one row saying so**; the other
-    /// layouts in the file are still listed (by their code when there are no
-    /// words for it), and nothing here can be pressed.
+    /// Rules that could not be read draw nothing here: the first view's Other
+    /// layouts row says so, and there is no list to choose a variant from.
     fn layout_rows(&self, index: usize, scale: FontScale, now: Instant) -> Vec<Element<'_, Message>> {
         let Some(variant_setting) = catalog::get(kb::VARIANT) else { return Vec::new() };
         let mut rows = self.rows();
         rows.show_reset = false;
         let mut out: Vec<Element<'_, Message>> = Vec::new();
-        let layouts = self.layouts();
         if self.rules_unreadable() {
-            out.push(self.outlined(SettingRow::new("Couldn't read the keyboard list", scale).into(), kb::ROW_ADD, now));
-            for (at, (code, variant)) in layouts.others().iter().enumerate() {
-                out.push(self.other_layout_row(at, code, variant, false, scale, now));
-            }
             return out;
         }
         if self.installed.xkb.layouts.is_empty() {
-            // Not read yet: the catalogue's text field, as before, and the button
-            // that cannot be pressed until there is a list to choose from.
+            // Not read yet: the catalogue's text field, as before.
             out.push(self.outlined(rows.row(variant_setting, index, scale), kb::VARIANT, now));
-            let add = SettingRow::new("Other layouts", scale).control(secondary_button("Add a layout"));
-            out.push(self.outlined(add.into(), kb::ROW_ADD, now));
             return out;
         }
-        let first_variant = layouts.first().map(|(_, v)| v.clone()).unwrap_or_default();
+        let first_variant = self.layouts().first().map(|(_, v)| v.clone()).unwrap_or_default();
         // The first layout's variants, and Default. A stored variant the list
         // does not have is shown as itself, and a layout with none is offered
         // no row.
@@ -439,19 +496,37 @@ impl InputModule {
             let row = rows.wrap_noted(variant_setting, &current, control, source, rows.owns(kb::VARIANT), index, scale, None);
             out.push(self.outlined(row, kb::VARIANT, now));
         }
-        // XKB has four groups: at four, Add is drawn and cannot be pressed, and
-        // the row says why.
-        let mut add = SettingRow::new("Other layouts", scale);
-        if layouts.has_room() {
-            add = add.control(secondary_button("Add a layout").on_press(Message::Keyboard(Edit::OpenPicker)));
-        } else {
-            add = add.control(secondary_button("Add a layout")).hint(hint_text("Four layouts is the most", scale));
-        }
-        out.push(self.outlined(add.into(), kb::ROW_ADD, now));
-        for (at, (code, variant)) in layouts.others().iter().enumerate() {
-            out.push(self.other_layout_row(at, code, variant, true, scale, now));
-        }
         out
+    }
+
+    /// Other layouts, on the first view under Keyboard layout: one row
+    /// however many there are, so adding one never pushes the rows below it
+    /// down. Its hint names them; its button is Add a layout while there are
+    /// none (the picker alone) and Change once there are (the Other layouts
+    /// dialog, where each has its Remove). The dot while the list differs
+    /// from what is stored.
+    fn other_layouts_row(&self, scale: FontScale, now: Instant) -> Element<'_, Message> {
+        let mut line = SettingRow::new(OTHER_LAYOUTS, scale).waiting(self.other_layouts_changed());
+        let names: Vec<String> = self.layouts().others().iter().map(|(code, _)| self.layout_name(code)).collect();
+        if self.rules_unreadable() {
+            // Named by code where there are no words for them, and nothing to press.
+            let mut said = "Couldn't read the keyboard list".to_string();
+            if let Some(names) = kb::others_phrase(&names, None) {
+                said = format!("{names} \u{b7} {said}");
+            }
+            line = line.hint(hint_text(said, scale)).control(secondary_button(if names.is_empty() { "Add a layout" } else { "Change" }));
+            return self.outlined(line.into(), kb::ROW_ADD, now);
+        }
+        let read = !self.installed.xkb.layouts.is_empty();
+        if names.is_empty() {
+            let button = secondary_button("Add a layout").on_press_maybe(read.then_some(Message::Keyboard(Edit::OpenPicker)));
+            line = line.control(button);
+        } else {
+            line = line
+                .hint(hint_text(kb::others_phrase(&names, self.switch_words().as_deref()).unwrap_or_default(), scale))
+                .control(secondary_button("Change").on_press_maybe(read.then_some(Message::Keyboard(Edit::OpenLayouts))));
+        }
+        self.outlined(line.into(), kb::ROW_ADD, now)
     }
 
     /// Switch layouts with (only with two or more layouts), Caps Lock key and
@@ -505,10 +580,14 @@ impl InputModule {
         out
     }
 
-    /// Keyboard and mouse: the two links under the title, a gap, then the
-    /// everyday rows — the layout, the pointer's speed, and the touchpad's
-    /// four (a computer with no touchpad has the wheel and the buttons in
-    /// their place). `gestures` is how many are set, for the first link.
+    /// Keyboard and mouse: the everyday rows in three labelled lists, the
+    /// way a person comes to the page — the keyboard (its layout, and the
+    /// others), the pointer's speed, then the touchpad (its four, and the link
+    /// to its gestures) — and the link to everything else last. A computer
+    /// known to have no touchpad has one list for the mouse instead, with the
+    /// wheel and the buttons after the speed, and no gestures link. Not known
+    /// is not absent: those draw the laptop's page. `gestures` is how many are
+    /// set, for the gestures link.
     ///
     /// No filter, no import button, no caption: whatever else there is lives
     /// on More keyboard and mouse settings.
@@ -525,10 +604,23 @@ impl InputModule {
         let mut blocks: Vec<Element<'_, Message>> = Vec::new();
         blocks.extend(self.failure_row(scale));
         blocks.extend(self.setup_row(scale));
-        let mut links: Vec<Element<'_, Message>> = Vec::new();
-        // A touchpad that is known not to be there has no gestures to set.
-        // Not known is not absent: the link stays.
-        if !placement::known_to_have_no_touchpad(&self.plugged) {
+        let no_touchpad = placement::known_to_have_no_touchpad(&self.plugged);
+        let (mut keyboard, mut pointer, mut touchpad) = (Vec::new(), Vec::new(), Vec::new());
+        for key in placement::drawn_keys(Page::KeyboardAndMouse, None, &self.plugged) {
+            let list = if key.starts_with("input:kb_") {
+                &mut keyboard
+            } else if key.starts_with("input:touchpad:") {
+                &mut touchpad
+            } else {
+                &mut pointer
+            };
+            let at = list.len();
+            list.extend(self.rows_for_key(key, at, scale, now));
+            if key == kb::LAYOUT {
+                keyboard.push(self.other_layouts_row(scale, now));
+            }
+        }
+        if !no_touchpad {
             // The dot while a gesture waits for Apply: its draft is the gestures
             // page's own, and this link is the way to it.
             let mut link = LinkRow::new(Page::TouchpadGestures.title(), Message::Open(Page::TouchpadGestures), scale)
@@ -536,24 +628,33 @@ impl InputModule {
             if gestures > 0 {
                 link = link.value(plural(gestures as u64, "gesture"));
             }
-            links.push(link.into());
+            touchpad.push(link.into());
         }
-        links.push(
-            LinkRow::new(Page::MoreKeyboardAndMouse.title(), Message::Open(Page::MoreKeyboardAndMouse), scale)
-                // Only a change that is *on* that page: one on this page is
-                // already this page's bar. (The one bar counts both.)
-                .waiting(self.more_page_has_changes())
-                .into(),
+        let pointer_label = if no_touchpad { "Mouse" } else { "Mouse and touchpad" };
+        for (label, list) in [("Keyboard", keyboard), (pointer_label, pointer), ("Touchpad", touchpad)] {
+            if !list.is_empty() {
+                blocks.push(column![section_heading(label, scale), setting_list(list)].spacing(spacing::SM).into());
+            }
+        }
+        blocks.push(
+            setting_list(vec![LinkRow::new(
+                Page::MoreKeyboardAndMouse.title(),
+                Message::Open(Page::MoreKeyboardAndMouse),
+                scale,
+            )
+            // Only a change that is *on* that page: one on this page is
+            // already this page's bar. (The one bar counts both.)
+            .waiting(self.more_page_has_changes())
+            .into()])
+            .into(),
         );
-        blocks.push(setting_list(links).into());
-        blocks.push(setting_list(self.placed_rows(Page::KeyboardAndMouse, None, scale, now)).into());
         stacked_lists(blocks, scale)
     }
 
     /// More keyboard and mouse settings: a section for each device that is
-    /// not known to be absent, then Fine-tuning with every key placed
-    /// nowhere else. Generated from the catalogue (`placement.rs`): this has
-    /// no row of its own.
+    /// not known to be absent. Generated from the catalogue (`placement.rs`):
+    /// this has no row of its own. The long tail that was its Fine-tuning is
+    /// Advanced's ([`Self::advanced_rows`]).
     pub(crate) fn more_page(&self, scale: FontScale, now: Instant) -> Element<'_, Message> {
         if let Some(unreadable) = self.unreadable_row(scale) {
             return stacked_lists(vec![unreadable], scale);
@@ -579,6 +680,30 @@ impl InputModule {
             .into(),
         );
         stacked_lists(blocks, scale)
+    }
+
+    /// The rows Advanced draws for this module in `section` — Focus follows
+    /// the pointer among its Behaviour rows, or its Keyboard and mouse group —
+    /// narrowed by what is typed in Advanced's filter, as its own rows are.
+    /// Over an `input.toml` that will not parse, the group is the one row
+    /// saying so and Behaviour has none: nothing here can be applied.
+    pub(crate) fn advanced_rows(&self, section: Section, filter: &str, scale: FontScale, now: Instant) -> Vec<Element<'_, Message>> {
+        if let Some(why) = &self.store_unreadable {
+            if section != Section::FineTuning {
+                return Vec::new();
+            }
+            return vec![SettingRow::new(UNREADABLE, scale).hint(hint_text(why.clone(), scale)).into()];
+        }
+        let mut out = Vec::new();
+        for key in placement::drawn_keys(Page::Advanced, Some(section), &self.plugged) {
+            let Some(setting) = catalog::get(key) else { continue };
+            if !super::catalog_screen::matches_filter(filter, setting) {
+                continue;
+            }
+            let at = out.len();
+            out.extend(self.placed_row(key, at, scale, now));
+        }
+        out
     }
 
     /// What the search can bring into view on the two pages: every key the
@@ -611,7 +736,7 @@ impl InputModule {
             let entries = self.entries_for(std::iter::once(setting), |s| vec![Message::Highlight(s.key)]);
             all.extend(entries.into_iter().map(|entry| (place.page, entry)));
         }
-        all.extend(self.keyboard_search_entries().into_iter().map(|e| (Page::MoreKeyboardAndMouse, e)));
+        all.extend(self.keyboard_search_entries());
         all
     }
 
@@ -625,9 +750,10 @@ impl InputModule {
         self.choices.contains_key(kb::VARIANT) || self.layouts().first().is_some_and(|(_, v)| !v.is_empty())
     }
 
-    /// The search entries for the rows made of a part of one key's value.
-    /// They report what is **applied**, like every entry.
-    fn keyboard_search_entries(&self) -> Vec<SearchEntry<Message>> {
+    /// The search entries for the rows made of a part of one key's value,
+    /// each with the page it is on: Other layouts the first view's, the option
+    /// rows the second's. They report what is **applied**, like every entry.
+    fn keyboard_search_entries(&self) -> Vec<(Page, SearchEntry<Message>)> {
         let applied = self.staged.applied();
         let text = |key: &str| applied.get(key).and_then(|v| v.as_text()).unwrap_or_default().to_string();
         let stored_layouts = kb::Layouts::parse(&text(kb::LAYOUT), &text(kb::VARIANT));
@@ -636,13 +762,13 @@ impl InputModule {
         let mut out = Vec::new();
 
         let others: Vec<String> = stored_layouts.others().iter().map(|(l, _)| self.layout_name(l)).collect();
-        out.push(SearchEntry {
-            label: "Other layouts",
+        out.push((Page::KeyboardAndMouse, SearchEntry {
+            label: OTHER_LAYOUTS,
             key: kb::LAYOUT,
             value: (!others.is_empty()).then(|| stored_layouts.join().0),
             shown: (!others.is_empty()).then(|| others.join(", ")),
             reveal: vec![Message::Highlight(kb::ROW_ADD)],
-        });
+        }));
         let live_two = self.layouts().list.len() >= 2;
         for (group, label, id) in [
             (KbGroup::Switch, "Switch layouts with", kb::ROW_SWITCH),
@@ -661,7 +787,7 @@ impl InputModule {
                     Some(codes.iter().map(|c| kb::option_words(group, c, known)).collect::<Vec<_>>().join(", ")),
                 ),
             };
-            out.push(SearchEntry { label, key: kb::OPTIONS, value, shown, reveal: vec![Message::Highlight(id)] });
+            out.push((Page::MoreKeyboardAndMouse, SearchEntry { label, key: kb::OPTIONS, value, shown, reveal: vec![Message::Highlight(id)] }));
         }
         out
     }
@@ -670,7 +796,39 @@ impl InputModule {
 
     /// Whether the Add a layout dialog is open. The shell reads this on every key.
     pub(crate) fn dialog_open(&self) -> bool {
-        self.layout_picker.is_some()
+        self.layout_picker.is_some() || self.layouts_dialog.is_some()
+    }
+
+    /// Other layouts: Add a layout first, then each other layout with its
+    /// variant and a Remove — the list grows at its end, under the button,
+    /// so nothing moves under the pointer. What is added or removed here
+    /// waits for Apply like any other change, and Cancel puts the layouts
+    /// back as they were when it opened. Done is pressable once something
+    /// changed. Add a layout opens the picker over it; the picker's Add and
+    /// Cancel come back here.
+    fn layouts_card(&self, scale: FontScale) -> Option<OpenDialog<'_, Message>> {
+        let snapshot = self.layouts_dialog.as_ref()?;
+        let layouts = self.layouts();
+        let mut card = FormDialog::new(OTHER_LAYOUTS, Message::Keyboard(Edit::LayoutsCancel));
+        let mut add = SettingRow::new("Add a layout", scale);
+        if layouts.has_room() {
+            add = add.control(secondary_button("Add").on_press(Message::Keyboard(Edit::OpenPicker)));
+        } else {
+            add = add.control(secondary_button("Add")).hint(hint_text("Four layouts is the most", scale));
+        }
+        card = card.row(add);
+        if layouts.others().is_empty() {
+            card = card.row(SettingRow::new("No other layouts", scale));
+        }
+        let stored = self.stored_layouts();
+        let now = Instant::now();
+        for (at, (code, variant)) in layouts.others().iter().enumerate() {
+            let waiting = !stored.others().iter().any(|(l, v)| l == code && v == variant);
+            card = card.row(self.other_layout_row(at, code, variant, waiting, scale, now));
+        }
+        let changed = self.layouts_snapshot() != *snapshot;
+        card = card.verb("Done", changed.then_some(Message::Keyboard(Edit::LayoutsDone)));
+        Some(OpenDialog::new(card))
     }
 
     /// Add a layout: a search field, then every layout the machine's rules
@@ -683,7 +841,9 @@ impl InputModule {
     /// text is a [`Typed`]. Enter is the shell's, and does Add only while one
     /// is chosen.
     pub(crate) fn dialog(&self, scale: FontScale, names: bool) -> Option<OpenDialog<'_, Message>> {
-        let picker = self.layout_picker.as_ref()?;
+        let Some(picker) = self.layout_picker.as_ref() else {
+            return self.layouts_card(scale);
+        };
         let entries = self.picker_list();
         let shown = kb::matching(&entries, &picker.search);
         let chosen = |e: &kb::LayoutChoice| picker.chosen.as_ref().is_some_and(|(l, v)| *l == e.layout && *v == e.variant);
@@ -763,6 +923,9 @@ pub(crate) enum InputFixture {
     /// Two layouts with a third added, a Caps Lock key chosen and a Compose
     /// key: waiting for Apply.
     LayoutsDraft,
+    /// The Other layouts dialog over two layouts, French added in it and
+    /// waiting.
+    OtherLayouts,
     /// The Add a layout dialog, nothing typed.
     AddLayout,
     /// The Add a layout dialog after "ger" was typed.
@@ -832,7 +995,7 @@ impl InputModule {
             s
         };
         match fixture {
-            InputFixture::TwoLayouts | InputFixture::LayoutsDraft => {
+            InputFixture::TwoLayouts | InputFixture::LayoutsDraft | InputFixture::OtherLayouts => {
                 self.staged = crate::staged::Staged::new(stored("us,de", ",neo", "grp:win_space_toggle"));
             }
             InputFixture::HandWritten => {
@@ -888,6 +1051,12 @@ impl InputModule {
                 let _ = self.update(Message::Keyboard(Edit::Confirm));
                 let _ = self.update(Message::Keyboard(Edit::Option(KbGroup::Caps, kb::Pick::Code("caps:escape".into()))));
                 let _ = self.update(Message::Keyboard(Edit::Option(KbGroup::Compose, kb::Pick::Code("compose:ralt".into()))));
+            }
+            InputFixture::OtherLayouts => {
+                let _ = self.update(Message::Keyboard(Edit::OpenLayouts));
+                let _ = self.update(Message::Keyboard(Edit::OpenPicker));
+                let _ = self.update(Message::Keyboard(Edit::Choose("fr".into(), "oss".into())));
+                let _ = self.update(Message::Keyboard(Edit::Confirm));
             }
             InputFixture::AddLayout | InputFixture::AddLayoutSearch | InputFixture::AddLayoutNothing => {
                 let _ = self.update(Message::Keyboard(Edit::OpenPicker));
@@ -1728,6 +1897,15 @@ mod tests {
         m.keyboard_and_mouse_page(FontScale::default(), gestures, false, Instant::now())
     }
 
+    /// The rows this module gives Advanced, Behaviour's then its own group's,
+    /// with nothing typed in Advanced's filter.
+    fn advanced(m: &InputModule) -> Element<'_, Message> {
+        let rows = |section| m.advanced_rows(section, "", FontScale::default(), Instant::now());
+        let mut all = rows(Section::Focus);
+        all.extend(rows(Section::FineTuning));
+        column(all).into()
+    }
+
     /// What `element` draws, at 100% in a window `w` by `h`: the pixels, for a
     /// test that asks whether two pages look different.
     fn pixels_of(element: Element<'_, Message>, w: f32, h: f32) -> Vec<u8> {
@@ -1836,7 +2014,7 @@ mod tests {
                 assert_eq!(placement::drawn_keys(Page::KeyboardAndMouse, None, &m.plugged).len(), 6, "{unknown:?}");
                 assert!(says(first(m, 0), "Tap to click"), "{unknown:?}");
                 assert!(says(first(m, 0), "Touchpad gestures"), "the link stays: {unknown:?}");
-                for section in ["Touchpad", "Touchscreen", "Drawing tablet and pen", "Fine-tuning"] {
+                for section in ["Touchpad", "Touchscreen", "Drawing tablet and pen"] {
                     assert!(says(more(m), section), "{section} while {unknown:?}");
                 }
             }
@@ -1878,57 +2056,85 @@ mod tests {
         });
     }
 
+    /// The owner's call, 2026-12-15: a slider with nothing beside it left a
+    /// person guessing where it was. Each says its value in words.
     #[test]
-    fn pointer_speed_is_a_slider_with_no_number_on_it() {
+    fn each_slider_says_its_value_in_words_and_pointer_speed_says_how_fast_not_a_number() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::Laptop);
-            assert!(says(first(m, 0), "Pointer speed"));
-            assert!(!says(first(m, 0), "0.00"), "no number beside it");
-            // The same row with numbers on is a slider showing one: the
-            // readout is what was taken away, not the slider.
+            assert!(says(first(m, 0), "Pointer speed") && says(first(m, 0), "Normal"));
+            assert!(!says(first(m, 0), "0.00"), "not a number");
+            // The same row with numbers on reads the number: the words are this page's.
             let mut numbers = m.rows();
             numbers.plain_sliders = false;
             let setting = catalog::get("input:sensitivity").unwrap();
             assert!(says(numbers.row(setting, 0, FontScale::default()), "0.00"));
-            // The drawing shows the keyboard's repeat sliders with none either.
-            let rate = catalog::get("input:repeat_rate").unwrap();
-            assert!(!says(m.rows().row(rate, 0, FontScale::default()), "25"));
-            // A whole number elsewhere keeps its number: it is its meaning.
-            let button = catalog::get("input:scroll_button").unwrap();
-            assert!(says(m.rows().row(button, 0, FontScale::default()), "0"));
+            let row = |key| m.rows().row(catalog::get(key).unwrap(), 0, FontScale::default());
+            assert!(says(row("input:repeat_rate"), "25 a second"));
+            assert!(says(row("input:repeat_delay"), "600 ms"));
+            assert!(says(row("input:scroll_factor"), "1\u{d7}"));
+            // A whole number with no words keeps its number: it is its meaning.
+            assert!(says(row("input:scroll_button"), "0"));
+            let words = |key, v| super::super::setting_rows::plain_readout(key, v).unwrap();
+            assert_eq!(words("input:sensitivity", -1.0), "Very slow");
+            assert_eq!(words("input:sensitivity", -0.3), "Slower");
+            assert_eq!(words("input:sensitivity", 0.3), "Faster");
+            assert_eq!(words("input:sensitivity", 1.0), "Very fast");
+            assert_eq!(words("input:touchpad:scroll_factor", 1.5), "1.5\u{d7}");
         });
     }
 
+    /// The owner's call, 2026-12-15: "Default / Adaptive / Flat" named the
+    /// same thing twice and its opposite. A switch: off is flat.
     #[test]
-    fn acceleration_reads_default_adaptive_flat() {
+    fn speeding_up_with_faster_movement_is_a_switch_and_off_then_on_is_no_change() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::Laptop);
-            for word in ["Default", "Adaptive", "Flat"] {
-                assert!(says(more(m), word), "{word}");
+            assert!(says(more(m), "Speed up with faster movement"));
+            for gone in ["Acceleration", "Default", "Adaptive", "Flat", "adaptive", "flat"] {
+                assert!(!says(more(m), gone), "{gone}");
             }
-            for raw in ["adaptive", "flat"] {
-                assert!(!says(more(m), raw), "{raw} is config");
-            }
+            assert!(m.pending().is_none());
+            let _ = m.update(Message::Set(ACCELERATION, Value::Text("flat".into())));
+            assert_eq!(m.staged.draft().get(ACCELERATION), Some(&Value::Text("flat".into())), "off writes flat");
+            // On again, with nothing stored: the key is not written at all.
+            assert!(matches!(m.acceleration_on(), Message::Reset(ACCELERATION)));
+            let _ = m.update(m.acceleration_on());
+            assert!(m.pending().is_none(), "back where it started");
+            // With "adaptive" stored, on again is that.
+            let mut stored = m.staged.applied().clone();
+            stored.set(ACCELERATION, Value::Text("adaptive".into()));
+            m.staged = crate::staged::Staged::new(stored);
+            let _ = m.update(Message::Set(ACCELERATION, Value::Text("flat".into())));
+            let _ = m.update(m.acceleration_on());
+            assert!(m.pending().is_none(), "off and on again is no change");
+            // Off in the person's own config and nothing of ours: only writing over it turns it on.
+            m.staged = crate::staged::Staged::new(Settings::default());
+            m.live.insert(ACCELERATION, live_value(ACCELERATION, Value::Text("flat".into()), true));
+            assert!(matches!(m.acceleration_on(), Message::Set(ACCELERATION, Value::Text(ref v)) if v == "adaptive"));
         });
     }
 
     #[test]
-    fn fine_tuning_is_the_last_section_and_holds_every_key_placed_nowhere_else() {
+    fn the_more_page_is_a_section_per_device_and_advanced_holds_every_key_placed_nowhere_else() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::EveryDevice);
             let heading = |page: Element<'_, Message>, text| y_of(page, text);
-            let order = ["Keyboard", "Mouse", "Touchpad", "Touchscreen", "Drawing tablet and pen", "Fine-tuning"];
+            let order = ["Keyboard", "Mouse", "Touchpad", "Touchscreen", "Drawing tablet and pen"];
             let ys: Vec<f32> = order.iter().map(|t| heading(more(m), t)).collect();
-            assert!(ys.windows(2).all(|w| w[0] < w[1]), "in this order, Fine-tuning last: {ys:?}");
+            assert!(ys.windows(2).all(|w| w[0] < w[1]), "in this order: {ys:?}");
+            assert!(!says(more(m), "Fine-tuning") && !says(more(m), "Layout rules"), "the long tail is Advanced's");
 
             let mut placed: Vec<&str> = placement::input_keys(Page::KeyboardAndMouse, None, &m.plugged);
-            for section in Section::ALL.iter().filter(|s| **s != Section::FineTuning) {
-                placed.extend(placement::input_keys(Page::MoreKeyboardAndMouse, Some(*section), &m.plugged));
+            for section in Section::ALL {
+                placed.extend(placement::input_keys(Page::MoreKeyboardAndMouse, Some(section), &m.plugged));
             }
-            let fine = placement::input_keys(Page::MoreKeyboardAndMouse, Some(Section::FineTuning), &m.plugged);
+            placed.extend(placement::input_keys(Page::Advanced, Some(Section::Focus), &m.plugged));
+            let fine = placement::input_keys(Page::Advanced, Some(Section::FineTuning), &m.plugged);
             let rest: Vec<&str> = CATALOG.settings.iter().map(|s| s.key).filter(|k| !placed.contains(k)).collect();
-            assert_eq!(fine, rest, "every key placed nowhere else, in catalogue order");
-            assert!(fine.contains(&"input:kb_rules") && fine.contains(&"input:resolve_binds_by_sym"));
+            assert_eq!(fine, rest, "every key placed nowhere else, in catalog order");
+            assert!(fine.contains(&"input:kb_rules") && fine.contains(&"input:kb_model"));
+            assert!(says(advanced(m), "Layout rules") && says(advanced(m), "Keyboard model") && says(advanced(m), "Focus follows the pointer"));
         });
     }
 
@@ -1939,7 +2145,7 @@ mod tests {
             for section in ["Touchpad", "Touchscreen", "Drawing tablet and pen"] {
                 assert!(!says(more(m), section), "{section} with nothing plugged in");
             }
-            assert!(says(more(m), "Keyboard") && says(more(m), "Mouse") && says(more(m), "Fine-tuning"));
+            assert!(says(more(m), "Keyboard") && says(more(m), "Mouse"));
             plugged(m, true, false, false);
             assert!(says(more(m), "Touchpad") && !says(more(m), "Touchscreen"));
             plugged(m, false, true, false);
@@ -1972,7 +2178,8 @@ mod tests {
                 let on_first = rows(Page::KeyboardAndMouse, &[None]);
                 let sections: Vec<Option<Section>> = Section::ALL.iter().map(|s| Some(*s)).collect();
                 let on_more = rows(Page::MoreKeyboardAndMouse, &sections);
-                assert_eq!(on_first + on_more, CATALOG.settings.len(), "the rows the two pages build are the catalogue, once");
+                let on_advanced = rows(Page::Advanced, &[Some(Section::Focus), Some(Section::FineTuning)]);
+                assert_eq!(on_first + on_more + on_advanced, CATALOG.settings.len(), "the rows the three pages build are the catalog, once");
             }
             plugged(m, false, false, false);
             let rows = |page, section| {
@@ -1982,7 +2189,9 @@ mod tests {
                     .count()
             };
             let drawn_here: usize = rows(Page::KeyboardAndMouse, None)
-                + Section::ALL.iter().map(|s| rows(Page::MoreKeyboardAndMouse, Some(*s))).sum::<usize>();
+                + Section::ALL.iter().map(|s| rows(Page::MoreKeyboardAndMouse, Some(*s))).sum::<usize>()
+                + rows(Page::Advanced, Some(Section::Focus))
+                + rows(Page::Advanced, Some(Section::FineTuning));
             let hidden = CATALOG
                 .settings
                 .iter()
@@ -2001,7 +2210,7 @@ mod tests {
                 "Import from Hyprland",
                 "Keyboard & pointer",
                 "Applies to every input device unless a per-device setting overrides it.",
-                "Only affects devices Hyprland recognises as touchpads.",
+                "Only affects devices Hyprland recognizes as touchpads.",
             ] {
                 assert!(!says(more(m), gone), "{gone:?} on More keyboard and mouse settings");
                 assert!(!says(first(m, 0), gone), "{gone:?} on Keyboard and mouse");
@@ -2048,17 +2257,32 @@ mod tests {
         });
     }
 
+    /// The owner's call, 2026-12-15: the page reads the way a person comes
+    /// to it — the keyboard, the pointer, the touchpad with its gestures —
+    /// each under its label, and the link to everything else last.
     #[test]
-    fn the_sub_page_links_lead_the_page_under_its_title() {
+    fn the_first_view_is_keyboard_then_pointer_then_touchpad_and_the_more_link_is_last() {
         with_temp_config(|m| {
             plugged(m, true, false, false);
-            let link = y_of(first(m, 2), "Touchpad gestures");
-            let more_link = y_of(first(m, 2), "More keyboard and mouse settings");
-            let layout = y_of(first(m, 2), "Keyboard layout");
-            assert!(link < more_link && more_link < layout, "links {link} {more_link}, then rows from {layout}");
-            // …and a gap clear of the rows under them.
-            let speed = y_of(first(m, 2), "Pointer speed");
-            assert!(layout - more_link > speed - layout, "the gap between the lists is wider than between rows");
+            let at = |text| y_of(first(m, 2), text);
+            let order = [
+                "Keyboard",
+                "Keyboard layout",
+                "Other layouts",
+                "Mouse and touchpad",
+                "Pointer speed",
+                "Touchpad",
+                "Tap to click",
+                "Right-click with two fingers",
+                "Touchpad gestures",
+                "More keyboard and mouse settings",
+            ];
+            let ys: Vec<f32> = order.iter().map(|t| at(t)).collect();
+            assert!(ys.windows(2).all(|w| w[0] < w[1]), "in this order: {:?}", order.iter().zip(&ys).collect::<Vec<_>>());
+            // A desk: one list for the mouse, and no touchpad's.
+            plugged(m, false, false, false);
+            assert!(says(first(m, 0), "Mouse") && !says(first(m, 0), "Mouse and touchpad") && !says(first(m, 0), "Touchpad"));
+            assert!(y_of(first(m, 0), "Swap left and right buttons") < y_of(first(m, 0), "More keyboard and mouse settings"));
         });
     }
 
@@ -2176,9 +2400,9 @@ mod tests {
             assert!(task.units() > 0, "reading the config is started");
             assert!(m.import_review.is_some());
             assert!(says(more(m), "Reading your Hyprland config\u{2026}"), "the review is drawn in place of the page");
-            assert!(!says(more(m), "Fine-tuning"));
+            assert!(!says(more(m), "Repeat delay"));
             let _ = m.update(Message::ImportCancel);
-            assert!(says(more(m), "Fine-tuning"));
+            assert!(says(more(m), "Repeat delay"));
         });
     }
 
@@ -2199,7 +2423,7 @@ mod tests {
     }
 
     #[test]
-    fn no_row_above_fine_tuning_offers_reset_and_fine_tuning_keeps_it() {
+    fn no_row_on_the_two_pages_offers_reset_and_advanceds_keep_it() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::Laptop);
             let _ = m.update(Message::Set("input:touchpad:tap_to_click", Value::Bool(false)));
@@ -2207,18 +2431,43 @@ mod tests {
             assert!(!says(first(m, 0), "Reset"), "a row is put back by choosing its value");
             assert!(!says(more(m), "Reset"));
             let _ = m.update(Message::Set("input:kb_rules", Value::Text("evdev".into())));
-            assert!(says(more(m), "Reset"), "Fine-tuning's rows keep it");
+            assert!(says(advanced(m), "Reset"), "Advanced's rows keep it, as System's there do");
+        });
+    }
+
+    /// What Advanced draws is counted, applied and discarded there: this
+    /// module's own bar is the two pages' rows, and an Apply here leaves a
+    /// change waiting on Advanced exactly where it is.
+    #[test]
+    fn a_change_on_advanced_is_not_this_bars_and_an_apply_here_leaves_it_waiting() {
+        with_temp_config(|m| {
+            running(m);
+            let _ = m.update(Message::Set("input:kb_rules", Value::Text("evdev".into())));
+            assert!(m.pending().is_none(), "Advanced's, not this page's");
+            assert_eq!(m.changes_in(&placement::ON_ADVANCED), 1);
+            let _ = m.update(Message::Set("input:repeat_rate", Value::Int(40)));
+            assert!(m.pending().is_some_and(|p| p.summary == hyprforge_ui::widgets::pending_label(1)));
+            apply_and_hear(m, Ok(()));
+            assert_eq!(on_disk().get("input:repeat_rate"), Some(&Value::Int(40)));
+            assert_eq!(on_disk().get("input:kb_rules"), None, "Advanced's waits for Advanced's Apply");
+            assert_eq!(m.changes_in(&placement::ON_ADVANCED), 1, "and still waits");
+            // Discard here leaves it too; Advanced's Discard takes it.
+            let _ = m.update(Message::Set("input:repeat_rate", Value::Int(50)));
+            let _ = m.update(Message::DiscardDrafts);
+            assert_eq!(m.changes_in(&placement::ON_ADVANCED), 1);
+            let _ = m.update(Message::DiscardKeys(placement::ON_ADVANCED.as_slice()));
+            assert_eq!(m.changes_in(&placement::ON_ADVANCED), 0);
         });
     }
 
     /// The drawing's Repeat delay is a slider. Its range is 1 to 2000, too wide
     /// to slide a millisecond at a time, so it slides in the step chosen for it.
     #[test]
-    fn repeat_delay_is_a_slider_with_no_number_and_the_default_is_one_of_its_places() {
+    fn repeat_delay_is_a_slider_and_the_default_is_one_of_its_places() {
         with_temp_config(|m| {
             let delay = catalog::get("input:repeat_delay").unwrap();
-            // A field would show 600; a slider with no number shows nothing.
-            assert!(!says(m.rows().row(delay, 0, FontScale::default()), "600"));
+            // A field would show 600; the slider says it in milliseconds.
+            assert!(says(m.rows().row(delay, 0, FontScale::default()), "600 ms"));
             let mut numbers = m.rows();
             numbers.plain_sliders = false;
             assert!(says(numbers.row(delay, 0, FontScale::default()), "600"), "with numbers on it is a slider reading 600");
@@ -2440,24 +2689,28 @@ mod tests {
     }
 
     #[test]
-    fn the_more_page_lists_each_other_layout_by_name_with_its_variant_as_the_hint() {
+    fn the_other_layouts_dialog_lists_each_by_name_with_its_variant_as_the_hint() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::TwoLayouts);
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
             for word in ["Other layouts", "Add a layout", "German", "Neo 2"] {
-                assert!(says(more(m), word), "{word}");
+                assert!(card_says(m, false, word), "{word}");
             }
-            assert!(!says(more(m), "de"), "no code on the page");
-            crate::prefs::set_show_config_names(true);
-            assert!(says(more(m), "de(neo)"), "with config names, the code is on the row");
-            crate::prefs::set_show_config_names(false);
-            // One layout: no row for it, and still the button.
-            m.render_fixture(InputFixture::Laptop);
-            assert!(says(more(m), "Add a layout") && !says(more(m), "German"));
-            // The row is in the Keyboard section, in the design's order.
-            m.render_fixture(InputFixture::TwoLayouts);
+            assert!(!card_says(m, false, "de"), "no code in it");
+            assert!(card_says(m, true, "de(neo)") || {
+                crate::prefs::set_show_config_names(true);
+                let said = card_says(m, true, "de(neo)");
+                crate::prefs::set_show_config_names(false);
+                said
+            }, "with config names, the code is on the row");
+            let _ = m.update(Message::Keyboard(Edit::LayoutsCancel));
+            // The More page's Keyboard section, in the order a person reads it:
+            // the first layout's variant, what the keys do, then how they repeat.
+            assert!(!says(more(m), "Other layouts") && !says(more(m), "German"), "the first view's now");
             let y = |t: &str| y_of(more(m), t);
-            assert!(y("Layout variant") < y("Other layouts") && y("Other layouts") < y("German") && y("German") < y("Switch layouts with"), "the others are listed under Other layouts");
-            assert!(y("Switch layouts with") < y("Caps Lock key") && y("Caps Lock key") < y("Compose key") && y("Compose key") < y("Repeat delay"));
+            assert!(y("Layout variant") < y("Switch layouts with") && y("Switch layouts with") < y("Caps Lock key"));
+            assert!(y("Caps Lock key") < y("Compose key") && y("Compose key") < y("Repeat delay") && y("Repeat speed") < y("Num Lock on at startup"));
+            assert!(!says(more(m), "Keyboard model"), "Advanced's");
         });
     }
 
@@ -2475,18 +2728,18 @@ mod tests {
     }
 
     #[test]
-    fn the_layout_rows_hint_names_the_others_and_the_switch_key() {
+    fn the_other_layouts_hint_names_the_others_and_the_switch_key() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::Laptop);
-            assert!(!says(first(m, 0), "Also German"), "nothing under the row with one layout");
+            assert!(!says(first(m, 0), "German"), "nothing under the row with one layout");
             m.render_fixture(InputFixture::TwoLayouts);
-            assert!(says(first(m, 0), "Also German, switch with Super + Space"));
+            assert!(says(first(m, 0), "German, switch with Super + Space"));
             let _ = m.update(Message::Keyboard(Edit::Option(KbGroup::Switch, kb::Pick::Code("grp:alt_shift_toggle".into()))));
-            assert!(says(first(m, 0), "Also German, switch with Alt + Shift"), "it follows the switch key");
+            assert!(says(first(m, 0), "German, switch with Alt + Shift"), "it follows the switch key");
             let _ = m.update(Message::Keyboard(Edit::Option(KbGroup::Switch, kb::Pick::Unset)));
-            assert!(says(first(m, 0), "Also German") && !says(first(m, 0), "switch with"), "no key chosen, none named");
+            assert!(says(first(m, 0), "German") && !says(first(m, 0), "switch with"), "no key chosen, none named");
             m.render_fixture(InputFixture::HandWritten);
-            assert!(says(first(m, 0), "Also German, switch with Super + Space or Alt + Shift"), "a string with two keys says both");
+            assert!(says(first(m, 0), "German, switch with Super + Space or Alt + Shift"), "a string with two keys says both");
         });
     }
 
@@ -2496,7 +2749,7 @@ mod tests {
             // The instrument first: a text field holding "us,de" is something this
             // simulator can see — the unreadable-rules fallback is one.
             m.render_fixture(InputFixture::RulesUnreadable);
-            assert!(says(first(m, 0), "us,de"), "with no list to choose from the row is the catalogue's text field");
+            assert!(says(first(m, 0), "us,de"), "with no list to choose from the row is the catalog's text field");
             // With the rules read, the same stored value is a dropdown of names.
             m.render_fixture(InputFixture::TwoLayouts);
             assert!(!says(first(m, 0), "us,de"), "no text field holding the whole list");
@@ -2515,9 +2768,11 @@ mod tests {
             store(m, "us,de,fr", "colemak", "");
             let (layout, variant) = (text_of(m, kb::LAYOUT), text_of(m, kb::VARIANT));
             assert_eq!(m.layouts().list, [("us".into(), "colemak".into()), ("de".into(), "".into()), ("fr".into(), "".into())]);
-            assert!(says(first(m, 0), "Also German and French"), "the first page names both others, with no switch key chosen");
-            assert!(says(more(m), "German") && says(more(m), "French"), "both other layouts are shown, by name");
-            assert!(!says(more(m), "Colemak"), "colemak is the first layout's, in the Layout variant row, and not a hint on German's");
+            assert!(says(first(m, 0), "German and French"), "Other layouts names both, with no switch key chosen");
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            assert!(card_says(m, false, "German") && card_says(m, false, "French"), "both other layouts are listed, by name");
+            assert!(!card_says(m, false, "Colemak"), "colemak is the first layout's, in the Layout variant row, and not a hint on German's");
+            let _ = m.update(Message::Keyboard(Edit::LayoutsCancel));
             let _ = m.update(Message::Viewing(true));
             assert!(m.pending().is_none() && !m.staged.is_dirty(), "opening and drawing never write the lists");
             assert_eq!((text_of(m, kb::LAYOUT), text_of(m, kb::VARIANT)), (layout, variant));
@@ -2609,13 +2864,11 @@ mod tests {
     fn the_rules_that_could_not_be_read_are_one_row_and_nothing_is_staged_from_an_empty_list() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::RulesUnreadable);
-            assert!(says(more(m), "Couldn't read the keyboard list"), "said, once, on the row where the list would be");
+            assert!(says(first(m, 0), "de \u{b7} Couldn't read the keyboard list"), "said, once, on Other layouts — and the stored layout, by its code: there are no words for it");
             assert!(!says(more(m), "Couldn't read the keyboard options"), "not said again on every row");
-            for gone in ["Switch layouts with", "Caps Lock key", "Compose key", "Add a layout", "Remove"] {
+            for gone in ["Switch layouts with", "Caps Lock key", "Compose key", "Remove"] {
                 assert!(!says(more(m), gone), "{gone} is not drawn from a list that is not there");
             }
-            // The other layout stored in the file is still listed, by its code: there are no words for it.
-            assert!(says(more(m), "de"), "never vanishes");
             let before = m.settings().clone();
             for edit in [
                 Edit::OpenPicker,
@@ -2627,6 +2880,8 @@ mod tests {
             ] {
                 let _ = m.update(Message::Keyboard(edit));
             }
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            let _ = m.update(Message::Keyboard(Edit::LayoutsCancel));
             assert!(!m.dialog_open(), "a picker of nothing is not opened");
             assert_eq!(m.settings(), &before, "what is stored is untouched");
             assert!(m.pending().is_none());
@@ -2634,7 +2889,7 @@ mod tests {
             assert!(says(first(m, 0), "us,de"));
             // And the rules not yet read are not the rules unreadable.
             m.xkb_scanned = false;
-            assert!(!says(more(m), "Couldn't read the keyboard list"), "not yet is not could not");
+            assert!(!says(first(m, 0), "Couldn't read the keyboard list"), "not yet is not could not");
         });
     }
 
@@ -2656,8 +2911,13 @@ mod tests {
             let _ = m.update(Message::Keyboard(Edit::FirstLayout("de".into())));
             assert!(m.pending().is_some() && !m.more_page_has_changes(), "the first layout is the first page's row");
             let _ = m.update(Message::DiscardDrafts);
-            pick(m, "de", "");
-            assert!(m.more_page_has_changes(), "another layout is the More page's");
+            m.installed.xkb.options.clear();
+            pick(m, "de", "neo");
+            assert!(m.pending().is_some() && !m.more_page_has_changes(), "another layout, variant and all, is the first page's too");
+            let _ = m.update(Message::DiscardDrafts);
+            m.render_fixture(InputFixture::Laptop);
+            let _ = m.update(Message::Keyboard(Edit::FirstVariant("dvorak".into())));
+            assert!(m.more_page_has_changes(), "the first layout's variant is the More page's");
             let _ = m.update(Message::DiscardDrafts);
             let _ = m.update(Message::Keyboard(Edit::Option(KbGroup::Compose, kb::Pick::Code("compose:menu".into()))));
             assert!(m.more_page_has_changes(), "and so are the option rows");
@@ -2704,15 +2964,18 @@ mod tests {
     }
 
     #[test]
-    fn every_keyboard_row_is_found_by_search_on_the_more_page_and_only_while_it_is_drawn() {
+    fn every_keyboard_row_is_found_by_search_on_its_page_and_only_while_it_is_drawn() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::Laptop);
             let entries = |m: &InputModule| m.placed_search_entries();
             let by = |m: &InputModule, label: &str| entries(m).into_iter().find(|(_, e)| e.label == label);
             assert!(by(m, "Switch layouts with").is_none(), "one layout: no such row, so no such entry");
+            assert_eq!(by(m, "Other layouts").map(|(page, _)| page), Some(Page::KeyboardAndMouse), "the first view's");
             for label in ["Other layouts", "Caps Lock key", "Compose key"] {
                 let (page, entry) = by(m, label).unwrap_or_else(|| panic!("{label}"));
-                assert_eq!(page, Page::MoreKeyboardAndMouse, "{label}");
+                if label != "Other layouts" {
+                    assert_eq!(page, Page::MoreKeyboardAndMouse, "{label}");
+                }
                 assert!(matches!(entry.reveal.as_slice(), [Message::Highlight(_)]), "{label} outlines its row");
             }
             assert!(!entries(m).iter().any(|(_, e)| e.label == "Layout options"), "kb_options is three rows now, not one");
@@ -2822,9 +3085,66 @@ mod tests {
     fn remove_is_always_drawn_on_each_other_layouts_row_and_not_only_under_the_pointer() {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::TwoLayouts);
-            assert!(says(more(m), "Remove"));
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            assert!(card_says(m, false, "Remove"));
+            let _ = m.update(Message::Keyboard(Edit::LayoutsCancel));
             m.render_fixture(InputFixture::Laptop);
-            assert!(!says(more(m), "Remove"), "no other layout, nothing to remove");
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            assert!(!card_says(m, false, "Remove") && card_says(m, false, "No other layouts"), "no other layout, nothing to remove");
+        });
+    }
+
+    /// The owner's rule (2026-12-14): adding to a list never pushes the rows
+    /// below it down. Other layouts is one row on the first view however many
+    /// there are; the list is in its dialog, where a layout added lands at
+    /// the end, under the button.
+    #[test]
+    fn other_layouts_is_one_row_however_many_and_adding_one_moves_nothing_under_it() {
+        with_temp_config(|m| {
+            m.render_fixture(InputFixture::Laptop);
+            assert!(says(first(m, 0), "Other layouts") && says(first(m, 0), "Add a layout"));
+            let speed = y_of(first(m, 0), "Pointer speed");
+            pick(m, "de", "");
+            assert_eq!(y_of(first(m, 0), "Pointer speed"), speed, "nothing under it moved");
+            assert!(says(first(m, 0), "German, switch with Super + Space") && says(first(m, 0), "Change"));
+            pick(m, "fr", "");
+            assert_eq!(y_of(first(m, 0), "Pointer speed"), speed);
+            assert!(says(first(m, 0), "German and French, switch with Super + Space"));
+        });
+    }
+
+    /// Change opens Other layouts; what it adds or removes waits for Apply,
+    /// Done keeps it waiting, and Cancel puts the layouts back as they were
+    /// when it opened — the switch key that came with a first other layout
+    /// with them. The picker opened from it comes back to it.
+    #[test]
+    fn the_other_layouts_dialog_stages_its_changes_and_cancel_puts_them_all_back() {
+        with_temp_config(|m| {
+            m.render_fixture(InputFixture::TwoLayouts);
+            let stored = (text_of(m, kb::LAYOUT), text_of(m, kb::VARIANT), text_of(m, kb::OPTIONS));
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            assert!(m.dialog_open() && card_says(m, false, "German") && card_says(m, false, "Neo 2"));
+            let _ = m.update(Message::Keyboard(Edit::RemoveLayout(1)));
+            assert!(card_says(m, false, "No other layouts"));
+            pick(m, "fr", "");
+            assert!(m.layout_picker.is_none() && m.layouts_dialog.is_some(), "the picker came back to the dialog");
+            assert!(card_says(m, false, "French"));
+            let _ = m.update(Message::Keyboard(Edit::LayoutsCancel));
+            assert!(!m.dialog_open());
+            assert_eq!((text_of(m, kb::LAYOUT), text_of(m, kb::VARIANT), text_of(m, kb::OPTIONS)), stored, "as it was");
+            assert!(m.pending().is_none());
+            // Done: the change waits for Apply.
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            let _ = m.update(Message::Keyboard(Edit::RemoveLayout(1)));
+            let _ = m.update(Message::Keyboard(Edit::LayoutsDone));
+            assert!(!m.dialog_open() && m.pending().is_some());
+            assert!(says(first(m, 0), "Add a layout"), "no other layout now");
+            // Leaving the pages is a Cancel.
+            let _ = m.update(Message::DiscardDrafts);
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            let _ = m.update(Message::Keyboard(Edit::RemoveLayout(1)));
+            let _ = m.update(Message::Viewing(false));
+            assert!(!m.dialog_open() && m.pending().is_none());
         });
     }
 
@@ -2877,10 +3197,15 @@ mod tests {
         with_temp_config(|m| {
             m.render_fixture(InputFixture::Laptop);
             store(m, "us,de,fr", "", "");
-            assert!(!says(more(m), "Four layouts is the most"));
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            assert!(!card_says(m, false, "Four layouts is the most"));
+            let _ = m.update(Message::Keyboard(Edit::LayoutsCancel));
             store(m, "us,de,fr,pl", "", "");
-            assert!(says(more(m), "Four layouts is the most") && says(more(m), "Add a layout"), "drawn, and not pressable");
+            let _ = m.update(Message::Keyboard(Edit::OpenLayouts));
+            assert!(card_says(m, false, "Four layouts is the most") && card_says(m, false, "Add a layout"), "drawn, and not pressable");
             let _ = m.update(Message::Keyboard(Edit::OpenPicker));
+            assert!(m.layout_picker.is_none(), "no picker over the dialog");
+            let _ = m.update(Message::Keyboard(Edit::LayoutsCancel));
             assert!(!m.dialog_open());
             // A picker left open across the fourth being added adds nothing more.
             store(m, "us,de,fr", "", "");

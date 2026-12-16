@@ -3,9 +3,16 @@
 //! Pure, no iced. Neither of the two input pages is laid out by hand: this
 //! module says which page and section each catalogue key belongs on, and
 //! the pages ask it for their rows. A key the catalogue gains has no entry
-//! here and lands in Fine-tuning, the last section of the More page, so a
-//! setting added to `hyprforge-input` is drawn without a code change in
+//! here and lands in Advanced's Keyboard and mouse group, the long tail,
+//! so a setting added to `hyprforge-input` is drawn without a code change in
 //! Settings — and a key that is in no table can never be drawn nowhere.
+//!
+//! Advanced draws two kinds of input key among System's rows (the owner's
+//! call, 2026-12-15): Focus follows the pointer in its Behaviour group,
+//! beside the other focus settings, and the keys that were More keyboard and
+//! mouse settings' Fine-tuning — and Keyboard model — in a group of their
+//! own at its foot. They are still stored in `input.toml` and written by the
+//! input module; Advanced's bar counts them with its own.
 //!
 //! **A key is drawn on exactly one page.** That includes the two mouse
 //! rows, which move: on a computer with no touchpad Natural scrolling and
@@ -23,7 +30,8 @@ use crate::places::Page;
 use crate::states::Reading;
 use hyprforge_input::devices::Plugged;
 
-/// A section of the More page, in the order the page draws them.
+/// A section of the More page, in the order the page draws them — and the
+/// two places on Advanced an input key is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     Keyboard,
@@ -32,20 +40,17 @@ pub(crate) enum Section {
     Touchscreen,
     /// "Drawing tablet and pen".
     TabletAndPen,
-    /// Every input key placed nowhere else, one row each.
+    /// Advanced's Behaviour group, beside System's own focus rows.
+    Focus,
+    /// Advanced's Keyboard and mouse group, at its foot: every input key
+    /// placed nowhere else, one row each.
     FineTuning,
 }
 
 impl Section {
-    /// Every section, Fine-tuning always last.
-    pub(crate) const ALL: [Section; 6] = [
-        Section::Keyboard,
-        Section::Mouse,
-        Section::Touchpad,
-        Section::Touchscreen,
-        Section::TabletAndPen,
-        Section::FineTuning,
-    ];
+    /// The More page's sections, in order.
+    pub(crate) const ALL: [Section; 5] =
+        [Section::Keyboard, Section::Mouse, Section::Touchpad, Section::Touchscreen, Section::TabletAndPen];
 
     /// What the section's label says.
     pub(crate) fn title(self) -> &'static str {
@@ -55,7 +60,8 @@ impl Section {
             Section::Touchpad => "Touchpad",
             Section::Touchscreen => "Touchscreen",
             Section::TabletAndPen => "Drawing tablet and pen",
-            Section::FineTuning => "Fine-tuning",
+            Section::Focus => "Behavior",
+            Section::FineTuning => "Keyboard and mouse",
         }
     }
 
@@ -65,7 +71,7 @@ impl Section {
             Section::Touchpad => Some(Device::Touchpad),
             Section::Touchscreen => Some(Device::Touchscreen),
             Section::TabletAndPen => Some(Device::Tablet),
-            Section::Keyboard | Section::Mouse | Section::FineTuning => None,
+            Section::Keyboard | Section::Mouse | Section::Focus | Section::FineTuning => None,
         }
     }
 }
@@ -104,7 +110,7 @@ const FIRST_VIEW: &[(&str, Option<Device>)] = &[
 /// touchpad, the Mouse section's last two with one.
 const MOUSE_PAIR: [&str; 2] = ["input:natural_scroll", "input:left_handed"];
 
-/// The More page's rows by section, before Fine-tuning, in order.
+/// The More page's rows by section, in order.
 const MORE: &[(Section, &[&str])] = &[
     (
         Section::Keyboard,
@@ -115,19 +121,19 @@ const MORE: &[(Section, &[&str])] = &[
             // Compose key are — each a part of one key's value, read and
             // written by `modules::kb_layouts`. They are named here so that every
             // key is drawn on exactly one page, and so that neither is
-            // Fine-tuning's raw text row.
+            // Advanced's raw text row.
+            //
+            // The other layouts are the first view's now, under Keyboard layout;
+            // what is left is the first layout's variant, then what the keys do,
+            // then how they repeat. Keyboard model is Advanced's.
             "input:kb_variant",
             "input:kb_options",
             "input:repeat_delay",
             "input:repeat_rate",
             "input:numlock_by_default",
-            "input:kb_model",
         ],
     ),
-    (
-        Section::Mouse,
-        &["input:accel_profile", "input:scroll_factor", "input:natural_scroll", "input:left_handed", "input:follow_mouse"],
-    ),
+    (Section::Mouse, &["input:accel_profile", "input:scroll_factor", "input:natural_scroll", "input:left_handed"]),
     (
         Section::Touchpad,
         &[
@@ -152,6 +158,21 @@ const MORE: &[(Section, &[&str])] = &[
     ),
 ];
 
+/// The input keys Advanced draws in its Behaviour group: which window gets
+/// the keyboard is not a mouse setting, and its siblings are there.
+const FOCUS: &[&str] = &["input:follow_mouse"];
+
+/// Every input key Advanced draws, in catalogue order: the input module's
+/// [`crate::modules::catalog_screen::Catalogued::elsewhere`]. None of them
+/// is for a device, so the list does not depend on what is plugged in.
+pub(crate) static ON_ADVANCED: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+    hyprforge_input::catalog::SETTINGS
+        .iter()
+        .map(|s| s.key)
+        .filter(|k| input_place(k, &Reading::Pending).page == Page::Advanced)
+        .collect()
+});
+
 /// Whether a row that needs `needs` is drawn, given what was read.
 ///
 /// `true` for anything not yet known: a device list that is still being
@@ -175,8 +196,12 @@ pub(crate) fn known_to_have_no_touchpad(plugged: &Reading<Plugged>) -> bool {
     matches!(plugged, Reading::Ready(p) if !p.touchpad)
 }
 
-/// Where `key` is drawn. Total: a key in no table goes to Fine-tuning.
+/// Where `key` is drawn. Total: a key in no table goes to Advanced's
+/// Keyboard and mouse group.
 pub(crate) fn input_place(key: &str, plugged: &Reading<Plugged>) -> Place {
+    if FOCUS.contains(&key) {
+        return Place { page: Page::Advanced, section: Some(Section::Focus), needs: None };
+    }
     if let Some((_, needs)) = FIRST_VIEW.iter().find(|(k, _)| *k == key) {
         return Place { page: Page::KeyboardAndMouse, section: None, needs: *needs };
     }
@@ -188,11 +213,11 @@ pub(crate) fn input_place(key: &str, plugged: &Reading<Plugged>) -> Place {
             return Place { page: Page::MoreKeyboardAndMouse, section: Some(*section), needs: section.needs() };
         }
     }
-    Place { page: Page::MoreKeyboardAndMouse, section: Some(Section::FineTuning), needs: None }
+    Place { page: Page::Advanced, section: Some(Section::FineTuning), needs: None }
 }
 
 /// The keys of `page`'s `section`, in drawing order: the tables', then
-/// Fine-tuning's in catalogue order. Every key, drawn or not — which of
+/// Advanced's Keyboard and mouse group in catalogue order. Every key, drawn or not — which of
 /// them are shown is [`has_device`]'s question.
 pub(crate) fn input_keys(page: Page, section: Option<Section>, plugged: &Reading<Plugged>) -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = Vec::new();
@@ -203,7 +228,7 @@ pub(crate) fn input_keys(page: Page, section: Option<Section>, plugged: &Reading
                 keys.extend(MOUSE_PAIR);
             }
         }
-        (Page::MoreKeyboardAndMouse, Some(Section::FineTuning)) => {
+        (Page::Advanced, Some(Section::FineTuning)) => {
             keys.extend(
                 hyprforge_input::catalog::SETTINGS
                     .iter()
@@ -211,6 +236,7 @@ pub(crate) fn input_keys(page: Page, section: Option<Section>, plugged: &Reading
                     .filter(|k| input_place(k, plugged).section == Some(Section::FineTuning)),
             );
         }
+        (Page::Advanced, Some(Section::Focus)) => keys.extend(FOCUS),
         (Page::MoreKeyboardAndMouse, Some(section)) => {
             if let Some((_, table)) = MORE.iter().find(|(s, _)| *s == section) {
                 keys.extend(table.iter().copied().filter(|k| input_place(k, plugged).section == Some(section)));
@@ -231,8 +257,7 @@ pub(crate) fn drawn_keys(page: Page, section: Option<Section>, plugged: &Reading
 }
 
 /// The sections the More page draws, in order: a device's only while that
-/// device is not known to be absent, Fine-tuning always, and any section
-/// with no row left out.
+/// device is not known to be absent, and any section with no row left out.
 pub(crate) fn sections_drawn(plugged: &Reading<Plugged>) -> Vec<Section> {
     Section::ALL
         .into_iter()
@@ -247,8 +272,9 @@ pub(crate) fn sections_drawn(plugged: &Reading<Plugged>) -> Vec<Section> {
 /// does.
 fn anchor(id: &str) -> &str {
     use crate::modules::kb_layouts as kb;
+    // Other layouts is a row of the first view, under Keyboard layout.
     if id == kb::ROW_ADD || id == kb::ROW_NEWEST || kb::ROW_OTHER.contains(&id) {
-        "input:kb_variant"
+        "input:kb_layout"
     } else if [kb::ROW_SWITCH, kb::ROW_CAPS, kb::ROW_COMPOSE].contains(&id) {
         "input:kb_options"
     } else {
@@ -300,24 +326,45 @@ mod tests {
     fn placed_on(page: Page, plugged: &Reading<Plugged>) -> Vec<&'static str> {
         match page {
             Page::KeyboardAndMouse => input_keys(page, None, plugged),
+            Page::Advanced => [Section::Focus, Section::FineTuning].iter().flat_map(|s| input_keys(page, Some(*s), plugged)).collect(),
             _ => Section::ALL.iter().flat_map(|s| input_keys(page, Some(*s), plugged)).collect(),
         }
     }
 
     #[test]
     fn every_input_key_is_drawn_on_exactly_one_page() {
+        let pages = [Page::KeyboardAndMouse, Page::MoreKeyboardAndMouse, Page::Advanced];
         for plugged in every_state() {
-            let first = placed_on(Page::KeyboardAndMouse, &plugged);
-            let more = placed_on(Page::MoreKeyboardAndMouse, &plugged);
+            let drawn: Vec<Vec<&str>> = pages.iter().map(|p| placed_on(*p, &plugged)).collect();
             for setting in SETTINGS {
-                let on_first = first.iter().filter(|k| **k == setting.key).count();
-                let on_more = more.iter().filter(|k| **k == setting.key).count();
-                assert_eq!(on_first + on_more, 1, "{} in {plugged:?}: first {on_first}, more {on_more}", setting.key);
+                let on: Vec<usize> = drawn.iter().map(|keys| keys.iter().filter(|k| **k == setting.key).count()).collect();
+                assert_eq!(on.iter().sum::<usize>(), 1, "{} in {plugged:?}: {on:?}", setting.key);
                 let place = input_place(setting.key, &plugged);
-                assert_eq!(place.page == Page::KeyboardAndMouse, on_first == 1, "{} says where it is", setting.key);
+                let at = on.iter().position(|n| *n == 1).unwrap();
+                assert_eq!(place.page, pages[at], "{} says where it is", setting.key);
             }
-            assert_eq!(first.len() + more.len(), SETTINGS.len(), "nothing is drawn that the catalogue lacks: {plugged:?}");
+            let total: usize = drawn.iter().map(Vec::len).sum();
+            assert_eq!(total, SETTINGS.len(), "nothing is drawn that the catalog lacks: {plugged:?}");
         }
+    }
+
+    /// The owner's call, 2026-12-15: which window gets the keyboard is not a
+    /// mouse setting, and the long tail is Advanced's — Keyboard model with it.
+    #[test]
+    fn focus_follows_the_pointer_and_the_long_tail_are_advanceds_and_nothing_of_a_device_is() {
+        let p = Reading::Pending;
+        assert_eq!(input_place("input:follow_mouse", &p), Place { page: Page::Advanced, section: Some(Section::Focus), needs: None });
+        assert_eq!(input_place("input:kb_model", &p).page, Page::Advanced);
+        assert_eq!(input_place("input:kb_model", &p).section, Some(Section::FineTuning));
+        for key in ON_ADVANCED.iter() {
+            assert_eq!(input_place(key, &p).needs, None, "{key}: Advanced hides nothing for want of a device");
+            for plugged in every_state() {
+                assert_eq!(input_place(key, &plugged).page, Page::Advanced, "{key} in {plugged:?}");
+            }
+        }
+        assert!(ON_ADVANCED.contains(&"input:follow_mouse") && ON_ADVANCED.contains(&"input:kb_rules"));
+        assert!(!ON_ADVANCED.contains(&"input:accel_profile") && !ON_ADVANCED.contains(&"input:repeat_delay"));
+        assert!(!sections_drawn(&p).contains(&Section::FineTuning), "the More page has no Fine-tuning now");
     }
 
     /// `input_place` looks a key up in the tables in order, so a key named in
@@ -344,7 +391,7 @@ mod tests {
     /// device that is not there, on none. Never lost, never twice.
     #[test]
     fn the_first_view_holds_six_keys_on_a_laptop_and_four_on_a_desk_and_the_rest_are_on_the_other_page() {
-        let total = SETTINGS.len();
+        let total = SETTINGS.len() - ON_ADVANCED.len();
         let counts = |p: &Reading<Plugged>| {
             let first = drawn_keys(Page::KeyboardAndMouse, None, p).len();
             let more: usize =
@@ -375,9 +422,9 @@ mod tests {
         assert_eq!(first("input:repeat_rate"), None, "a key the page does not draw has no place on it");
         let more = |k: &str| reveal_fraction(Page::MoreKeyboardAndMouse, k, &laptop).unwrap();
         assert_eq!(more("input:kb_variant"), 0.0);
-        let last = SETTINGS.iter().map(|s| s.key).rfind(|k| input_place(k, &laptop).section == Some(Section::FineTuning)).unwrap();
-        assert_eq!(more(last), 1.0, "the last Fine-tuning row is the foot");
-        assert!(more("input:follow_mouse") > 0.0 && more("input:follow_mouse") < more("input:kb_rules"), "in page order");
+        assert_eq!(more("input:touchpad:middle_button_emulation"), 1.0, "a laptop's last row is the touchpad's");
+        assert!(more("input:accel_profile") > 0.0 && more("input:accel_profile") < more("input:touchpad:tap_and_drag"), "in page order");
+        assert_eq!(reveal_fraction(Page::MoreKeyboardAndMouse, "input:kb_rules", &laptop), None, "Advanced's");
     }
 
     #[test]
@@ -399,45 +446,41 @@ mod tests {
         use crate::modules::kb_layouts as kb;
         let p = with(true, false, false);
         let at = |id: &str| reveal_fraction(Page::MoreKeyboardAndMouse, id, &p).unwrap();
-        assert_eq!(at(kb::ROW_ADD), at("input:kb_variant"));
-        assert_eq!(at(kb::ROW_NEWEST), at("input:kb_variant"));
+        // Other layouts is the first view's, under Keyboard layout, at its top.
+        for id in [kb::ROW_ADD, kb::ROW_NEWEST] {
+            assert_eq!(reveal_fraction(Page::KeyboardAndMouse, id, &p), Some(0.0), "{id}");
+            assert_eq!(reveal_fraction(Page::MoreKeyboardAndMouse, id, &p), None, "{id}");
+        }
         for id in [kb::ROW_SWITCH, kb::ROW_CAPS, kb::ROW_COMPOSE] {
             assert_eq!(at(id), at("input:kb_options"), "{id}");
         }
-        assert!(at(kb::ROW_ADD) < at(kb::ROW_CAPS) && at(kb::ROW_CAPS) < at("input:repeat_delay"));
+        assert!(at("input:kb_variant") < at(kb::ROW_CAPS) && at(kb::ROW_CAPS) < at("input:repeat_delay"));
     }
 
     #[test]
     fn every_key_the_tables_name_exists_in_the_catalogue() {
         let known = |k: &str| SETTINGS.iter().any(|s| s.key == k);
         for (key, _) in FIRST_VIEW {
-            assert!(known(key), "{key} is in no catalogue");
+            assert!(known(key), "{key} is in no catalog");
         }
         for key in MOUSE_PAIR {
-            assert!(known(key), "{key} is in no catalogue");
+            assert!(known(key), "{key} is in no catalog");
         }
         for (_, keys) in MORE {
             for key in *keys {
-                assert!(known(key), "{key} is in no catalogue");
+                assert!(known(key), "{key} is in no catalog");
             }
         }
     }
 
     #[test]
-    fn a_key_the_catalogue_gains_lands_in_fine_tuning() {
+    fn a_key_the_catalogue_gains_lands_in_advanceds_keyboard_and_mouse_group() {
         let place = input_place("input:a_setting_hyprland_gains_next_year", &Reading::Pending);
-        assert_eq!(place.page, Page::MoreKeyboardAndMouse);
+        assert_eq!(place.page, Page::Advanced);
         assert_eq!(place.section, Some(Section::FineTuning));
         assert_eq!(place.needs, None, "and it is never hidden for want of a device");
     }
 
-    #[test]
-    fn fine_tuning_is_always_the_last_section() {
-        assert_eq!(Section::ALL.last(), Some(&Section::FineTuning));
-        for plugged in every_state() {
-            assert_eq!(sections_drawn(&plugged).last(), Some(&Section::FineTuning), "{plugged:?}");
-        }
-    }
 
     #[test]
     fn no_drawn_label_is_a_config_name() {
@@ -446,7 +489,7 @@ mod tests {
                 assert!(!setting.label.contains(bad), "{:?} reads as config", setting.label);
             }
         }
-        for section in Section::ALL {
+        for section in Section::ALL.into_iter().chain([Section::Focus, Section::FineTuning]) {
             assert!(!section.title().contains([':', '_', '&']), "{:?}", section.title());
         }
     }

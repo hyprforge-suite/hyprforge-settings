@@ -875,8 +875,8 @@ enum Composed {
     /// The layout, the pointer's speed and the touchpad's few switches, and
     /// the way to the rest.
     KeyboardAndMouse,
-    /// Everything else about typing and pointing, by device, ending in
-    /// Fine-tuning: generated from the catalogue.
+    /// Everything else about typing and pointing, by device: generated from
+    /// the catalogue. The long tail is Advanced's.
     MoreKeyboardAndMouse,
     /// The three-finger switch, the other gestures, and Add a gesture: drawn
     /// from Session's own rows, with its dialog.
@@ -1033,6 +1033,11 @@ enum Message {
     ApplySharing,
     /// Sharing's Discard, the same way.
     DiscardSharing,
+    /// Advanced's Apply: its own rows and Keyboard and mouse's long tail,
+    /// each module writing only what it draws there.
+    ApplyAdvanced,
+    /// Advanced's Discard, the same way.
+    DiscardAdvanced,
 }
 
 struct App {
@@ -1708,6 +1713,22 @@ impl App {
                 let keys = modules::catalog_screen::Message::DiscardKeys(modules::system::ON_SHARING);
                 self.system.update(keys).map(Message::System)
             }
+            Message::ApplyAdvanced => {
+                let mut tasks = Vec::new();
+                if self.pending_of(Host::System).is_some() {
+                    tasks.push(self.system.update(modules::catalog_screen::Message::ApplyDrafts).map(Message::System));
+                }
+                if self.input.changes_in(&placement::ON_ADVANCED) > 0 {
+                    let keys = modules::catalog_screen::Message::ApplyKeys(placement::ON_ADVANCED.as_slice());
+                    tasks.push(self.input.update(keys).map(Message::Input));
+                }
+                Task::batch(tasks)
+            }
+            Message::DiscardAdvanced => {
+                let _ = self.system.update(modules::catalog_screen::Message::DiscardDrafts);
+                let keys = modules::catalog_screen::Message::DiscardKeys(placement::ON_ADVANCED.as_slice());
+                self.input.update(keys).map(Message::Input)
+            }
             Message::WindowRules(msg) => self.window_rules.update(msg).map(Message::WindowRules),
             Message::Shortcuts(msg) => self.shortcuts.update(msg).map(Message::Shortcuts),
         }
@@ -1859,7 +1880,28 @@ impl App {
         if self.place == Place::Page(Page::Sharing) {
             return self.sharing_bar();
         }
+        if self.place == Place::Page(Page::Advanced) {
+            return self.advanced_bar();
+        }
         self.pending_of(self.host()?)
+    }
+
+    /// Advanced's one bar over its own rows and the input rows it draws
+    /// (Focus follows the pointer, and what was More keyboard and mouse
+    /// settings' Fine-tuning). System's own bar, preview and all, when
+    /// nothing of Keyboard and mouse's waits there.
+    fn advanced_bar(&self) -> Option<Pending<Message>> {
+        let input = self.input.changes_in(&placement::ON_ADVANCED);
+        if input == 0 {
+            return self.pending_of(Host::System);
+        }
+        let own = self.system.own_change_count();
+        Some(Pending {
+            summary: hyprforge_ui::widgets::pending_label(own + input),
+            preview: None,
+            apply: Message::ApplyAdvanced,
+            discard: Some(Message::DiscardAdvanced),
+        })
     }
 
     /// Sharing's one bar over rows from three modules: Desktop's screen
@@ -2042,7 +2084,15 @@ impl App {
         let mut all: Vec<(Page, SearchEntry<Message>)> = Vec::new();
         // Each input setting is found on the page that draws it: the first
         // view's few and the More page's rest are told apart by the tables.
-        all.extend(self.input.placed_search_entries().into_iter().map(|(page, e)| (page, e.map(Message::Input))));
+        all.extend(self.input.placed_search_entries().into_iter().map(|(page, e)| {
+            let mut e = e.map(Message::Input);
+            // On Advanced a row is brought into view as its own are: by
+            // narrowing the filter to its key, which narrows these rows too.
+            if page == Page::Advanced {
+                e.reveal.insert(0, Message::System(modules::catalog_screen::Message::FilterChanged(e.key.to_string())));
+            }
+            (page, e)
+        }));
         // Displays' four rows and the policy, each on the page that draws it.
         all.extend(self.displays.placed_search_entries().into_iter().map(|(page, e)| (page, e.map(Message::Displays))));
         all.extend(
@@ -2647,6 +2697,10 @@ impl App {
             // policy on Saved layouts is edited with the rest of it.
             Body::Composed(Composed::Displays | Composed::SavedLayouts) => return self.displays.has_pending(),
         };
+        // Advanced draws Keyboard and mouse's long tail among its own rows.
+        if page == Page::Advanced && self.input.changes_in(&placement::ON_ADVANCED) > 0 {
+            return true;
+        }
         if let Some(tab) = screen.session_tab() {
             return self.session.has_pending(tab);
         }
@@ -3102,11 +3156,30 @@ impl App {
                     right: spacing::LG,
                     bottom: 0.0,
                 }),
-                self.system.view(scale).map(Message::System),
+                self.advanced_view(scale),
             ]
             .into(),
             Host::Setup => self.setup.view(scale).map(Message::Setup),
         }
+    }
+
+    /// Advanced's settings: System's, with Keyboard and mouse's Focus follows
+    /// the pointer among its Behaviour rows — beside the other focus
+    /// settings — and the rest of Keyboard and mouse's long tail in a group
+    /// of its own at the foot. Advanced's filter narrows both.
+    fn advanced_view(&self, scale: FontScale) -> Element<'_, Message> {
+        const KEYBOARD_AND_MOUSE_HELP: &str = "The rest of the keyboard, mouse and touchpad settings. Most never need these.";
+        let filter = self.system.filter_text();
+        let now = std::time::Instant::now();
+        let input = |section| -> Vec<Element<'_, Message>> {
+            self.input.advanced_rows(section, filter, scale, now).into_iter().map(|row| row.map(Message::Input)).collect()
+        };
+        self.system.view_with(
+            scale,
+            Message::System,
+            vec![("misc", input(placement::Section::Focus))],
+            Some((placement::Section::FineTuning.title(), KEYBOARD_AND_MOUSE_HELP, input(placement::Section::FineTuning))),
+        )
     }
 
     /// "This app" on the Advanced page: the one switch that brings config
@@ -4440,7 +4513,7 @@ mod search_tests {
             let _ = app.update(Message::SearchChanged("keyboard".into()));
             let results = app.results();
             assert!(!results.pages.is_empty());
-            assert!(!results.settings.is_empty(), "the catalogue has keyboard settings too");
+            assert!(!results.settings.is_empty(), "the catalog has keyboard settings too");
             // Enter takes a page while one matches, never a setting first.
             assert!(matches!(results.first(), Some(Message::Go(Place::Page(_)))));
         });
@@ -5836,7 +5909,7 @@ mod search_tests {
             assert!(!app.dialog_open());
             assert_eq!(app.stub_dialog.cancelled, 1, "exactly once");
             assert_eq!(app.search_query, "gaps", "the search was not cleared");
-            assert_eq!(app.pending().map(|p| p.summary), waiting, "nor the draft cancelled");
+            assert_eq!(app.pending().map(|p| p.summary), waiting, "nor the draft canceled");
             // The same Escape, captured by a field, from the old listeners.
             let _ = app.update(Message::Stub(StubMessage::Open));
             let _ = app.update(Message::ClearSearch);
@@ -6621,6 +6694,61 @@ mod sharing_page_tests {
         });
     }
 
+    /// Keyboard and mouse's long tail and Focus follows the pointer are drawn
+    /// on Advanced (the owner's call, 2026-12-15): found there, counted in
+    /// Advanced's one bar and not Keyboard and mouse's, and Advanced's Apply
+    /// writes them to `input.toml` beside its own — leaving a change that
+    /// waits on Keyboard and mouse where it is.
+    #[test]
+    fn keyboard_and_mouses_long_tail_is_on_advanced_in_its_bar_and_its_apply() {
+        use crate::modules::catalog_screen::Message as Catalog;
+        use hyprforge_core::hlconfig::{storage, Value};
+        app_in(|app| {
+            let found = |app: &mut App, words: &str, key: &str| {
+                let _ = app.update(Message::SearchChanged(words.into()));
+                let pages: Vec<Page> = app.results().settings.iter().filter(|(_, e)| e.key == key).map(|(p, _)| *p).collect();
+                let _ = app.update(Message::SearchChanged(String::new()));
+                pages
+            };
+            assert_eq!(found(app, "Focus follows the pointer", "input:follow_mouse"), [Page::Advanced]);
+            assert_eq!(found(app, "Layout rules", "input:kb_rules"), [Page::Advanced]);
+
+            // Drawn among System's: focus with Behaviour's rows, the rest in a group of its own.
+            let _ = app.update(Message::Go(Place::Page(Page::Advanced)));
+            let y = |app: &App, text: &str| {
+                let mut sim = iced_test::Simulator::with_size(iced::Settings::default(), Size::new(1100.0, 6000.0), app.settings_view());
+                sim.find(text).unwrap_or_else(|_| panic!("{text}")).bounds().y
+            };
+            assert!(y(app, "Behavior") < y(app, "Focus follows the pointer"));
+            assert!(y(app, "Focus follows the pointer") < y(app, "Let apps take focus"), "the first of Behavior's focus rows");
+            assert!(y(app, "Hardware quirks") < y(app, "Keyboard and mouse") && y(app, "Keyboard and mouse") < y(app, "Layout rules"), "the last group");
+
+            // One change on each module's rows, and one waiting on Keyboard and mouse.
+            let _ = app.update(Message::System(Catalog::Set("misc:focus_on_activate", Value::Bool(true))));
+            let _ = app.update(Message::Input(Catalog::Set("input:kb_rules", Value::Text("evdev".into()))));
+            let _ = app.update(Message::Input(Catalog::Set("input:repeat_rate", Value::Int(40))));
+            assert!(app.has_pending(Page::Advanced) && app.has_pending(Page::KeyboardAndMouse));
+            let bar = app.pending().expect("Advanced's bar");
+            assert_eq!(bar.summary, hyprforge_ui::widgets::pending_label(2), "its two rows, not Keyboard and mouse's");
+            let _ = app.update(Message::Go(Place::Page(Page::KeyboardAndMouse)));
+            assert_eq!(app.pending().expect("Keyboard and mouse's bar").summary, hyprforge_ui::widgets::pending_label(1));
+            let _ = app.update(Message::Go(Place::Page(Page::Advanced)));
+            let _ = app.update(bar.apply);
+
+            let dir = hyprforge_core::paths::hyprforge_config_dir();
+            let input = storage::load(&dir.join("input.toml")).unwrap();
+            assert_eq!(input.get("input:kb_rules"), Some(&Value::Text("evdev".into())), "Advanced's input row written");
+            assert_eq!(input.get("input:repeat_rate"), None, "Keyboard and mouse's change not written from Advanced");
+            assert_eq!(storage::load(&dir.join("system.toml")).unwrap().get("misc:focus_on_activate"), Some(&Value::Bool(true)));
+            assert!(app.has_pending(Page::KeyboardAndMouse), "and still waiting there");
+
+            // Discard on Advanced takes only what is on Advanced.
+            let _ = app.update(Message::Input(Catalog::Set("input:follow_mouse", Value::Int(0))));
+            let _ = app.update(Message::DiscardAdvanced);
+            assert!(!app.has_pending(Page::Advanced) && app.has_pending(Page::KeyboardAndMouse));
+        });
+    }
+
     /// An app hidden when sharing is Window rules' change, drawn on
     /// Sharing: in Sharing's one bar with the others, applied by its Apply,
     /// and its dialog is Sharing's dialog.
@@ -6931,7 +7059,7 @@ mod keyboard_page_tests {
                 let (page, entry) = entries.iter().find(|(_, e)| e.key == setting.key).expect(setting.key);
                 let expected = placement::input_place(setting.key, &app.input.plugged).page;
                 assert_eq!(*page, expected, "{} is drawn on {expected:?}", setting.key);
-                assert!(matches!(*page, Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse));
+                assert!(matches!(*page, Page::KeyboardAndMouse | Page::MoreKeyboardAndMouse | Page::Advanced));
 
                 // Found by its words…
                 let _ = app.update(Message::SearchChanged(setting.label.into()));
@@ -6951,11 +7079,20 @@ mod keyboard_page_tests {
                     "{} is outlined",
                     setting.key
                 );
+                // On Advanced the filter narrows to it, as it does for Advanced's own rows.
+                if *page == Page::Advanced {
+                    assert_eq!(app.system.filter_text(), setting.key, "{}", setting.key);
+                    let _ = app.update(Message::System(modules::catalog_screen::Message::FilterChanged(String::new())));
+                }
             }
             use crate::modules::kb_layouts as kb;
-            for (label, id) in [("Other layouts", kb::ROW_ADD), ("Caps Lock key", kb::ROW_CAPS), ("Compose key", kb::ROW_COMPOSE)] {
+            for (label, id, on) in [
+                ("Other layouts", kb::ROW_ADD, Page::KeyboardAndMouse),
+                ("Caps Lock key", kb::ROW_CAPS, Page::MoreKeyboardAndMouse),
+                ("Compose key", kb::ROW_COMPOSE, Page::MoreKeyboardAndMouse),
+            ] {
                 let (page, entry) = entries.iter().find(|(_, e)| e.label == label).expect(label);
-                assert_eq!(*page, Page::MoreKeyboardAndMouse, "{label} is drawn on More keyboard and mouse settings");
+                assert_eq!(*page, on, "{label} is drawn on {on:?}");
                 let _ = app.update(Message::SearchChanged(label.into()));
                 assert!(app.results().settings.iter().chain(app.results().keys.iter()).any(|(_, e)| e.label == label), "{label} is found by its words");
                 let _ = app.update(Message::SearchChanged(String::new()));
@@ -6998,10 +7135,11 @@ mod keyboard_page_tests {
     fn revealing_a_row_far_down_the_long_page_scrolls_to_it_and_one_at_the_top_does_not_push_the_title_off() {
         let plugged = Reading::Ready(hyprforge_input::devices::Plugged { keyboard: true, mouse: true, touchpad: true, ..Default::default() });
         let reveal = |page, key: &'static str| reveal_scroll(page, &[Message::Input(InputMessage::Highlight(key))], &plugged);
-        let last = hyprforge_input::catalog::SETTINGS.iter().map(|s| s.key).rfind(|k| placement::input_place(k, &plugged).section == Some(placement::Section::FineTuning)).unwrap();
+        // A laptop's More page ends with the touchpad's rows.
+        let last = "input:touchpad:middle_button_emulation";
         let foot = reveal(Page::MoreKeyboardAndMouse, last).expect("a row on the page");
         assert!(foot > 0.95, "the foot row is at the foot: {foot}");
-        let middle = reveal(Page::MoreKeyboardAndMouse, "input:follow_mouse").unwrap();
+        let middle = reveal(Page::MoreKeyboardAndMouse, "input:accel_profile").unwrap();
         assert!(middle > 0.0 && middle < foot, "{middle}");
         assert_eq!(reveal(Page::MoreKeyboardAndMouse, "input:kb_variant"), Some(0.0), "the first row: the scroll stays at the top");
         assert_eq!(reveal(Page::KeyboardAndMouse, "input:kb_layout"), Some(0.0));
@@ -7799,9 +7937,11 @@ mod render {
                 ("page-more-keyboard-and-mouse-two-layouts", Page::MoreKeyboardAndMouse, InputFixture::TwoLayouts),
                 ("page-more-keyboard-and-mouse-hand-written-options", Page::MoreKeyboardAndMouse, InputFixture::HandWritten),
                 ("page-more-keyboard-and-mouse-layouts-draft", Page::MoreKeyboardAndMouse, InputFixture::LayoutsDraft),
-                ("page-add-a-layout", Page::MoreKeyboardAndMouse, InputFixture::AddLayout),
-                ("page-add-a-layout-search", Page::MoreKeyboardAndMouse, InputFixture::AddLayoutSearch),
-                ("page-add-a-layout-nothing", Page::MoreKeyboardAndMouse, InputFixture::AddLayoutNothing),
+                ("page-keyboard-and-mouse-two-layouts", Page::KeyboardAndMouse, InputFixture::TwoLayouts),
+                ("page-other-layouts", Page::KeyboardAndMouse, InputFixture::OtherLayouts),
+                ("page-add-a-layout", Page::KeyboardAndMouse, InputFixture::AddLayout),
+                ("page-add-a-layout-search", Page::KeyboardAndMouse, InputFixture::AddLayoutSearch),
+                ("page-add-a-layout-nothing", Page::KeyboardAndMouse, InputFixture::AddLayoutNothing),
                 ("page-more-keyboard-and-mouse-rules-unreadable", Page::MoreKeyboardAndMouse, InputFixture::RulesUnreadable),
             ];
             // Two gestures set, as the picture has it: the link says so.
@@ -7814,6 +7954,21 @@ mod render {
                 draw(app, shots, &format!("{name}-mock"), 1100.0, 760.0, 1.0);
                 draw(app, shots, &format!("{name}-narrow"), 640.0, 700.0, 1.0);
             }
+            // The whole of the long page on a laptop, in one picture tall enough
+            // to need no scrolling: for reading its order top to bottom.
+            app.place = Place::Page(Page::MoreKeyboardAndMouse);
+            app.input.render_fixture(InputFixture::Laptop);
+            draw(app, shots, "page-more-keyboard-and-mouse-whole", 1280.0, 1500.0, 1.0);
+            // Advanced, whole, with Keyboard and mouse's rows on it and one of
+            // them waiting.
+            app.place = Place::Page(Page::Advanced);
+            app.open_tabs();
+            let _ = app.update(Message::Input(modules::catalog_screen::Message::Set(
+                "input:follow_mouse",
+                hyprforge_core::hlconfig::Value::Int(0),
+            )));
+            draw(app, shots, "page-advanced-with-input-whole", 1280.0, 7000.0, 1.0);
+            let _ = app.update(Message::DiscardAdvanced);
             // The long page scrolled: the real window, scrolled by the shell's own
             // scroll area to the middle and to the foot — what a search result
             // that reveals a row far down it shows.

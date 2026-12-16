@@ -389,16 +389,25 @@ pub(crate) fn choices(group: KbGroup, current: &Current, options: &[Entry]) -> (
 /// "Also German, switch with Super + Space": the first page's line under
 /// Keyboard layout once there is more than one layout. `others` are the
 /// other layouts by name; `switch` is how they are switched, if it is known.
-pub(crate) fn also_phrase(others: &[String], switch: Option<&str>) -> Option<String> {
-    let names = match others {
-        [] => return None,
-        [one] => one.clone(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
-    };
+/// The other layouts and how to switch, for the first view's Other layouts
+/// row: "German, switch with Super + Space". `None` with no other layout.
+/// (Keyboard layout's own hint said "Also German…" until Other layouts
+/// became the row under it.)
+pub(crate) fn others_phrase(others: &[String], switch: Option<&str>) -> Option<String> {
+    let names = names_phrase(others)?;
     Some(match switch {
-        Some(keys) => format!("Also {names}, switch with {keys}"),
-        None => format!("Also {names}"),
+        Some(keys) => format!("{names}, switch with {keys}"),
+        None => names,
     })
+}
+
+/// "German", "German and French", "German, French and Greek".
+fn names_phrase(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(one.clone()),
+        [init @ .., last] => Some(format!("{} and {last}", init.join(", "))),
+    }
 }
 
 // --- the picker -----------------------------------------------------------
@@ -467,6 +476,12 @@ pub(crate) fn matching<'a>(entries: &'a [LayoutChoice], query: &str) -> Vec<&'a 
         .collect()
 }
 
+/// What the three layout keys' draft held when the Other layouts dialog
+/// opened: its Cancel puts exactly this back, so a layout added and one
+/// removed in it, and the switch key that came with them, are all undone.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LayoutsSnapshot(Vec<(&'static str, Option<hyprforge_core::hlconfig::Value>)>);
+
 /// The Add a layout dialog's state. Its `Debug` says how much was typed.
 #[derive(Clone, Default)]
 pub(crate) struct LayoutPicker {
@@ -498,6 +513,12 @@ pub enum Edit {
     RemoveLayout(usize),
     /// Add a layout: open the picker.
     OpenPicker,
+    /// The first view's Change: the Other layouts dialog.
+    OpenLayouts,
+    /// The Other layouts dialog's Done: what it changed waits for Apply.
+    LayoutsDone,
+    /// The Other layouts dialog's Cancel: the layouts as they were.
+    LayoutsCancel,
     /// Typed in the picker's search field.
     Search(Typed),
     /// An entry pressed in the picker.
@@ -516,6 +537,27 @@ impl<M: Catalogued> CatalogScreen<M> {
     pub(crate) fn effective_text(&self, key: &'static str) -> String {
         let Some(setting) = M::catalog().get(key) else { return String::new() };
         self.rows().effective(setting).0.as_text().unwrap_or_default().to_string()
+    }
+
+    /// The layout keys' draft now, for the Other layouts dialog.
+    pub(crate) fn layouts_snapshot(&self) -> LayoutsSnapshot {
+        LayoutsSnapshot([LAYOUT, VARIANT, OPTIONS].into_iter().map(|key| (key, self.staged.draft().get(key).cloned())).collect())
+    }
+
+    /// The layout keys' draft as `snapshot` held it, and nothing else touched.
+    pub(crate) fn put_back(&mut self, snapshot: LayoutsSnapshot) {
+        if self.layouts_snapshot() == snapshot {
+            return;
+        }
+        self.staged.edit(|draft| {
+            for (key, value) in snapshot.0 {
+                match value {
+                    Some(value) => draft.set(key, value),
+                    None => draft.clear(key),
+                }
+            }
+        });
+        self.rebuild_choices();
     }
 
     /// The layouts in use as the rows show them.
@@ -684,6 +726,21 @@ impl<M: Catalogued> CatalogScreen<M> {
                 }
             }
             Edit::Cancel => self.layout_picker = None,
+            Edit::OpenLayouts => {
+                if self.store_unreadable.is_none() {
+                    self.layouts_dialog = Some(self.layouts_snapshot());
+                }
+            }
+            Edit::LayoutsDone => {
+                self.layout_picker = None;
+                self.layouts_dialog = None;
+            }
+            Edit::LayoutsCancel => {
+                self.layout_picker = None;
+                if let Some(snapshot) = self.layouts_dialog.take() {
+                    self.put_back(snapshot);
+                }
+            }
             Edit::Option(group, pick) => {
                 // Nothing is staged from a list that is not there. The rows say
                 // the options could not be read and offer nothing to send; a stray
@@ -919,11 +976,11 @@ mod tests {
     #[test]
     fn the_hint_names_the_others_and_the_switch_key() {
         let names = |s: &[&str]| s.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        assert_eq!(also_phrase(&names(&["German"]), Some("Super + Space")).as_deref(), Some("Also German, switch with Super + Space"));
-        assert_eq!(also_phrase(&names(&["German"]), None).as_deref(), Some("Also German"), "no key chosen, none named");
-        assert_eq!(also_phrase(&names(&["German", "French"]), Some("Alt + Shift")).as_deref(), Some("Also German and French, switch with Alt + Shift"));
-        assert_eq!(also_phrase(&names(&["German", "French", "Polish"]), None).as_deref(), Some("Also German, French and Polish"));
-        assert_eq!(also_phrase(&[], Some("Alt + Shift")), None, "one layout has nothing to switch to");
+        assert_eq!(others_phrase(&names(&["German"]), Some("Super + Space")).as_deref(), Some("German, switch with Super + Space"));
+        assert_eq!(others_phrase(&names(&["German"]), None).as_deref(), Some("German"), "no key chosen, none named");
+        assert_eq!(others_phrase(&names(&["German", "French"]), Some("Alt + Shift")).as_deref(), Some("German and French, switch with Alt + Shift"));
+        assert_eq!(others_phrase(&names(&["German", "French", "Polish"]), None).as_deref(), Some("German, French and Polish"));
+        assert_eq!(others_phrase(&[], Some("Alt + Shift")), None, "one layout has nothing to switch to");
     }
 
     // --- the picker ---

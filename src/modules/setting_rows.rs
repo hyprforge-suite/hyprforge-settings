@@ -94,16 +94,16 @@ pub struct RowContext<'a, M> {
     pub on_reset: fn(&'static str) -> M,
     /// Sent when a text field is submitted with Enter.
     pub on_submit: M,
-    /// A slider over a bounded **float**, and the keyboard's two repeat
-    /// sliders, show no number beside them: the page says how far, not how
-    /// many (Keyboard and mouse's pointer speed). Any other integer keeps its
-    /// number, which is its meaning — a key's code, a gap in pixels — and so
-    /// does every slider on a page that has not asked.
+    /// A slider says its value in words where it has some ([`plain_readout`]):
+    /// "Normal" for the pointer's speed, "600 ms" for the repeat delay, "2×"
+    /// for scrolling. It said nothing at all until 2026-12-15, and a slider
+    /// with no value beside it leaves a person guessing where it is now. Any
+    /// other slider keeps its number, as it does on a page that has not asked.
     pub plain_sliders: bool,
     /// A row whose value is not the catalogue's default offers **Reset**
     /// beside its control. Off on the pages drawn for people: a row is put
     /// back by choosing its value, and a button that says "Reset" is a config
-    /// editor's. On for Fine-tuning and Advanced, the long tails.
+    /// editor's. On for Advanced, the long tail.
     pub show_reset: bool,
 }
 
@@ -213,7 +213,7 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                     1.0,
                     move |v| on_draft(key, (((v as f64 * step).round() as i64).max(min)).to_string()),
                     Some(self.on_submit.clone()),
-                    if self.plain_sliders && no_number(key) { String::new() } else { format!("{}", value.round() as i64) },
+                    if self.plain_sliders { plain_readout(key, value).unwrap_or_else(|| format!("{}", value.round() as i64)) } else { format!("{}", value.round() as i64) },
                     scale,
                 )
             }
@@ -230,7 +230,7 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                     1.0,
                     move |v| on_draft(key, (v.round() as i64).to_string()),
                     Some(self.on_submit.clone()),
-                    if self.plain_sliders && no_number(key) { String::new() } else { format!("{}", value.round() as i64) },
+                    if self.plain_sliders { plain_readout(key, value).unwrap_or_else(|| format!("{}", value.round() as i64)) } else { format!("{}", value.round() as i64) },
                     scale,
                 )
             }
@@ -244,7 +244,7 @@ impl<'a, M: Clone + 'static> RowContext<'a, M> {
                     step as f32,
                     move |v| on_draft(key, format_float(v as f64, step)),
                     Some(self.on_submit.clone()),
-                    if self.plain_sliders { String::new() } else { format_float(value, step) },
+                    if self.plain_sliders { plain_readout(key, value).unwrap_or_else(|| format_float(value, step)) } else { format_float(value, step) },
                     scale,
                 )
             }
@@ -509,10 +509,28 @@ pub(crate) fn coarse_step_for_test(key: &str) -> Option<i64> {
     coarse_step(key)
 }
 
-/// Whole-number sliders the drawing shows with no number beside them (the
-/// keyboard's repeat), on a page that asked ([`RowContext::plain_sliders`]).
-fn no_number(key: &str) -> bool {
-    matches!(key, "input:repeat_rate" | "input:repeat_delay")
+/// What a slider says beside it on a page that asked for words
+/// ([`RowContext::plain_sliders`]): the pointer's speed as how fast against
+/// normal, the repeat as a time and a rate, scrolling as a multiple of
+/// normal. `None` for a slider with no words, which keeps its number.
+pub(crate) fn plain_readout(key: &str, value: f64) -> Option<String> {
+    Some(match key {
+        "input:sensitivity" => match value {
+            v if v <= -0.5 => "Very slow",
+            v if v < -0.05 => "Slower",
+            v if v <= 0.05 => "Normal",
+            v if v < 0.5 => "Faster",
+            _ => "Very fast",
+        }
+        .to_string(),
+        "input:repeat_delay" => format!("{} ms", value.round() as i64),
+        "input:repeat_rate" => format!("{} a second", value.round() as i64),
+        "input:scroll_factor" | "input:touchpad:scroll_factor" => {
+            let tenths = (value * 10.0).round() / 10.0;
+            if tenths.fract() == 0.0 { format!("{}\u{d7}", tenths as i64) } else { format!("{tenths:.1}\u{d7}") }
+        }
+        _ => return None,
+    })
 }
 
 /// Whether a bounded number is better as a slider than a field.
@@ -691,7 +709,7 @@ fn choice_label(key: &str, value: &'static str) -> &'static str {
         (_, "right") => "Right",
         (_, "top") => "Top",
         (_, "bottom") => "Bottom",
-        (_, "center") => "Centre",
+        (_, "center") => "Center",
         _ => value,
     }
 }

@@ -124,8 +124,8 @@ pub enum Page {
     SavedLayouts,
     NightLight,
     KeyboardAndMouse,
-    /// The rest of the keyboard and the pointer, by device, ending in
-    /// Fine-tuning: generated from the catalogue (`placement.rs`).
+    /// The rest of the keyboard and the pointer, by device: generated from
+    /// the catalogue (`placement.rs`). The long tail is Advanced's.
     MoreKeyboardAndMouse,
     TouchpadGestures,
     BatteryAndPower,

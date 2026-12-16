@@ -47,12 +47,15 @@ pub(crate) enum Edit {
     Argument(Typed),
     /// The modifier held, as stored (`SUPER`; empty for none).
     Holding(String),
-    /// The dialog's verb: Add or Save.
+    /// The dialog's verb: Add or Done.
     Confirm,
     /// Cancel, Escape, or a press on the dim layer.
     Cancel,
     /// The dialog's Remove, at the foot's left.
     Remove,
+    /// A removed gesture's Put back: the applied gesture, back in the draft
+    /// where it was.
+    PutBack(Gesture),
 }
 
 /// The dialog's state while it is open: a **working copy** of one gesture, so
@@ -149,7 +152,7 @@ pub(crate) fn name(gesture: &Gesture) -> String {
 /// What an action's one value is called in the dialog, if it takes one.
 pub(crate) fn argument_label(action: &str) -> Option<&'static str> {
     match gestures::action_argument(action)? {
-        "zoom_level" => Some("Zoom"),
+        "zoom_level" => Some("How far"),
         "mode" => Some("Mode"),
         "workspace_name" => Some("Workspace"),
         // A value the library gains later is shown as the library names it:
@@ -248,6 +251,63 @@ pub(crate) fn bad_number(gesture: &Gesture) -> bool {
         && hyprforge_core::lua::lua_scalar(value) != value
 }
 
+/// How far a pinch can zoom, as the dialog offers it: stored as Hyprland's
+/// number, shown as "2×". A hand-written value besides these is shown as
+/// itself, and kept.
+pub(crate) const ZOOMS: &[&str] = &["1.5", "2", "3", "4"];
+/// Where a zoom starts.
+pub(crate) const DEFAULT_ZOOM: &str = "2";
+
+/// `2` → "2×".
+pub(crate) fn zoom_label(value: &str) -> String {
+    format!("{}×", value.trim())
+}
+
+// --- what is waiting ---------------------------------------------------------
+
+/// How the draft stands against what is applied, row by row, for the page's
+/// waiting dots — the list itself keeps no record of where a row came from.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Waiting {
+    /// One per draft gesture: added or changed since Apply.
+    pub(crate) rows: Vec<bool>,
+    /// Applied gestures the draft no longer has, in applied order. The page
+    /// keeps them in view, marked, until Apply — so Discard visibly brings
+    /// them back.
+    pub(crate) removed: Vec<Gesture>,
+}
+
+/// Pairs the draft with `applied`. An exact match is unchanged. Of what is
+/// left, an applied gesture the person **removed** (`removed`, as the page's
+/// Remove recorded it) is shown as removed; any other is paired, in order,
+/// with a draft gesture that has no match — the same gesture edited — and
+/// only one left over with nothing to pair is removed. Every draft gesture
+/// without an exact match is added or changed.
+///
+/// The record is needed because the lists alone cannot tell "removed one and
+/// added another" from "edited one": both are one gone and one arrived. The
+/// switch's gesture is never shown removed — the switch says that itself.
+pub(crate) fn waiting(applied: &[Gesture], draft: &[Gesture], removed: &[Gesture]) -> Waiting {
+    let mut left: Vec<Option<&Gesture>> = applied.iter().map(Some).collect();
+    let mut rows = vec![true; draft.len()];
+    for (i, g) in draft.iter().enumerate() {
+        if let Some(slot) = left.iter_mut().find(|a| a.is_some_and(|a| a == g)) {
+            *slot = None;
+            rows[i] = false;
+        }
+    }
+    let mut unpaired = rows.iter().filter(|new| **new).count();
+    let mut gone = Vec::new();
+    for a in left.into_iter().flatten() {
+        if !removed.contains(a) && unpaired > 0 {
+            unpaired -= 1;
+        } else if !is_switch(a) {
+            gone.push(a.clone());
+        }
+    }
+    Waiting { rows, removed: gone }
+}
+
 // --- the dialog's own rules -------------------------------------------------
 
 impl Form {
@@ -269,10 +329,12 @@ impl Form {
             && (needs_value(&self.gesture.action) || self.typed || !self.gesture.argument.trim().is_empty() || names)
     }
 
-    /// The verb: "Add", or "Save" for a gesture that is already there.
+    /// The verb: "Add", or "Done" for a gesture that is already there. Not
+    /// "Save": the dialog stages its change for the bar's Apply, and nothing
+    /// is saved until then.
     pub(crate) fn verb(&self) -> &'static str {
         if self.editing.is_some() {
-            "Save"
+            "Done"
         } else {
             "Add"
         }
@@ -294,13 +356,18 @@ impl Form {
                     self.typed = false;
                 }
                 self.gesture.action = action.clone();
+                // Zoom is chosen from a list, not typed, so it starts on one of
+                // its places rather than on nothing.
+                if gestures::action_argument(action) == Some("zoom_level") && self.gesture.argument.trim().is_empty() {
+                    self.gesture.argument = DEFAULT_ZOOM.to_string();
+                }
             }
             Edit::Argument(Typed(text)) => {
                 self.typed |= !text.is_empty();
                 self.gesture.argument = text.clone();
             }
             Edit::Holding(mods) => self.gesture.mods = mods.clone(),
-            Edit::Switch(_) | Edit::Open(_) | Edit::Confirm | Edit::Cancel | Edit::Remove => {}
+            Edit::Switch(_) | Edit::Open(_) | Edit::Confirm | Edit::Cancel | Edit::Remove | Edit::PutBack(_) => {}
         }
     }
 }
@@ -331,20 +398,14 @@ pub(crate) fn refusal(form: &Form, list: &[Gesture], config: &[Gesture]) -> Opti
 
 // --- counting and carrying --------------------------------------------------
 
-/// How many changes the bar says: the gestures only one of the lists has, the
-/// larger side — so an edit (one gone, one arrived) is one change, and so is
-/// one added or one removed, wherever in the list.
-pub(crate) fn changes(applied: &[Gesture], draft: &[Gesture]) -> usize {
-    let (mut gone, mut arrived) = (applied.to_vec(), Vec::new());
-    for g in draft {
-        match gone.iter().position(|a| a == g) {
-            Some(at) => {
-                gone.remove(at);
-            }
-            None => arrived.push(g),
-        }
-    }
-    gone.len().max(arrived.len())
+/// How many changes the bar says, counted the way the page dots them: each
+/// added or changed gesture, each removed one, and the switch turned off
+/// (which has no row in the list). An edit is one change; a removal and an
+/// addition are two, as they are two rows.
+pub(crate) fn changes(applied: &[Gesture], draft: &[Gesture], removed: &[Gesture]) -> usize {
+    let w = waiting(applied, draft, removed);
+    let switch_off = usize::from(switch_on(applied) && !switch_on(draft));
+    w.rows.iter().filter(|new| **new).count() + w.removed.len() + switch_off
 }
 
 /// Lays what the person changed, `old` → `draft`, over `new`, which something
@@ -453,11 +514,13 @@ mod tests {
     fn the_bar_counts_an_edit_an_addition_and_a_removal_as_one_each() {
         let a = g(4, "up", "fullscreen");
         let b = g(4, "down", "close");
-        assert_eq!(changes(&[a.clone(), b.clone()], &[a.clone(), b.clone()]), 0);
-        assert_eq!(changes(std::slice::from_ref(&a), &[a.clone(), b.clone()]), 1);
-        assert_eq!(changes(&[a.clone(), b.clone()], std::slice::from_ref(&b)), 1, "a removal from the front is one change");
-        assert_eq!(changes(std::slice::from_ref(&a), &[g(5, "up", "fullscreen")]), 1, "an edit is one gone and one arrived");
-        assert_eq!(changes(&[a.clone(), b.clone()], &[b, a]), 0, "the same gestures in another order are not a change");
+        assert_eq!(changes(&[a.clone(), b.clone()], &[a.clone(), b.clone()], &[]), 0);
+        assert_eq!(changes(std::slice::from_ref(&a), &[a.clone(), b.clone()], &[]), 1);
+        assert_eq!(changes(&[a.clone(), b.clone()], std::slice::from_ref(&b), &[]), 1, "a removal from the front is one change");
+        assert_eq!(changes(std::slice::from_ref(&a), &[g(5, "up", "fullscreen")], &[]), 1, "an edit is one gone and one arrived");
+        assert_eq!(changes(&[a.clone(), b.clone()], &[b.clone(), a.clone()], &[]), 0, "the same gestures in another order are not a change");
+        // Removed by Remove, and another added: two rows, two changes.
+        assert_eq!(changes(std::slice::from_ref(&a), std::slice::from_ref(&b), std::slice::from_ref(&a)), 2);
     }
 
     #[test]

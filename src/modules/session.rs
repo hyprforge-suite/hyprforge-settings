@@ -149,12 +149,21 @@ const UNREADABLE: &str = "Couldn't read your gesture settings";
 const NO_TOUCHPAD: &str = "This computer has no touchpad";
 /// The warning above the lists while part of the person's own Hyprland config
 /// could not be read, so a gesture there may be missing from the clash check.
-const CONFIG_UNREAD: &str = "Some of your Hyprland config couldn't be read, so a gesture there may clash";
+const CONFIG_UNREAD: &str = "Some gestures set up outside Settings couldn't be read, so one of these may clash";
 /// On a gesture, a switch or a dialog's Movement that Hyprland would refuse.
-const CLASH: &str = "Your Hyprland config already uses this";
+const CLASH: &str = "Already used by a gesture set up outside Settings";
 /// Under the switch while the person's own config already sets that swipe to
 /// switch workspaces: it works, and it is theirs.
-const SET_IN_CONFIG: &str = "Set in your Hyprland config";
+const SET_IN_CONFIG: &str = "Set up outside Settings";
+/// Beside the dialog's verb while it cannot be pressed for a clash or a
+/// repeat: what to do about it, where the person is about to press.
+const PICK_ANOTHER: &str = "Choose a movement no other gesture uses";
+/// The heading over the gestures the person made.
+const YOUR_GESTURES: &str = "Your gestures";
+/// Under that heading while there are none.
+const NONE_YET: &str = "None yet";
+/// The value of a removed gesture's row until Apply.
+const REMOVED: &str = "Removed";
 /// Under a value that is not a number, where the action takes one.
 const NEEDS_NUMBER: &str = "Needs a number";
 /// On a gesture the list already has.
@@ -180,6 +189,12 @@ pub struct SessionModule {
     /// (a refusal puts both back), so a save from another list never writes a gesture
     /// that was not on its way to being applied, nor the old ones over new.
     gestures: Staged<Vec<gestures::Gesture>>,
+    /// The applied gestures the page's Remove took away, so they are shown
+    /// removed rather than read as edited into whatever was added next
+    /// (`gesture_form::waiting`). Only a record: what is drawn is checked
+    /// against the lists each time, so an Apply or a Discard leaves nothing
+    /// stale to show.
+    removed_gestures: Vec<gestures::Gesture>,
     /// The gesture dialog, while it is open: a working copy, in the draft only
     /// when its verb is pressed.
     form: Option<Form>,
@@ -304,6 +319,7 @@ impl SessionModule {
             SessionModule {
                 tab: Tab::Autostart,
                 gestures: Staged::new(stored.gestures.gestures.clone()),
+                removed_gestures: Vec::new(),
                 stored,
                 drafts: BTreeMap::new(),
                 existing_gestures: Vec::new(),
@@ -544,7 +560,7 @@ impl SettingsModule for SessionModule {
                 return None;
             }
             return Some(crate::module::Pending {
-                summary: hyprforge_ui::widgets::pending_label(form::changes(self.gestures.applied(), self.gestures.draft())),
+                summary: hyprforge_ui::widgets::pending_label(form::changes(self.gestures.applied(), self.gestures.draft(), &self.removed_gestures)),
                 preview: None,
                 apply: Message::ApplyGestures,
                 discard: Some(Message::DiscardGestures),
@@ -970,6 +986,11 @@ impl SessionModule {
     /// One edit of the page or its dialog. Nothing here writes: the draft
     /// changes, and the bar's Apply is what reaches the file.
     fn gesture_edit(&mut self, edit: Edit) {
+        // After an Apply or a Discard nothing is waiting, and what was removed
+        // before is history: kept, it would show a later edit as a removal.
+        if !self.gestures.is_dirty() {
+            self.removed_gestures.clear();
+        }
         match edit {
             Edit::Switch(on) => {
                 // Nothing is staged over a file that will not read.
@@ -1029,14 +1050,44 @@ impl SessionModule {
                 self.settle();
                 self.closed_on = landed.map(GestureRow::Gesture);
             }
+            Edit::PutBack(gone) => {
+                if self.store_unreadable.is_some() {
+                    return;
+                }
+                self.removed_gestures.retain(|g| *g != gone);
+                let applied = self.gestures.applied().clone();
+                let mut landed = None;
+                self.gestures.edit(|list| {
+                    if list.contains(&gone) {
+                        return;
+                    }
+                    // Where it was among what is applied, as Add puts it back.
+                    let at = applied.iter().position(|a| *a == gone).map_or(list.len(), |was| was.min(list.len()));
+                    list.insert(at, gone.clone());
+                    landed = Some(at);
+                });
+                self.settle();
+                self.closed_on = landed.map(GestureRow::Gesture);
+            }
             Edit::Remove => {
                 let Some(card) = self.form.take() else { return };
                 if let Some(at) = card.editing {
+                    let applied = self.gestures.applied().clone();
+                    let mut gone = None;
                     self.gestures.edit(|list| {
                         if at < list.len() {
-                            list.remove(at);
+                            gone = Some(list.remove(at));
                         }
                     });
+                    // What was applied is what was removed: the dialog's own
+                    // value if it was never edited, or else the applied one it
+                    // was edited from — what is applied and no longer anywhere
+                    // in the draft.
+                    let original = card.original.clone().filter(|o| applied.contains(o));
+                    let from_edit = || applied.iter().find(|a| !self.gestures.draft().contains(a) && !self.removed_gestures.contains(a)).cloned();
+                    if let Some(was) = gone.filter(|g| applied.contains(g)).or(original).or_else(from_edit) {
+                        self.removed_gestures.push(was);
+                    }
                 }
                 self.settle();
                 // The row it came from is gone: the one beside it is where to look.
@@ -1049,7 +1100,7 @@ impl SessionModule {
     /// change, and the bar must not be drawn over "0 pending changes". Put back
     /// exactly what is stored.
     fn settle(&mut self) {
-        if form::changes(self.gestures.applied(), self.gestures.draft()) == 0 && self.gestures.is_dirty() {
+        if form::changes(self.gestures.applied(), self.gestures.draft(), &self.removed_gestures) == 0 && self.gestures.is_dirty() {
             let applied = self.gestures.applied().clone();
             self.gestures.edit(|list| *list = applied);
         }
@@ -1264,18 +1315,32 @@ impl SessionModule {
             );
         }
         blocks.push(setting_list(vec![self.switch_row(scale, now)]).into());
+        let waiting = form::waiting(self.gestures.applied(), self.gestures.draft(), &self.removed_gestures);
         let mut rows: Vec<Element<'_, Message>> = self
             .gestures
             .draft()
             .iter()
             .enumerate()
             .filter(|(_, g)| !form::is_switch(g))
-            .map(|(at, g)| self.gesture_row(at, g, scale, now))
+            .map(|(at, g)| self.gesture_row(at, g, waiting.rows.get(at).copied().unwrap_or(false), scale, now))
             .collect();
+        // A removed gesture stays in view until Apply, so the change is seen
+        // and Discard is seen to bring it back. Put back is a verb: it acts.
+        for gone in waiting.removed {
+            let name = form::name(&gone);
+            let line = SettingRow::new(name, scale)
+                .waiting(true)
+                .hint(hint_text(REMOVED, scale))
+                .control(secondary_button("Put back").on_press(Message::Gesture(Edit::PutBack(gone))));
+            rows.push(line.into());
+        }
+        if rows.is_empty() {
+            rows.push(SettingRow::new(NONE_YET, scale).into());
+        }
         let add = SettingRow::new("Add a gesture", scale)
             .control(secondary_button("Add").on_press(Message::Gesture(Edit::Open(None))));
         rows.push(reveal::outline(add.into(), reveal::is_outlined(&self.highlight, GestureRow::Add, now)));
-        blocks.push(setting_list(rows).into());
+        blocks.push(column![hyprforge_ui::widgets::section_heading(YOUR_GESTURES, scale), setting_list(rows)].spacing(spacing::SM).into());
         stacked(blocks, scale)
     }
 
@@ -1300,7 +1365,9 @@ impl SessionModule {
         } else {
             (false, false, None)
         };
+        let waiting = form::switch_on(self.gestures.applied()) != in_draft;
         let mut line = SettingRow::new(SWITCH_LABEL, scale)
+            .waiting(waiting)
             .control(toggle(on, scale).on_toggle_maybe((!locked).then_some(|on| Message::Gesture(Edit::Switch(on)))));
         if let Some(hint) = hint {
             line = line.hint(hint);
@@ -1311,7 +1378,14 @@ impl SessionModule {
     /// One gesture that is not the switch: what it is, and what it does at the
     /// right — "Off", dim, when the file has it switched off. Pressing the row
     /// anywhere opens its dialog, which is where it is edited and removed.
-    fn gesture_row<'a>(&'a self, at: usize, gesture: &'a gestures::Gesture, scale: FontScale, now: Instant) -> Element<'a, Message> {
+    fn gesture_row<'a>(
+        &'a self,
+        at: usize,
+        gesture: &'a gestures::Gesture,
+        waiting: bool,
+        scale: FontScale,
+        now: Instant,
+    ) -> Element<'a, Message> {
         let value = if gesture.enabled { form::does_label(&gesture.action) } else { "Off".to_string() };
         let mut hints: Vec<Element<'a, Message>> = Vec::new();
         if form::clashes_with_config(gesture, &self.existing_gestures) {
@@ -1328,7 +1402,7 @@ impl SessionModule {
         }
         // A row that opens something wears the library's chevron, the value
         // beside it where it always was.
-        let mut row = LinkRow::new(form::name(gesture), Message::Gesture(Edit::Open(Some(at))), scale).value(value);
+        let mut row = LinkRow::new(form::name(gesture), Message::Gesture(Edit::Open(Some(at))), scale).value(value).waiting(waiting);
         if !hints.is_empty() {
             row = row.hint(column(hints).spacing(2.0));
         }
@@ -1417,16 +1491,29 @@ impl SessionModule {
                 movement,
                 scale,
             ))
-            .row(dialog_row("Does", with_name(None, format!("action = {}", gesture.action.trim()), names, scale), does, scale));
+            .row(dialog_row("What it does", with_name(None, format!("action = {}", gesture.action.trim()), names, scale), does, scale));
         // The action's value only when it is needed, or has been set, or config names
         // are shown — an optional one that is empty is not asked for.
         if let (true, Some(label), Some(key)) =
             (card.shows_value(names), form::argument_label(&gesture.action), gestures::action_argument(&gesture.action))
         {
-            let value = text_field("", &gesture.argument, ControlWidth::S, scale)
-                .on_input(|text| Message::Gesture(Edit::Argument(Typed(text))));
+            // How far to zoom is a choice of a few, never a number to type; a
+            // workspace's name is typed.
+            let value: Element<'_, Message> = if key == "zoom_level" {
+                let zooms = choices(
+                    form::ZOOMS.iter().map(|z| ((*z).to_string(), form::zoom_label(z))),
+                    &gesture.argument,
+                );
+                let held = DynChoice { label: form::zoom_label(&zooms.1.value), ..zooms.1 };
+                let list: Vec<DynChoice> = zooms.0.into_iter().map(|c| DynChoice { label: form::zoom_label(&c.value), ..c }).collect();
+                dropdown(list, Some(held), |c: DynChoice| Message::Gesture(Edit::Argument(Typed(c.value))), ControlWidth::S, scale)
+            } else {
+                text_field("", &gesture.argument, ControlWidth::S, scale)
+                    .on_input(|text| Message::Gesture(Edit::Argument(Typed(text))))
+                    .into()
+            };
             let hint = form::bad_number(gesture).then(|| hint_text(NEEDS_NUMBER, scale).color(theme::warning()).into());
-            dialog = dialog.row(dialog_row(label, with_name(hint, key.to_string(), names, scale), value.into(), scale));
+            dialog = dialog.row(dialog_row(label, with_name(hint, key.to_string(), names, scale), value, scale));
         }
         if !gesture.mods.trim().is_empty() || names {
             // A modifier written by hand that is not one of the four is shown as itself.
@@ -1439,6 +1526,11 @@ impl SessionModule {
         }
         if card.editing.is_some() {
             dialog = dialog.remove("Remove", Message::Gesture(Edit::Remove));
+        }
+        // The verb is greyed out for a clash or a repeat: the reason is on
+        // Movement, and what to do about it is here, by the verb.
+        if matches!(refused, Some(Refusal::Config | Refusal::Repeat)) {
+            dialog = dialog.danger(PICK_ANOTHER);
         }
         let dialog = dialog.verb(card.verb(), refused.is_none().then_some(Message::Gesture(Edit::Confirm)));
         Some(OpenDialog::new(dialog))
@@ -1473,6 +1565,8 @@ impl SessionModule {
         }
         match fixture {
             GestureFixture::Draft => {
+                // As the page's Remove and Add would leave it.
+                self.removed_gestures.push(g(4, "up", "fullscreen"));
                 self.gestures.edit(|list| {
                     list.remove(1);
                     list.push(g(5, "down", "close"));
@@ -2403,8 +2497,8 @@ mod gestures_page {
             edit(m, Edit::Open(Some(0)));
             assert!(m.dialog_open());
             assert!(card_says(m, "Four fingers, swipe up"), "titled with the gesture");
-            assert!(card_says(m, "Fingers") && card_says(m, "Movement") && card_says(m, "Does"));
-            assert!(card_says(m, "Remove") && card_says(m, "Save") && card_says(m, "Cancel"));
+            assert!(card_says(m, "Fingers") && card_says(m, "Movement") && card_says(m, "What it does"));
+            assert!(card_says(m, "Remove") && card_says(m, "Done") && card_says(m, "Cancel"));
             assert!(!card_says(m, "While holding"), "only when it holds one, or with config names");
             edit(m, Edit::Fingers(5));
             edit(m, Edit::Does("close".into()));
@@ -2498,13 +2592,97 @@ mod gestures_page {
             edit(m, Edit::Remove);
             assert!(!m.dialog_open());
             assert_eq!(m.gestures.draft(), &vec![g(4, "down", "close")]);
-            assert!(!page_says(m, "Four fingers, swipe up"));
+            // Still in view until Apply, marked, with the way back beside it.
+            assert!(page_says(m, "Four fingers, swipe up") && page_says(m, "Removed") && page_says(m, "Put back"));
             assert_eq!(std::fs::read_to_string(session_toml()).unwrap(), before, "nothing is written by removing");
             let bar = m.pending().expect("the bar says so");
             assert_eq!(bar.summary, "1 pending change");
             let _ = m.update(bar.discard.expect("Discard is offered"));
             assert_eq!(m.gestures.draft(), &vec![g(4, "up", "fullscreen"), g(4, "down", "close")]);
-            assert!(page_says(m, "Four fingers, swipe up") && m.pending().is_none());
+            assert!(page_says(m, "Four fingers, swipe up") && !page_says(m, "Removed") && m.pending().is_none());
+        });
+    }
+
+    #[test]
+    fn put_back_returns_a_removed_gesture_to_its_place_and_nothing_is_left_waiting() {
+        with_stored(vec![g(4, "up", "fullscreen"), g(4, "down", "close")], |m| {
+            edit(m, Edit::Open(Some(0)));
+            edit(m, Edit::Remove);
+            edit(m, Edit::PutBack(g(4, "up", "fullscreen")));
+            assert_eq!(m.gestures.draft(), &vec![g(4, "up", "fullscreen"), g(4, "down", "close")], "where it was");
+            assert!(m.pending().is_none() && !page_says(m, "Removed"));
+            // Pressed twice, it is still there once.
+            edit(m, Edit::PutBack(g(4, "up", "fullscreen")));
+            assert_eq!(m.gestures.draft().len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_waiting_gesture_wears_the_dot_and_an_unchanged_one_does_not() {
+        let up = g(4, "up", "fullscreen");
+        let pinch = g(4, "pinchin", "cursor_zoom");
+        // Changed in place: same movement, another action.
+        let w = form::waiting(&[up.clone(), pinch.clone()], &[g(4, "up", "close"), pinch.clone()], &[]);
+        assert_eq!(w, form::Waiting { rows: vec![true, false], removed: vec![] }, "a change is not a removal");
+        // Added, and removed.
+        let w = form::waiting(&[up.clone(), pinch.clone()], &[pinch.clone(), g(5, "down", "close")], std::slice::from_ref(&up));
+        assert_eq!(w, form::Waiting { rows: vec![false, true], removed: vec![up.clone()] });
+        // The same lists without a Remove are an edit: one changed row.
+        let w = form::waiting(&[up.clone(), pinch.clone()], &[pinch.clone(), g(5, "down", "close")], &[]);
+        assert_eq!(w, form::Waiting { rows: vec![false, true], removed: vec![] });
+        // The switch is said by the switch, never as a removed row.
+        let w = form::waiting(&[gestures::Gesture::default(), up.clone()], std::slice::from_ref(&up), &[]);
+        assert!(w.removed.is_empty() && w.rows == vec![false]);
+    }
+
+    #[test]
+    fn an_edit_after_a_discarded_removal_is_an_edit_and_not_a_removal() {
+        with_stored(vec![g(4, "up", "fullscreen")], |m| {
+            edit(m, Edit::Open(Some(0)));
+            edit(m, Edit::Remove);
+            let bar = m.pending().expect("waiting");
+            let _ = m.update(bar.discard.expect("Discard is offered"));
+            edit(m, Edit::Open(Some(0)));
+            edit(m, Edit::Fingers(5));
+            edit(m, Edit::Confirm);
+            assert!(!page_says(m, "Removed"), "the old removal is history");
+            assert_eq!(m.pending().map(|p| p.summary), Some("1 pending change".to_string()));
+        });
+    }
+
+    #[test]
+    fn a_gesture_edited_and_then_removed_is_shown_removed_as_it_was_applied() {
+        with_stored(vec![g(4, "up", "fullscreen")], |m| {
+            edit(m, Edit::Open(Some(0)));
+            edit(m, Edit::Fingers(5));
+            edit(m, Edit::Confirm);
+            edit(m, Edit::Open(Some(0)));
+            edit(m, Edit::Remove);
+            assert!(page_says(m, "Four fingers, swipe up") && page_says(m, "Removed"));
+            assert_eq!(m.pending().map(|p| p.summary), Some("1 pending change".to_string()));
+        });
+    }
+
+    #[test]
+    fn a_greyed_out_verb_says_what_to_do_beside_it() {
+        with_stored(vec![g(4, "up", "fullscreen")], |m| {
+            edit(m, Edit::Open(None));
+            edit(m, Edit::Movement("up".into()));
+            assert!(card_says(m, PICK_ANOTHER), "a repeat");
+            edit(m, Edit::Movement("down".into()));
+            assert!(!card_says(m, PICK_ANOTHER), "free again");
+        });
+    }
+
+    #[test]
+    fn how_far_to_zoom_is_a_choice_that_starts_at_two() {
+        with_stored(vec![], |m| {
+            edit(m, Edit::Open(None));
+            edit(m, Edit::Does("cursor_zoom".into()));
+            assert_eq!(m.form.as_ref().unwrap().gesture.argument, "2");
+            assert!(card_says(m, "How far"));
+            assert_eq!(form::zoom_label("2"), "2×");
+            assert!(!card_says(m, NEEDS_NUMBER), "nothing to type, nothing to refuse");
         });
     }
 
@@ -2512,10 +2690,10 @@ mod gestures_page {
     fn the_dialog_of_a_new_gesture_has_no_remove_and_one_that_is_there_has() {
         with_stored(vec![g(4, "up", "fullscreen")], |m| {
             edit(m, Edit::Open(None));
-            assert!(!card_says(m, "Remove") && card_says(m, "Add") && !card_says(m, "Save"));
+            assert!(!card_says(m, "Remove") && card_says(m, "Add") && !card_says(m, "Done"));
             edit(m, Edit::Cancel);
             edit(m, Edit::Open(Some(0)));
-            assert!(card_says(m, "Remove") && card_says(m, "Save") && !card_says(m, "Add"));
+            assert!(card_says(m, "Remove") && card_says(m, "Done") && !card_says(m, "Add"));
         });
     }
 
@@ -2525,9 +2703,9 @@ mod gestures_page {
             edit(m, Edit::Open(None));
             // Zoom and a workspace are nothing without their value; Mode is an option
             // on an action that stands alone, so it is asked for only once set.
-            for (action, label) in [("cursor_zoom", Some("Zoom")), ("fullscreen", None), ("special", Some("Workspace")), ("close", None)] {
+            for (action, label) in [("cursor_zoom", Some("How far")), ("fullscreen", None), ("special", Some("Workspace")), ("close", None)] {
                 edit(m, Edit::Does(action.into()));
-                for name in ["Zoom", "Mode", "Workspace"] {
+                for name in ["How far", "Mode", "Workspace"] {
                     assert_eq!(card_says(m, name), label == Some(name), "{action}: {name}");
                 }
             }
